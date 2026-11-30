@@ -1,0 +1,79 @@
+{
+  "manifest_version": "1.0.0",
+  "service_id": "echarts-viz",
+  "name": "ECharts 数据可视化",
+  "version": "1.0.0",
+  "description": "将表格或结构化业务数据确定性地编译为纯 JSON 标准 ECharts 图表配置，支持柱状图、条形图、堆叠图、折线图、面积图、饼图、环形图、散点图、雷达图、双轴组合图与自动分箱直方图，配合 DSH 前端渲染插件（@rgone/echarts-renderer）实现对话内直接交互展示。",
+  "author": "科技部",
+  "entrypoint": "server.py",
+  "protocol": "streamable-http",
+  "port": 8091,
+  "healthz_path": "/healthz",
+  "mcp_path": "/mcp",
+  "credential_schema": {
+    "enabled": false
+  },
+  "env_schema": [
+    {
+      "key": "ECHARTS_DEFAULT_THEME",
+      "label": "默认配色主题",
+      "type": "select",
+      "required": false,
+      "secret": false,
+      "default": "bank_blue",
+      "options": [
+        "bank_blue",
+        "emerald",
+        "warm_finance",
+        "classic"
+      ],
+      "description": "未显式指定 theme 时采用的默认金融报表配色方案"
+    },
+    {
+      "key": "ECHARTS_MAX_ROWS",
+      "label": "单图最大数据行数",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "500",
+      "placeholder": "500",
+      "description": "限制单次编译的最大记录行数，避免超大表格导致前端渲染卡顿"
+    },
+    {
+      "key": "ECHARTS_MAX_PIE_SLICES",
+      "label": "饼图最大切片数",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "10",
+      "placeholder": "10",
+      "description": "饼图/环形图超出该切片数时自动将尾部合并为「其他」"
+    },
+    {
+      "key": "ECHARTS_INCLUDE_MARKDOWN_BLOCK",
+      "label": "附带 Markdown 围栏块",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "placeholder": "true / false",
+      "description": "返回体中同时提供 ```echarts 代码块，便于兼容围栏渲染或排查配置"
+    }
+  ],
+  "tools": [
+    {
+      "name": "build_echarts_chart",
+      "description": "将结构化记录数组或 Markdown/CSV 表格转为标准 ECharts 图表配置（支持柱状/条形/堆叠/折线/面积/饼图/环形/散点/雷达/双轴组合图）",
+      "risk_level": "L0",
+      "requires_credentials": false,
+      "requires_confirmation": false
+    },
+    {
+      "name": "build_histogram",
+      "description": "对一维数值序列或表格数值列执行确定性分箱统计并生成标准 ECharts 直方图配置（支持自动分箱、等宽分箱、自定义区间与频数/占比切换）",
+      "risk_level": "L0",
+      "requires_credentials": false,
+      "requires_confirmation": false
+    }
+  ]
+}

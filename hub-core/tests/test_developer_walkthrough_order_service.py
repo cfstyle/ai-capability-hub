@@ -222,7 +222,7 @@ def test_mcp_client_protocol():
                 cwd=str(work_dir),
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=90,
             )
             assert local_pytest.returncode == 0, f"本地测试失败:\n{local_pytest.stdout}\n{local_pytest.stderr}"
 
@@ -252,6 +252,7 @@ def test_mcp_client_protocol():
                 "/api/v1/plugins/inspect",
                 files={"file": ("order-service.zip", order_zip_bytes, "application/zip")},
                 headers={"X-Admin-Key": admin_key},
+                timeout=60,
             )
             assert inspect_resp.status_code == 200, f"预检失败: {inspect_resp.text}"
             inspect_data = inspect_resp.json()

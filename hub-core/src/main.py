@@ -3,6 +3,7 @@
 同时挂载 FastAPI 管理 API 和 FastMCP 聚合 MCP Server。
 """
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -10,15 +11,17 @@ from typing import Optional
 from fastapi import FastAPI
 
 from starlette.types import ASGIApp, Receive, Scope, Send
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from src.api.portal import portal_router
-from src.api.router import _apply_manifest_tool_overrides, api_router, discover_tools
+from src.api.router import (
+    _apply_manifest_tool_overrides, _load_service_manifest, api_router, discover_tools, restart_managed_service,
+)
 from src.config import load_config
 from src.gateway.aggregator import create_aggregator
 from src.gateway.plugin_manager import plugin_manager
 from src.governance.auth import TokenPayload, current_client_ip_cv, current_user_cv, verify_token
-from src.registry.models import ServiceCredentialSchema, ServiceRegistration, ServiceStatus
+from src.registry.models import RegisteredService, ServiceCredentialSchema, ServiceRegistration, ServiceStatus
 from src.registry.store import RegistryStore
 
 logger = logging.getLogger(__name__)
@@ -189,6 +192,8 @@ def build_app() -> FastAPI:
                         )
 
                 existing = await store.get_service(svc.service_id)
+                if existing and existing.runtime_mode == "managed_process":
+                    continue
                 if not existing:
                     reg = ServiceRegistration(
                         service_id=svc.service_id,
@@ -232,26 +237,42 @@ def build_app() -> FastAPI:
                 except Exception as exc:
                     logger.warning("Startup mount for %s: %s", svc.service_id, exc)
 
-        # 恢复挂载数据库中已持久化且为 active 的服务（修复重启丢失挂载缺口）
+        # Recreate managed subprocesses before exposing their tools.
+        recovery_slots = asyncio.Semaphore(4)
+        configured_upstreams = {upstream.service_id for upstream in config.upstream_services}
+
+        async def restore_service(service: RegisteredService) -> None:
+            async with recovery_slots, plugin_manager.service_lock(service.id):
+                try:
+                    if service.runtime_mode == "remote" and service.id not in configured_upstreams:
+                        endpoint = urlparse(service.endpoint_url)
+                        if endpoint.hostname == "127.0.0.1" and endpoint.path == "/mcp":
+                            directory = plugin_manager.service_directory(service.id)
+                            if (directory / ".pid").is_file() and (directory / "server.py").is_file():
+                                manifest = _load_service_manifest(service.id)
+                                if manifest:
+                                    await store.adopt_legacy_managed_service(
+                                        service.id, plugin_manager.parse_env_schema(manifest)
+                                    )
+                                    service = await store.get_service(service.id) or service
+                    if service.runtime_mode == "managed_process":
+                        if service.status != ServiceStatus.INACTIVE:
+                            await restart_managed_service(store, aggregator, service)
+                    elif service.status == ServiceStatus.ACTIVE and service.id not in aggregator._mounted_services:
+                        aggregator.mount_service(service.id, service.endpoint_url)
+                except Exception as exc:
+                    logger.warning("Startup restore failed for %s (%s)", service.id, type(exc).__name__)
+                    if service.status != ServiceStatus.INACTIVE:
+                        await store.update_service_status(service.id, ServiceStatus.DEGRADED)
+
         try:
-            active_db_services = await store.list_services(status=ServiceStatus.ACTIVE)
-            for db_svc in active_db_services:
-                if db_svc.id not in aggregator._mounted_services:
-                    try:
-                        aggregator.mount_service(db_svc.id, db_svc.endpoint_url)
-                        logger.info("Restored mount for DB service: %s -> %s", db_svc.id, db_svc.endpoint_url)
-                    except Exception as exc:
-                        logger.warning("Startup mount restore failed for %s: %s", db_svc.id, exc)
-                        await store.update_service_status(db_svc.id, ServiceStatus.DEGRADED)
-        except Exception as db_restore_exc:
-            logger.warning("Failed to iterate DB services for restore: %s", db_restore_exc)
-
-        # 启动 FastMCP 内部会话管理器
-        async with mcp_asgi.lifespan(mcp_asgi):
-            logger.info("Hub Core ready. MCP endpoint: %s", config.mcp_endpoint_path)
-            yield
-
-        logger.info("Hub Core shutting down...")
+            await asyncio.gather(*(restore_service(service) for service in await store.list_services()))
+            async with mcp_asgi.lifespan(mcp_asgi):
+                logger.info("Hub Core ready. MCP endpoint: %s", config.mcp_endpoint_path)
+                yield
+        finally:
+            await asyncio.to_thread(plugin_manager.stop_all_services)
+            logger.info("Hub Core shutting down...")
 
     fastapi_app = FastAPI(
         title=config.hub_name,

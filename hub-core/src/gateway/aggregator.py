@@ -20,6 +20,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware.middleware import Middleware, MiddlewareContext
 from fastmcp.server.providers.proxy import FastMCPProxy
 
+from src.governance.auth import get_current_user
 from src.governance.middleware import GovernanceMiddleware, current_invocation_credential_cv
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,10 @@ class HubAggregator:
                 headers["X-Hub-User-Id"] = str(cred_ctx["user_id"])
                 headers["X-Hub-Credential-Version"] = str(cred_ctx["credential_version"])
                 headers["X-Hub-User-Credentials"] = json.dumps(cred_ctx["credentials"])
+            user = get_current_user()
+            user_id = str(user.sub).strip() if user and user.sub else ""
+            if user_id and user_id.lower() != "guest":
+                headers.setdefault("X-Hub-User-Id", user_id)
             if headers:
                 transport = StreamableHttpTransport(endpoint_url, headers=headers)
                 return Client(transport)
@@ -104,8 +109,10 @@ class HubAggregator:
         return self.mcp.http_app(path="/", stateless_http=True)
 
     async def unmount_service(self, service_id: str) -> None:
-        """动态卸载服务（P2 feature）"""
-        raise NotImplementedError("Dynamic unmount is a P2 feature")
+        provider = self._mounted_providers.pop(service_id, None)
+        if provider is not None and provider in self.mcp.providers:
+            self.mcp.providers.remove(provider)
+        self._mounted_services.pop(service_id, None)
 
 
 

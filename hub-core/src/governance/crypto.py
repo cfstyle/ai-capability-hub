@@ -84,6 +84,18 @@ def encrypt_credentials(credentials: Dict[str, Any]) -> str:
     return cipher_bytes.decode("utf-8")
 
 
+def encrypt_secret_value(plain: str) -> str:
+    return get_fernet().encrypt(plain.encode("utf-8")).decode("ascii")
+
+
+def decrypt_secret_value(cipher: str) -> str:
+    return get_fernet().decrypt(cipher.encode("ascii")).decode("utf-8")
+
+
+def mask_secret_value(plain: str) -> str:
+    return "******" if plain else ""
+
+
 def decrypt_credentials(encrypted_text: str) -> Dict[str, Any]:
     """解密密文字符串为原始凭据字典"""
     if not encrypted_text:

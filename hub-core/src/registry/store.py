@@ -15,9 +15,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from src.governance.crypto import decrypt_secret_value, encrypt_secret_value, mask_secret_value
 from src.registry.models import (
     CredentialFieldType,
     CredentialFieldSchema,
+    EnvFieldSchema,
+    ServiceEnvConfigResponse,
+    ServiceEnvItemView,
+    ServiceEnvUpdateRequest,
     InvocationLogItem,
     PermissionRequest,
     PermissionRequestCreate,
@@ -100,6 +105,10 @@ def _row_to_service(r: sqlite3.Row) -> RegisteredService:
             else "available"
         ),
         downstream_error=r["downstream_error"] if "downstream_error" in keys else None,
+        runtime_mode=(r["runtime_mode"] or "remote") if "runtime_mode" in keys else "remote",
+        env_schema=json.loads(r["env_schema"] or "[]") if "env_schema" in keys else [],
+        env_config_version=(r["env_config_version"] or 0) if "env_config_version" in keys else 0,
+        applied_env_config_version=(r["applied_env_config_version"] or 0) if "applied_env_config_version" in keys else 0,
         created_at=_parse_iso(r["created_at"]),
         updated_at=_parse_iso(r["updated_at"]),
     )
@@ -205,10 +214,28 @@ class RegistryStore:
                     ("trusted_confirmed_at", "TEXT DEFAULT NULL"),
                     ("downstream_status", "TEXT DEFAULT 'available'"),
                     ("downstream_error", "TEXT DEFAULT NULL"),
+                    ("runtime_mode", "TEXT DEFAULT 'remote'"),
+                    ("env_schema", "TEXT DEFAULT '[]'"),
+                    ("env_config_version", "INTEGER DEFAULT 0"),
+                    ("applied_env_config_version", "INTEGER DEFAULT 0"),
                 ]
                 for col_name, col_def in column_defs:
                     if col_name not in columns:
                         conn.execute(f"ALTER TABLE services ADD COLUMN {col_name} {col_def};")
+
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS service_env_configs (
+                        service_id TEXT NOT NULL,
+                        env_key TEXT NOT NULL,
+                        value_plain TEXT DEFAULT '',
+                        value_encrypted TEXT DEFAULT '',
+                        is_secret INTEGER DEFAULT 0,
+                        updated_by TEXT DEFAULT 'admin',
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (service_id, env_key),
+                        FOREIGN KEY (service_id) REFERENCES services(id) ON DELETE CASCADE
+                    );
+                """)
 
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS tools (
@@ -346,16 +373,21 @@ class RegistryStore:
             else None
         )
         new_version = (registration.version or "1.0.0").strip() or "1.0.0"
+        env_schema_json = json.dumps(
+            [field.model_dump(mode="json") for field in registration.env_schema], ensure_ascii=False
+        )
 
         def _sync_op() -> RegisteredService:
             with self._get_connection() as conn:
                 cur = conn.cursor()
                 cur.execute(
-                    "SELECT created_at, status, version, endpoint_url, trusted_credential_recipient, trusted_credential_version, trusted_credential_endpoint_url, trusted_confirmed_by, trusted_confirmed_at FROM services WHERE id = ?",
+                    "SELECT * FROM services WHERE id = ?",
                     (registration.service_id,),
                 )
                 row = cur.fetchone()
                 if row:
+                    if row["runtime_mode"] == "managed_process" and registration.runtime_mode == "remote":
+                        raise ValueError("托管服务须通过插件发布维护")
                     # 仅当此前已确认可信且版本与目标地址均未变化时保留可信状态；任一变更立即失效
                     was_trusted = bool(row["trusted_credential_recipient"])
                     same_binding = (
@@ -383,7 +415,8 @@ class RegistryStore:
                             credential_schema = ?, trusted_credential_recipient = ?,
                             trusted_credential_version = ?, trusted_credential_endpoint_url = ?,
                             trusted_confirmed_by = ?, trusted_confirmed_at = ?,
-                            updated_at = ?
+                            runtime_mode = ?, env_schema = ?,
+                            env_config_version = env_config_version + ?, updated_at = ?
                         WHERE id = ?
                     """, (
                         registration.name,
@@ -403,6 +436,9 @@ class RegistryStore:
                         trusted_url,
                         confirmed_by,
                         confirmed_at,
+                        registration.runtime_mode,
+                        env_schema_json,
+                        int(json.loads(row["env_schema"] or "[]") != json.loads(env_schema_json)),
                         now,
                         registration.service_id,
                     ))
@@ -431,12 +467,175 @@ class RegistryStore:
                         created_at,
                         now,
                     ))
+                    cur.execute(
+                        "UPDATE services SET runtime_mode = ?, env_schema = ?, env_config_version = ? WHERE id = ?",
+                        (registration.runtime_mode, env_schema_json, 0, registration.service_id),
+                    )
+                if registration.runtime_mode == "managed_process":
+                    for field in registration.env_schema:
+                        if not field.secret:
+                            continue
+                        stored = conn.execute(
+                            "SELECT value_plain FROM service_env_configs WHERE service_id = ? AND env_key = ? AND is_secret = 0",
+                            (registration.service_id, field.key),
+                        ).fetchone()
+                        if stored is not None:
+                            conn.execute(
+                                """UPDATE service_env_configs SET value_plain = '', value_encrypted = ?, is_secret = 1
+                                   WHERE service_id = ? AND env_key = ?""",
+                                (encrypt_secret_value(stored["value_plain"]), registration.service_id, field.key),
+                            )
                 conn.commit()
 
                 cur.execute("SELECT * FROM services WHERE id = ?", (registration.service_id,))
                 return _row_to_service(cur.fetchone())
 
         return await asyncio.to_thread(_sync_op)
+
+    @staticmethod
+    def _read_env_rows(conn: sqlite3.Connection, service_id: str) -> Dict[str, sqlite3.Row]:
+        return {
+            row["env_key"]: row for row in conn.execute(
+                "SELECT * FROM service_env_configs WHERE service_id = ?", (service_id,)
+            )
+        }
+
+    @staticmethod
+    def _managed_env_service(conn: sqlite3.Connection, service_id: str) -> RegisteredService:
+        row = conn.execute("SELECT * FROM services WHERE id = ?", (service_id,)).fetchone()
+        if row is None:
+            raise KeyError(service_id)
+        service = _row_to_service(row)
+        if service.runtime_mode != "managed_process":
+            raise ValueError("远程服务的环境变量由其部署方维护")
+        return service
+
+    async def get_service_env_config(self, service_id: str) -> ServiceEnvConfigResponse:
+        def _sync_op():
+            with self._get_connection() as conn:
+                conn.execute("BEGIN")
+                service = self._managed_env_service(conn, service_id)
+                rows = self._read_env_rows(conn, service_id)
+                items = []
+                for field in service.env_schema:
+                    row = rows.get(field.key)
+                    secret = field.secret or bool(row and row["is_secret"])
+                    items.append(ServiceEnvItemView(
+                        key=field.key, is_secret=secret, has_value=row is not None,
+                        value=row["value_plain"] if row is not None and not secret else None,
+                        masked_value=mask_secret_value(row["value_encrypted"] or row["value_plain"]) if secret and row else None,
+                        updated_by=row["updated_by"] if row else None,
+                        updated_at=_parse_iso(row["updated_at"]) if row else None,
+                    ))
+                return ServiceEnvConfigResponse(
+                    service_id=service.id, runtime_mode=service.runtime_mode, env_schema=service.env_schema,
+                    env_config_version=service.env_config_version,
+                    applied_env_config_version=service.applied_env_config_version,
+                    needs_restart=service.needs_restart, items=items,
+                )
+        return await asyncio.to_thread(_sync_op)
+
+    async def save_service_env_config(
+        self, service_id: str, update: ServiceEnvUpdateRequest, updated_by: str
+    ) -> ServiceEnvConfigResponse:
+        def _sync_op():
+            with self._get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                service = self._managed_env_service(conn, service_id)
+                fields = {field.key: field for field in service.env_schema}
+                keys = [item.key for item in update.items] + update.delete_keys
+                if len(keys) != len(set(keys)) or not set(keys) <= fields.keys():
+                    raise ValueError("环境变量更新包含未知、重复或相互冲突的字段")
+                old_rows = self._read_env_rows(conn, service_id)
+                changed = False
+                now = _utc_now_iso()
+                for item in update.items:
+                    field = fields[item.key]
+                    plain = field.validate_value(item.value.get_secret_value())
+                    existing = old_rows.get(item.key)
+                    secret = field.secret or bool(existing and existing["is_secret"])
+                    if existing is not None:
+                        old_plain = (
+                            decrypt_secret_value(existing["value_encrypted"])
+                            if existing["is_secret"] else existing["value_plain"]
+                        )
+                        if old_plain == plain and bool(existing["is_secret"]) == secret:
+                            continue
+                    conn.execute(
+                        """INSERT INTO service_env_configs
+                           (service_id, env_key, value_plain, value_encrypted, is_secret, updated_by, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(service_id, env_key) DO UPDATE SET value_plain = excluded.value_plain,
+                               value_encrypted = excluded.value_encrypted, is_secret = excluded.is_secret,
+                               updated_by = excluded.updated_by, updated_at = excluded.updated_at""",
+                        (service_id, item.key, "" if secret else plain,
+                         encrypt_secret_value(plain) if secret else "", int(secret), updated_by, now),
+                    )
+                    changed = True
+                for key in update.delete_keys:
+                    changed |= bool(conn.execute(
+                        "DELETE FROM service_env_configs WHERE service_id = ? AND env_key = ?", (service_id, key)
+                    ).rowcount)
+                if changed:
+                    conn.execute(
+                        "UPDATE services SET env_config_version = env_config_version + 1, updated_at = ? WHERE id = ?",
+                        (now, service_id),
+                    )
+
+        await asyncio.to_thread(_sync_op)
+        return await self.get_service_env_config(service_id)
+
+    async def get_service_runtime_env(self, service_id: str) -> Tuple[int, Dict[str, str], bool]:
+        def _sync_op():
+            with self._get_connection() as conn:
+                conn.execute("BEGIN")
+                service = self._managed_env_service(conn, service_id)
+                rows = self._read_env_rows(conn, service_id)
+                values = {}
+                contains_secrets = False
+                for field in service.env_schema:
+                    row = rows.get(field.key)
+                    if row is not None and row["is_secret"]:
+                        values[field.key] = field.validate_value(decrypt_secret_value(row["value_encrypted"]))
+                        contains_secrets = True
+                    elif row is not None:
+                        values[field.key] = field.validate_value(row["value_plain"])
+                        contains_secrets |= field.secret
+                    elif field.default:
+                        values[field.key] = field.default
+                    elif field.required:
+                        raise ValueError(f"{field.key} 尚未配置")
+                return service.env_config_version, values, contains_secrets
+        return await asyncio.to_thread(_sync_op)
+
+    async def record_managed_restart(self, service_id: str, endpoint: str, applied_version: int) -> RegisteredService:
+        def _sync_op():
+            with self._get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                service = self._managed_env_service(conn, service_id)
+                if service.endpoint_url != endpoint:
+                    conn.execute(
+                        """UPDATE services SET trusted_credential_recipient = 0, trusted_credential_version = NULL,
+                           trusted_credential_endpoint_url = NULL, trusted_confirmed_by = NULL,
+                           trusted_confirmed_at = NULL WHERE id = ?""", (service_id,)
+                    )
+                conn.execute(
+                    """UPDATE services SET endpoint_url = ?, applied_env_config_version = ?, status = 'active',
+                       downstream_status = 'available', downstream_error = NULL, updated_at = ? WHERE id = ?""",
+                    (endpoint, applied_version, _utc_now_iso(), service_id),
+                )
+                row = conn.execute("SELECT * FROM services WHERE id = ?", (service_id,)).fetchone()
+                return _row_to_service(row)
+        return await asyncio.to_thread(_sync_op)
+
+    async def adopt_legacy_managed_service(self, service_id: str, env_schema: List[EnvFieldSchema]) -> None:
+        def _sync_op():
+            with self._get_connection() as conn:
+                conn.execute(
+                    "UPDATE services SET runtime_mode = 'managed_process', env_schema = ? WHERE id = ? AND runtime_mode = 'remote'",
+                    (json.dumps([field.model_dump(mode="json") for field in env_schema]), service_id),
+                )
+        await asyncio.to_thread(_sync_op)
 
     async def confirm_credential_trust(
         self, service_id: str, trusted: bool, confirmed_by: str = "admin"

@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import server
+
+
+def test_bar_from_markdown_table(monkeypatch) -> None:
+    monkeypatch.setattr(server, "INCLUDE_MARKDOWN_BLOCK", False)
+    md = """
+    | 支行 | 存款(亿元) | 贷款(亿元) |
+    | --- | --- | --- |
+    | 如城支行 | 128.5 | 96.2 |
+    | 东陈支行 | 84.3 | 61.0 |
+    | 丁堰支行 | 63.1 | 49.8 |
+    """
+    res = asyncio.run(
+        server.build_echarts_chart(
+            chart_type="bar",
+            title="各支行存贷款对比",
+            table_text=md,
+            unit="亿元",
+            sort_by="desc",
+        )
+    )
+    assert res["success"] is True
+    assert res["artifact_type"] == "rgone.echarts.v1"
+    opt = res["echarts_option"]
+    assert opt["xAxis"]["data"] == ["如城支行", "东陈支行", "丁堰支行"]
+    assert len(opt["series"]) == 2
+    assert opt["series"][0]["data"] == [128.5, 84.3, 63.1]
+    assert "markdown_block" not in res
+    # 确认 100% 纯 JSON 无 NaN
+    json.dumps(opt, allow_nan=False)
+
+
+def test_markdown_fallback_can_be_enabled(monkeypatch) -> None:
+    monkeypatch.setattr(server, "INCLUDE_MARKDOWN_BLOCK", True)
+    result = asyncio.run(server.build_histogram(title="样本分布", values=[1, 2, 3]))
+    header, *lines, footer = result["markdown_block"].splitlines()
+    assert header == "```echarts" and footer == "```"
+    assert json.loads("\n".join(lines)) == result["echarts_option"]
+
+
+def test_pie_merges_tail_into_other() -> None:
+    rows = [{"渠道": f"渠道{i}", "交易笔数": (15 - i) * 10} for i in range(1, 13)]
+    res = asyncio.run(
+        server.build_echarts_chart(
+            chart_type="donut",
+            title="交易渠道占比",
+            data=rows,
+            top_n=5,
+            unit="笔",
+        )
+    )
+    assert res["success"] is True
+    pie_data = res["echarts_option"]["series"][0]["data"]
+    assert len(pie_data) == 5
+    assert pie_data[-1]["name"] == "其他"
+
+
+def test_combo_dual_y_axis() -> None:
+    rows = [
+        {"月份": "1月", "新增授信": "1,200", "增长率": "12.5%"},
+        {"月份": "2月", "新增授信": "1,450", "增长率": "20.8%"},
+    ]
+    res = asyncio.run(
+        server.build_echarts_chart(
+            chart_type="combo",
+            title="授信规模与增速",
+            data=rows,
+            dual_y_axis=True,
+        )
+    )
+    assert res["success"] is True
+    opt = res["echarts_option"]
+    assert isinstance(opt["yAxis"], list) and len(opt["yAxis"]) == 2
+    assert opt["series"][0]["type"] == "bar"
+    assert opt["series"][1]["type"] == "line"
+    assert opt["series"][1]["yAxisIndex"] == 1
+
+
+def test_histogram_auto_and_custom_bins() -> None:
+    vals = [5, 12, 18, 22, 25, 31, 45, 58, 62, 74, 88, 95, 120, 145]
+    res = asyncio.run(
+        server.build_histogram(
+            title="单笔贷款金额分布",
+            values=vals,
+            custom_edges=[0, 20, 50, 100, 150],
+            metric="percent",
+            unit="万元",
+        )
+    )
+    assert res["success"] is True
+    assert res["artifact_type"] == "rgone.echarts.v1"
+    bins = res["summary"]["bins"]
+    assert [b["count"] for b in bins] == [3, 4, 5, 2]
+    assert round(sum(b["percent"] for b in bins), 1) == 100.0
+    assert res["echarts_option"]["series"][0]["type"] == "bar"

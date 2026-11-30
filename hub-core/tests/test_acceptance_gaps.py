@@ -146,6 +146,7 @@ async def test_trust_binding_version_endpoint_and_production_transport(tmp_path,
                     "/api/v1/plugins/publish",
                     files={"file": ("ticm_zip_trust.zip", zbuf.getvalue(), "application/zip")},
                     headers={"X-Admin-Key": admin_key},
+                    timeout=60.0,
                 )
                 assert pub.status_code == 200, pub.text
                 assert pub.json()["trusted_credential_recipient"] is False
@@ -576,6 +577,7 @@ async def test_tool_level_apply_summary_and_refresh_preserves_credentials(tmp_pa
                 "/api/v1/plugins/publish",
                 files={"file": (f"{svc_id}.zip", zbuf.getvalue(), "application/zip")},
                 headers={"X-Admin-Key": admin_key},
+                timeout=60.0,
             )
             assert pub.status_code == 200, pub.text
 

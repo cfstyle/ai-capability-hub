@@ -1,0 +1,110 @@
+{
+  "manifest_version": "1.0.0",
+  "service_id": "xiaomishu",
+  "name": "企业微信小秘书",
+  "version": "1.0.1",
+  "description": "通过行内企业微信“小秘书”应用向当前登录员工本人发送即时工作通知，报文格式与 RgOne 内网小秘书网关完全对齐，自动附带北京时间与来源标识（默认：RgOne）。",
+  "author": "科技部",
+  "entrypoint": "server.py",
+  "protocol": "streamable-http",
+  "port": 8090,
+  "healthz_path": "/healthz",
+  "mcp_path": "/mcp",
+  "credential_schema": {
+    "enabled": false
+  },
+  "env_schema": [
+    {
+      "key": "MOCK_MODE",
+      "label": "模拟模式开关",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "true",
+      "placeholder": "true / false",
+      "description": "外网或本机联调时开启；切入行内生产环境务必关闭（false）"
+    },
+    {
+      "key": "XIAOMISHU_PUSH_URL",
+      "label": "内网推送接口地址",
+      "type": "string",
+      "required": true,
+      "secret": false,
+      "default": "",
+      "placeholder": "http://10.x.x.x/api/xiaomishu/push",
+      "description": "行内企业微信小秘书 POST 推送接口完整 URL（与 RgOne 的 xiaomishu_api 一致）"
+    },
+    {
+      "key": "XIAOMISHU_MSG_SOURCE",
+      "label": "消息来源标识",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "RgOne",
+      "placeholder": "RgOne",
+      "description": "自动拼接在消息中的来源名称（格式：来源: RgOne）"
+    },
+    {
+      "key": "XIAOMISHU_INCLUDE_TIMESTAMP",
+      "label": "自动附带发送时间",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "true",
+      "placeholder": "true / false",
+      "description": "开启后首行自动附带北京时间（格式：时间: YYYY-MM-DD HH:MM:SS），对齐 RgOne 通知样式"
+    },
+    {
+      "key": "XIAOMISHU_API_CONTENT_TYPE",
+      "label": "下游请求体格式",
+      "type": "select",
+      "required": false,
+      "secret": false,
+      "default": "json",
+      "options": [
+        "json",
+        "form"
+      ],
+      "description": "行内小秘书接口默认接收 JSON（{\"touser\", \"content\"}）；如需表单提交可切换为 form"
+    },
+    {
+      "key": "XIAOMISHU_USER_PREFIX",
+      "label": "接收人工号前缀",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "留空则直接使用工号",
+      "description": "可选：若企业微信账号需在员工工号前追加固定前缀时填写"
+    },
+    {
+      "key": "XIAOMISHU_API_TIMEOUT",
+      "label": "接口超时时间（秒）",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "8.0",
+      "placeholder": "8.0",
+      "description": "调用内网小秘书 HTTP 接口的超时秒数"
+    },
+    {
+      "key": "XIAOMISHU_EXTRA_HEADERS_JSON",
+      "label": "附加鉴权请求头（JSON）",
+      "type": "json",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "placeholder": "{\"Authorization\": \"Bearer xxx\"}",
+      "description": "可选：若内网推送网关需要额外鉴权 Header 时填写，后台加密存储且脱敏展示"
+    }
+  ],
+  "tools": [
+    {
+      "name": "send_wecom_to_self",
+      "description": "通过企业微信小秘书向当前登录员工本人推送文本通知消息（自动附带时间与来源 RgOne）",
+      "risk_level": "L2",
+      "requires_credentials": false,
+      "requires_confirmation": true
+    }
+  ]
+}

@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, SecretStr, computed_field, field_validator, model_validator
 
 
 class ServiceStatus(str, Enum):
@@ -61,7 +63,146 @@ class ServiceCredentialSchema(BaseModel):
     help_text: str = Field(default="", description="业务凭据配置引导说明")
 
 
-class RegisteredService(BaseModel):
+class EnvFieldType(str, Enum):
+    STRING = "string"
+    PASSWORD = "password"
+    NUMBER = "number"
+    BOOLEAN = "boolean"
+    SELECT = "select"
+    JSON = "json"
+
+
+_PROTECTED_ENV_KEYS = {
+    "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+    "SHELL", "BASH_ENV", "ENV", "IFS", "TMP", "TEMP", "TMPDIR", "VIRTUAL_ENV",
+    "NODE_OPTIONS", "NODE_PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "OPENSSL_CONF",
+    "MCP_HOST", "MCP_PORT", "MCP_SERVICE_NAME", "FASTMCP_CHECK_FOR_UPDATES",
+}
+_PROTECTED_ENV_PREFIXES = ("PYTHON", "PIP_", "LD_", "DYLD_", "HUB_", "RGONE_", "CONDA_")
+
+
+class EnvFieldSchema(BaseModel):
+    key: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")
+    label: str = Field(min_length=1, max_length=120)
+    type: EnvFieldType = EnvFieldType.STRING
+    required: bool = False
+    secret: bool = False
+    default: str = ""
+    placeholder: str = ""
+    description: str = ""
+    options: List[str] = Field(default_factory=list)
+
+    @field_validator("key")
+    @classmethod
+    def check_key(cls, value: str) -> str:
+        if value in _PROTECTED_ENV_KEYS or value.startswith(_PROTECTED_ENV_PREFIXES):
+            raise ValueError("环境变量名为运行时保留项")
+        return value
+
+    @model_validator(mode="after")
+    def check_schema(self):
+        if self.type == EnvFieldType.PASSWORD:
+            self.secret = True
+        if self.secret and self.default:
+            raise ValueError("敏感环境变量不能声明明文默认值")
+        if self.secret and self.options:
+            raise ValueError("敏感环境变量不能声明明文选项")
+        if self.type == EnvFieldType.SELECT and (
+            not self.options or "" in self.options or len(self.options) != len(set(self.options))
+        ):
+            raise ValueError("select 需要非空且不重复的选项")
+        if self.default:
+            self.default = self.validate_value(self.default)
+        return self
+
+    def validate_value(self, value: str) -> str:
+        if "\x00" in value or len(value) > 16384:
+            raise ValueError(f"{self.key} 的值过长或含无效字符")
+        if not value and self.required:
+            raise ValueError(f"{self.key} 不能为空")
+        if self.type == EnvFieldType.BOOLEAN:
+            value = value.lower()
+            if value not in {"true", "false"}:
+                raise ValueError(f"{self.key} 须为 true 或 false")
+        elif self.type == EnvFieldType.NUMBER:
+            try:
+                if not Decimal(value).is_finite():
+                    raise InvalidOperation
+            except InvalidOperation:
+                raise ValueError(f"{self.key} 须为有限数字") from None
+        elif self.type == EnvFieldType.SELECT and value not in self.options:
+            raise ValueError(f"{self.key} 的值不在选项中")
+        elif self.type == EnvFieldType.JSON:
+            try:
+                json.dumps(json.loads(value), allow_nan=False)
+            except (ValueError, RecursionError):
+                raise ValueError(f"{self.key} 须为有效 JSON") from None
+        return value
+
+
+def validate_env_schema(fields: List[EnvFieldSchema]) -> List[EnvFieldSchema]:
+    if len(fields) > 100 or len({field.key for field in fields}) != len(fields):
+        raise ValueError("环境变量声明存在重复项或条目过多")
+    return fields
+
+
+class ServiceEnvItemInput(BaseModel):
+    key: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")
+    value: SecretStr
+
+
+class ServiceEnvUpdateRequest(BaseModel):
+    items: List[ServiceEnvItemInput] = Field(default_factory=list, max_length=100)
+    delete_keys: List[str] = Field(default_factory=list, max_length=100)
+    restart_after_save: bool = False
+
+
+class ServiceEnvItemView(BaseModel):
+    key: str
+    is_secret: bool
+    has_value: bool = False
+    value: Optional[str] = None
+    masked_value: Optional[str] = None
+    updated_by: Optional[str] = None
+    updated_at: Optional[datetime] = None
+
+
+class ServiceRestartResponse(BaseModel):
+    service_id: str
+    success: bool
+    status: ServiceStatus
+    endpoint_url: str
+    applied_env_config_version: int
+    needs_restart: bool
+    message: str = ""
+
+
+class ServiceEnvConfigResponse(BaseModel):
+    service_id: str
+    runtime_mode: Literal["managed_process", "remote"]
+    env_schema: List[EnvFieldSchema]
+    env_config_version: int
+    applied_env_config_version: int
+    needs_restart: bool
+    items: List[ServiceEnvItemView]
+    restart: Optional[ServiceRestartResponse] = None
+
+
+class ServiceRuntimeConfig(BaseModel):
+    runtime_mode: Literal["managed_process", "remote"] = "remote"
+    env_schema: List[EnvFieldSchema] = Field(default_factory=list)
+    env_config_version: int = Field(default=0, ge=0)
+    applied_env_config_version: int = Field(default=0, ge=0)
+
+    _check_env_schema = field_validator("env_schema")(validate_env_schema)
+
+    @computed_field
+    @property
+    def needs_restart(self) -> bool:
+        return self.runtime_mode == "managed_process" and self.env_config_version > self.applied_env_config_version
+
+
+class RegisteredService(ServiceRuntimeConfig):
     """已注册的 MCP 服务"""
 
     id: str = Field(..., description="服务唯一标识（用作命名空间前缀）")
@@ -268,7 +409,7 @@ class RegisteredTool(BaseModel):
         return f"{self.service_id}__{self.name}"
 
 
-class ServiceRegistration(BaseModel):
+class ServiceRegistration(ServiceRuntimeConfig):
     """服务注册请求（输入模型）"""
 
     endpoint_url: str = Field(..., description="MCP Streamable HTTP 地址")

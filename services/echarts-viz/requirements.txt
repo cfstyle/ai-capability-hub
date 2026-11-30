@@ -1,0 +1,4 @@
+# 以下依赖均已预装在离线共享镜像 mcp-runner:latest 中，无需公网安装
+fastmcp
+starlette
+uvicorn

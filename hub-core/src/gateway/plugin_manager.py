@@ -24,10 +24,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
+
+from src.registry.models import EnvFieldSchema, validate_env_schema
 
 logger = logging.getLogger(__name__)
 
 SERVICE_ID_REGEX = re.compile(r"^[a-z][a-z0-9_-]{1,62}$")
+_ENV_SCHEMA_ADAPTER = TypeAdapter(List[EnvFieldSchema])
+STARTUP_TIMEOUT_SECONDS = 30
 
 
 class PluginValidationError(Exception):
@@ -53,6 +58,26 @@ class PluginManager:
 
         self.services_dir.mkdir(parents=True, exist_ok=True)
         self._running_processes: Dict[str, subprocess.Popen] = {}
+        self._service_locks: Dict[str, asyncio.Lock] = {}
+        self._reserved_ports: set[int] = set()
+
+    def service_lock(self, service_id: str) -> asyncio.Lock:
+        return self._service_locks.setdefault(service_id, asyncio.Lock())
+
+    def service_directory(self, service_id: str) -> Path:
+        if not SERVICE_ID_REGEX.fullmatch(service_id):
+            raise PluginValidationError("插件服务 ID 不合规")
+        directory = self.services_dir.resolve() / service_id
+        if directory.is_symlink() or directory.resolve() != directory:
+            raise PluginValidationError("插件目录无效")
+        return directory
+
+    @staticmethod
+    def parse_env_schema(manifest: Dict[str, Any]) -> List[EnvFieldSchema]:
+        try:
+            return validate_env_schema(_ENV_SCHEMA_ADAPTER.validate_python(manifest.get("env_schema", [])))
+        except (ValidationError, ValueError):
+            raise PluginValidationError("env_schema 无效，请检查变量名、保留项、重复声明和默认值") from None
 
     @staticmethod
     def is_docker_available() -> bool:
@@ -71,12 +96,19 @@ class PluginManager:
             return False
 
     @staticmethod
-    def find_available_port(start_port: int = 8085, max_attempts: int = 50) -> int:
+    def _port_available(port: int) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return True
+            except OSError:
+                return False
+
+    def find_available_port(self, start_port: int = 8085, max_attempts: int = 50) -> int:
         """寻找一个本地未占用的端口"""
         for port in range(start_port, start_port + max_attempts):
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                if s.connect_ex(("127.0.0.1", port)) != 0:
-                    return port
+            if port not in self._reserved_ports and self._port_available(port):
+                return port
         raise RuntimeError(f"在 {start_port}~{start_port + max_attempts} 范围内未找到可用端口")
 
     def inspect_plugin_zip(self, zip_bytes: bytes) -> Dict[str, Any]:
@@ -87,7 +119,7 @@ class PluginManager:
 
                 # 1. 过滤与安全检查（防路径遍历）
                 for name in file_list:
-                    if name.startswith("/") or ".." in name or name.startswith("\\"):
+                    if name.startswith("/") or ".." in name or name.startswith("\\") or ":" in name:
                         raise PluginValidationError(f"压缩包包含非法文件路径: {name}")
 
                 # 2. 定位 manifest.json 与 server.py（允许包含单层包装目录）
@@ -122,12 +154,18 @@ class PluginManager:
                 except Exception as exc:
                     raise PluginValidationError(f"manifest.json 解析失败: {exc}")
 
-                service_id = manifest.get("service_id", "").strip()
-                if not service_id or not SERVICE_ID_REGEX.match(service_id):
+                if not isinstance(manifest, dict) or not isinstance(manifest.get("service_id"), str):
+                    raise PluginValidationError("manifest.json 需要声明插件服务 ID")
+                service_id = manifest["service_id"].strip()
+                if not SERVICE_ID_REGEX.fullmatch(service_id):
                     raise PluginValidationError(
                         f"manifest.json 中的 service_id '{service_id}' 不合规：必须小写字母开头，仅含字母、数字、下划线、连字符(2-63字符)"
                     )
 
+                env_schema = self.parse_env_schema(manifest)
+
+                if server_file.replace("\\", "/") != f"{prefix}server.py":
+                    raise PluginValidationError("manifest.json 与 server.py 必须位于同一目录")
                 # 4. 预检 server.py 语法
                 server_code = zf.read(server_file).decode("utf-8")
                 try:
@@ -147,6 +185,7 @@ class PluginManager:
                     "file_count": len([f for f in file_list if not f.endswith("/")]),
                     "prefix": prefix,
                     "manifest": manifest,
+                    "env_schema": [field.model_dump(mode="json") for field in env_schema],
                 }
         except zipfile.BadZipFile:
             raise PluginValidationError("无效的 ZIP 压缩文件格式")
@@ -156,7 +195,7 @@ class PluginManager:
         inspect_info = self.inspect_plugin_zip(zip_bytes)
         prefix = inspect_info["prefix"]
 
-        target_dir = self.services_dir / target_service_id
+        target_dir = self.service_directory(target_service_id)
         target_dir.mkdir(parents=True, exist_ok=True)
 
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
@@ -171,6 +210,8 @@ class PluginManager:
                     continue
 
                 dest_file = target_dir / rel_name
+                if not dest_file.resolve().is_relative_to(target_dir) or dest_file.name in {".pid", "service.log"}:
+                    raise PluginValidationError("插件包包含保留的运行时路径")
                 dest_file.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(member) as src, open(dest_file, "wb") as dst:
                     dst.write(src.read())
@@ -182,115 +223,100 @@ class PluginManager:
         service_id: str,
         service_dir: Path,
         allocated_port: Optional[int] = None,
+        env_values: Optional[Dict[str, str]] = None,
+        env_keys: Optional[set[str]] = None,
+        contains_secrets: bool = False,
     ) -> Tuple[str, int]:
         """拉起插件进程并等待健康就绪，返回 (endpoint_url, pid)"""
-        # 1. 如果已有旧进程，先停止
-        self.stop_service(service_id)
-
-        port = allocated_port or self.find_available_port()
-        env = os.environ.copy()
+        server_py = service_dir / "server.py"
+        if not server_py.is_file() or not server_py.resolve().is_relative_to(service_dir.resolve()):
+            raise FileNotFoundError("未找到有效的插件入口 server.py")
+        await asyncio.to_thread(self.stop_service, service_id)
+        port = allocated_port
+        if not port or port in self._reserved_ports or not self._port_available(port):
+            port = self.find_available_port()
+        env = {
+            key: value for key, value in os.environ.items()
+            if key.upper() not in (env_keys or set())
+            and not key.upper().startswith(("HUB_", "RGONE_"))
+            and key.upper() not in {"JWT_SECRET", "ADMIN_API_KEY"}
+        }
+        env.update(env_values or {})
         env["MCP_HOST"] = "127.0.0.1"
         env["MCP_PORT"] = str(port)
         env["MCP_SERVICE_NAME"] = f"{service_id}-mcp"
         env["PYTHONUNBUFFERED"] = "1"
         env["FASTMCP_CHECK_FOR_UPDATES"] = "off"
 
-        server_py = service_dir / "server.py"
-        if not server_py.exists():
-            raise FileNotFoundError(f"未找到入口代码: {server_py}")
-
-        log_file_path = service_dir / "service.log"
-        log_file = open(log_file_path, "w", encoding="utf-8")
-
-        # 使用当前运行的 python 解释器 (使用 resolve() 获取绝对路径，避免与 cwd 叠加；-u 无缓冲)
-        cmd = [sys.executable, "-u", str(server_py.resolve())]
-        logger.info("Starting plugin process [%s] on port %d: %s", service_id, port, " ".join(cmd))
-
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(service_dir),
-            env=env,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-        )
-        self._running_processes[service_id] = proc
-
-        # 记录 PID 文件
-        pid_file = service_dir / ".pid"
-        pid_file.write_text(str(proc.pid), encoding="utf-8")
-
-        # 2. 健康检查探测 (轮询 /healthz)
+        self._reserved_ports.add(port)
         health_url = f"http://127.0.0.1:{port}/healthz"
         endpoint_url = f"http://127.0.0.1:{port}/mcp"
-
-        healthy = False
-        start_time = time.time()
-        timeout_seconds = 15.0
-        last_err: Optional[Exception] = None
-
-        # trust_env=False 避免本地 127.0.0.1 请求被环境代理拦截导致 502
-        async with httpx.AsyncClient(trust_env=False) as client:
-            while time.time() - start_time < timeout_seconds:
-                # 检查进程是否意外退出
-                if proc.poll() is not None:
-                    log_file.close()
-                    logs = ""
-                    if log_file_path.exists():
-                        logs = log_file_path.read_text(encoding="utf-8", errors="ignore")[-1000:]
-                    raise RuntimeError(f"插件服务 [{service_id}] 启动异常退出 (code {proc.returncode})。日志摘要:\n{logs}")
-
-                try:
-                    resp = await client.get(health_url, timeout=1.0)
-                    if resp.status_code == 200:
-                        healthy = True
-                        break
-                except Exception as probe_err:
-                    last_err = probe_err
-                    await asyncio.sleep(0.5)
-
-        if not healthy:
-            log_file.close()
-            logs = ""
-            if log_file_path.exists():
-                logs = log_file_path.read_text(encoding="utf-8", errors="ignore")[-1000:]
-            self.stop_service(service_id)
-            raise TimeoutError(
-                f"插件服务 [{service_id}] 启动超时：{timeout_seconds}秒内未通过健康检查 ({health_url})。最后探测报错: {last_err}。日志摘要:\n{logs}"
+        log_file = None
+        try:
+            if not contains_secrets:
+                log_path = service_dir / "service.log"
+                if log_path.is_symlink():
+                    raise PluginValidationError("插件日志路径无效")
+                log_file = log_path.open("w", encoding="utf-8")
+            proc = subprocess.Popen(
+                [sys.executable, "-u", str(server_py.resolve())], cwd=str(service_dir), env=env,
+                stdout=log_file if log_file is not None else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
             )
-
-        logger.info("Plugin process [%s] is healthy on %s", service_id, endpoint_url)
-        return endpoint_url, proc.pid
+            self._running_processes[service_id] = proc
+            pid_file = service_dir / ".pid"
+            if pid_file.is_symlink():
+                raise PluginValidationError("插件 PID 路径无效")
+            pid_file.write_text(str(proc.pid), encoding="utf-8")
+            deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+            async with httpx.AsyncClient(trust_env=False) as client:
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        raise RuntimeError("插件进程启动后退出")
+                    try:
+                        response = await client.get(health_url, timeout=1.0)
+                        if response.status_code == 200 and proc.poll() is None:
+                            return endpoint_url, proc.pid
+                    except httpx.RequestError:
+                        pass
+                    await asyncio.sleep(0.25)
+            raise TimeoutError("插件进程未通过健康检查")
+        except BaseException:
+            await asyncio.to_thread(self.stop_service, service_id)
+            raise
+        finally:
+            self._reserved_ports.discard(port)
+            if log_file is not None:
+                log_file.close()
 
     def stop_service(self, service_id: str) -> None:
         """停止指定的子服务进程"""
-        # 1. 尝试从内存中的进程停止
         proc = self._running_processes.pop(service_id, None)
-        if proc:
+        if proc is None:
+            return
+        if proc.poll() is None:
             try:
                 proc.terminate()
                 proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+        # A persisted PID may have been reused by an unrelated process.
+        try:
+            (self.service_directory(service_id) / ".pid").unlink(missing_ok=True)
+        except (OSError, PluginValidationError):
+            logger.warning("Unable to remove plugin PID marker for %s", service_id)
 
-        # 2. 检查 .pid 文件兜底杀掉
-        service_dir = self.services_dir / service_id
-        pid_file = service_dir / ".pid"
-        if pid_file.exists():
+    def stop_all_services(self) -> None:
+        for service_id in tuple(self._running_processes):
             try:
-                pid = int(pid_file.read_text(encoding="utf-8").strip())
-                if sys.platform == "win32":
-                    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
-                else:
-                    os.kill(pid, 9)
-            except Exception:
-                pass
-            try:
-                pid_file.unlink()
-            except Exception:
-                pass
+                self.stop_service(service_id)
+            except (OSError, subprocess.SubprocessError):
+                logger.warning("Unable to stop managed plugin %s", service_id)
+
+    def is_service_running(self, service_id: str) -> bool:
+        process = self._running_processes.get(service_id)
+        return process is not None and process.poll() is None
 
     def generate_demo_template_zip(self) -> io.BytesIO:
         """将 demo 脚手架动态压缩为 ZIP 包供用户下载"""

@@ -13,14 +13,17 @@ import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from fastmcp import Client
-from pydantic import BaseModel
+from fastmcp.client.transports import StreamableHttpTransport
+from pydantic import BaseModel, ValidationError
 
 from src.gateway.aggregator import HubAggregator
 from src.gateway.plugin_manager import plugin_manager, PluginValidationError
 from src.governance.auth import get_current_client_ip
+from src.governance.crypto import get_fernet
 from src.governance.middleware import desensitize_params
 from src.registry.models import (
     CredentialTrustUpdate,
@@ -31,6 +34,9 @@ from src.registry.models import (
     RegisteredService,
     RegisteredTool,
     ServiceMetadataUpdate,
+    ServiceEnvConfigResponse,
+    ServiceEnvUpdateRequest,
+    ServiceRestartResponse,
     ServiceRegistration,
     ServiceStatus,
     ToolPolicyUpdate,
@@ -282,6 +288,78 @@ def _load_service_manifest(service_id: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _env_request_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, KeyError):
+        return HTTPException(status_code=404, detail="服务不存在")
+    if isinstance(exc, ValidationError):
+        return HTTPException(status_code=422, detail="环境变量请求格式无效")
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=422, detail=str(exc))
+    return HTTPException(status_code=503, detail="无法加密或读取服务配置，请核对 Hub 加密密钥")
+
+
+async def restart_managed_service(
+    store: RegistryStore, aggregator: HubAggregator, service: RegisteredService
+) -> ServiceRestartResponse:
+    """调用者持有服务锁。成功探活、发现并挂载后再登记生效版本。"""
+    def result(current: RegisteredService, success: bool, message: str) -> ServiceRestartResponse:
+        return ServiceRestartResponse(
+            service_id=current.id, success=success, status=current.status, endpoint_url=current.endpoint_url,
+            applied_env_config_version=current.applied_env_config_version, needs_restart=current.needs_restart,
+            message=message,
+        )
+
+    async def degraded(message: str) -> ServiceRestartResponse:
+        await aggregator.unmount_service(service.id)
+        await store.update_downstream_status(service.id, "unavailable", message)
+        changed = await store.update_service_status(service.id, ServiceStatus.DEGRADED)
+        return result(changed or service, False, message)
+
+    if service.runtime_mode != "managed_process":
+        return result(service, False, "远程服务须在部署端重启")
+
+    try:
+        directory = plugin_manager.service_directory(service.id)
+        version, values, secrets = await store.get_service_runtime_env(service.id)
+    except ValueError as exc:
+        message = str(exc)
+        if plugin_manager.is_service_running(service.id):
+            return result(service, False, message)
+        return await degraded(message)
+    except Exception:
+        message = "无法读取服务运行配置，请核对 Hub 加密密钥"
+        if plugin_manager.is_service_running(service.id):
+            return result(service, False, message)
+        return await degraded(message)
+
+    phase = "start"
+    try:
+        old_endpoint = urlparse(service.endpoint_url)
+        preferred_port = old_endpoint.port if old_endpoint.hostname == "127.0.0.1" and old_endpoint.port != 1 else None
+        endpoint, _pid = await plugin_manager.start_service_process(
+            service.id, directory, allocated_port=preferred_port, env_values=values,
+            env_keys={field.key for field in service.env_schema}, contains_secrets=secrets,
+        )
+        phase = "discover"
+        tools = await asyncio.wait_for(discover_tools(endpoint, service.id), timeout=15)
+        manifest = _load_service_manifest(service.id)
+        if manifest:
+            _apply_manifest_tool_overrides(tools, manifest)
+        await store.save_tools(service.id, tools, preserve_policies=True)
+        phase = "apply"
+        aggregator.mount_service(service.id, endpoint)
+        applied = await store.record_managed_restart(service.id, endpoint, version)
+        return result(applied, True, "运行配置已生效")
+    except asyncio.CancelledError:
+        await asyncio.to_thread(plugin_manager.stop_service, service.id)
+        await aggregator.unmount_service(service.id)
+        raise
+    except Exception as exc:
+        logger.warning("Managed plugin %s restart failed during %s (%s)", service.id, phase, type(exc).__name__)
+        await asyncio.to_thread(plugin_manager.stop_service, service.id)
+        return await degraded("插件启动或工具发现失败，配置已保留，可调整后重试")
+
+
 # --- 插件自助发布路由 ---
 
 
@@ -341,6 +419,7 @@ async def publish_plugin(
     description: Optional[str] = Form(None, description="自定义覆盖服务描述"),
     owner: Optional[str] = Form(None, description="维护团队/负责人"),
     category: Optional[str] = Form("自研业务", description="业务分类"),
+    env_config: Optional[str] = Form(None, description="首次启动前保存的服务级环境变量 JSON"),
     _admin: str = Depends(verify_admin),
 ) -> RegisteredService:
     """一键解压、启动微服务、发现工具、持久化并动态挂载至 MCP Gateway"""
@@ -362,54 +441,54 @@ async def publish_plugin(
     store = get_store(request)
     aggregator = get_aggregator(request)
 
-    # 1. 解压到 services 目录
     try:
-        target_dir, _ = plugin_manager.extract_plugin(content, target_service_id)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"解压落地失败: {exc}")
+        plugin_manager.service_directory(target_service_id)
+        initial = ServiceEnvUpdateRequest.model_validate_json(env_config) if env_config else ServiceEnvUpdateRequest()
+    except PluginValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except ValidationError as exc:
+        raise _env_request_error(exc) from None
 
-    # 2. 启动服务进程并等待健康检查
-    try:
-        endpoint_url, pid = await plugin_manager.start_service_process(target_service_id, target_dir)
-    except Exception as exc:
-        logger.exception("Failed to start plugin process for %s: %s", target_service_id, exc)
-        raise HTTPException(status_code=500, detail=f"服务启动失败: {exc}")
+    async with plugin_manager.service_lock(target_service_id):
+        existing = await store.get_service(target_service_id)
+        if existing and existing.runtime_mode != "managed_process":
+            raise HTTPException(status_code=409, detail="插件服务 ID 与已注册的远程服务冲突")
+        try:
+            reg = ServiceRegistration(
+                service_id=target_service_id, name=service_name, description=service_desc,
+                endpoint_url=existing.endpoint_url if existing else "http://127.0.0.1:1/mcp",
+                version=str(manifest.get("version") or "1.0.0").strip() or "1.0.0",
+                owner=service_owner, category=category or "自研业务",
+                credential_schema=manifest.get("credential_schema"), trusted_credential_recipient=False,
+                runtime_mode="managed_process", env_schema=inspect_info["env_schema"],
+            )
+            fields = {field.key: field for field in reg.env_schema}
+            keys = [item.key for item in initial.items] + initial.delete_keys
+            if len(keys) != len(set(keys)) or not set(keys) <= fields.keys():
+                raise ValueError("环境变量更新包含未知、重复或相互冲突的字段")
+            for item in initial.items:
+                fields[item.key].validate_value(item.value.get_secret_value())
+            if any(fields[item.key].secret for item in initial.items):
+                get_fernet()
+            supplied = {item.key for item in initial.items}
+            if not existing and any(field.required and not field.default and field.key not in supplied for field in reg.env_schema):
+                raise ValueError("请填写首次启动所需的环境变量")
+            plugin_manager.extract_plugin(content, target_service_id)
+            svc = await store.register_service(reg)
+            if keys:
+                await store.save_service_env_config(target_service_id, initial, _admin)
+                svc = await store.get_service(target_service_id) or svc
+        except (ValueError, RuntimeError, InvalidToken) as exc:
+            raise _env_request_error(exc) from None
+        except PluginValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except OSError:
+            raise HTTPException(status_code=503, detail="无法写入插件目录") from None
 
-    # 3. 构造注册元数据 (manifest 只能声明需要凭据，接收方默认不受信任，须由管理员独立确认)
-    credential_schema = manifest.get("credential_schema")
-    plugin_version = str(manifest.get("version") or "1.0.0").strip() or "1.0.0"
-    reg = ServiceRegistration(
-        service_id=target_service_id,
-        name=service_name,
-        description=service_desc,
-        endpoint_url=endpoint_url,
-        version=plugin_version,
-        owner=service_owner,
-        category=category or "自研业务",
-        credential_schema=credential_schema,
-        trusted_credential_recipient=False,
-    )
-
-    # 4. 注册持久化
-    svc = await store.register_service(reg)
-
-    # 5. 工具发现并持久化基线
-    discovered_tools = await discover_tools(endpoint_url, target_service_id)
-
-    # 结合 manifest.json 中声明的 risk_level 与 requires_credentials
-    _apply_manifest_tool_overrides(discovered_tools, manifest)
-
-    if discovered_tools:
-        await store.save_tools(target_service_id, discovered_tools, preserve_policies=True)
-        logger.info("Published plugin %s with %d discovered tools", target_service_id, len(discovered_tools))
-
-    # 6. 动态挂载到 Gateway
-    try:
-        aggregator.mount_service(target_service_id, endpoint_url)
-    except Exception as exc:
-        logger.error("Failed to dynamically mount plugin %s: %s", target_service_id, exc)
-
-    return svc
+        restarted = await restart_managed_service(store, aggregator, svc)
+        if not restarted.success:
+            raise HTTPException(status_code=502, detail=restarted.message)
+        return await store.get_service(target_service_id) or svc
 
 
 # --- 服务管理路由 ---
@@ -427,13 +506,18 @@ async def register_service(
 ) -> RegisteredService:
     """注册新服务：执行连接探测、工具发现、基线快照入库与网关动态挂载"""
     validate_endpoint_url(registration.endpoint_url)
+    if registration.runtime_mode != "remote":
+        raise HTTPException(status_code=422, detail="托管服务须通过 ZIP 插件发布")
     # 凭据接收方默认不受信任，禁止通过注册载荷自声明可信
     registration.trusted_credential_recipient = False
     store = get_store(request)
     aggregator = get_aggregator(request)
 
     # 1. 持久化服务记录
-    svc = await store.register_service(registration)
+    try:
+        svc = await store.register_service(registration)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
 
     # 2. 发现成功后再安全提交快照（即使首次未能连上也不导致崩溃或清空）
     try:
@@ -593,6 +677,71 @@ async def refresh_service_tools(
         }
 
 
+@api_router.get(
+    "/services/{service_id}/env-config", response_model=ServiceEnvConfigResponse,
+    response_model_exclude_none=True, summary="读取托管服务的环境变量配置",
+)
+async def get_service_env_config(
+    service_id: str, request: Request, _admin: str = Depends(verify_admin)
+) -> ServiceEnvConfigResponse:
+    try:
+        return await get_store(request).get_service_env_config(service_id)
+    except (KeyError, ValueError) as exc:
+        raise _env_request_error(exc) from None
+
+
+@api_router.put(
+    "/services/{service_id}/env-config", response_model=ServiceEnvConfigResponse,
+    response_model_exclude_none=True, summary="保存托管服务的环境变量配置",
+)
+async def update_service_env_config(
+    service_id: str, request: Request, _admin: str = Depends(verify_admin)
+) -> ServiceEnvConfigResponse:
+    # FastAPI 的默认请求验证错误可能带回 input。此接口统一返回无输入值的错误。
+    try:
+        payload = ServiceEnvUpdateRequest.model_validate_json(await request.body())
+    except ValidationError as exc:
+        raise _env_request_error(exc) from None
+    store = get_store(request)
+    async with plugin_manager.service_lock(service_id):
+        try:
+            config = await store.save_service_env_config(service_id, payload, _admin)
+        except (KeyError, ValueError, RuntimeError, InvalidToken) as exc:
+            raise _env_request_error(exc) from None
+        if payload.restart_after_save:
+            service = await store.get_service(service_id)
+            if service is None:
+                raise HTTPException(status_code=404, detail="服务不存在")
+            if service.status == ServiceStatus.INACTIVE:
+                config.restart = ServiceRestartResponse(
+                    service_id=service.id, success=False, status=service.status, endpoint_url=service.endpoint_url,
+                    applied_env_config_version=service.applied_env_config_version, needs_restart=service.needs_restart,
+                    message="配置已保存。请先启用已停用的服务",
+                )
+            else:
+                restarted = await restart_managed_service(store, get_aggregator(request), service)
+                config = await store.get_service_env_config(service_id)
+                config.restart = restarted
+        return config
+
+
+@api_router.post(
+    "/services/{service_id}/restart", response_model=ServiceRestartResponse,
+    summary="重启托管服务并应用最新环境变量",
+)
+async def restart_service(
+    service_id: str, request: Request, _admin: str = Depends(verify_admin)
+) -> ServiceRestartResponse:
+    store = get_store(request)
+    async with plugin_manager.service_lock(service_id):
+        service = await store.get_service(service_id)
+        if service is None:
+            raise HTTPException(status_code=404, detail="服务不存在")
+        if service.runtime_mode != "managed_process" or service.status == ServiceStatus.INACTIVE:
+            raise HTTPException(status_code=409, detail="仅可重启已启用的托管服务")
+        return await restart_managed_service(store, get_aggregator(request), service)
+
+
 @api_router.put(
     "/services/{service_id}/status",
     response_model=RegisteredService,
@@ -606,10 +755,21 @@ async def update_service_status(
 ) -> RegisteredService:
     """更新服务状态（启用/停用/降级）"""
     store = get_store(request)
-    svc = await store.update_service_status(service_id, payload.status)
-    if not svc:
-        raise HTTPException(status_code=404, detail=f"Service '{service_id}' not found")
-    return svc
+    async with plugin_manager.service_lock(service_id):
+        service = await store.get_service(service_id)
+        if not service:
+            raise HTTPException(status_code=404, detail=f"Service '{service_id}' not found")
+        if service.runtime_mode == "managed_process":
+            aggregator = get_aggregator(request)
+            if payload.status == ServiceStatus.ACTIVE and not plugin_manager.is_service_running(service_id):
+                restarted = await restart_managed_service(store, aggregator, service)
+                if not restarted.success:
+                    raise HTTPException(status_code=502, detail=restarted.message)
+                return await store.get_service(service_id) or service
+            if payload.status == ServiceStatus.INACTIVE:
+                await asyncio.to_thread(plugin_manager.stop_service, service_id)
+                await aggregator.unmount_service(service_id)
+        return await store.update_service_status(service_id, payload.status) or service
 
 
 @api_router.put(
@@ -839,7 +999,14 @@ async def test_tool_call(
 
     # 3. 执行测试调用下游
     try:
-        async with Client(svc.endpoint_url) as client:
+        downstream_user_id = str(user_id).strip() if user_id else ""
+        if downstream_user_id and downstream_user_id.lower() != "guest":
+            client = Client(StreamableHttpTransport(
+                svc.endpoint_url, headers={"X-Hub-User-Id": downstream_user_id}
+            ))
+        else:
+            client = Client(svc.endpoint_url)
+        async with client:
             res = await client.call_tool(tool.name, payload.arguments)
             duration_ms = round((time.time() - start_time) * 1000, 2)
             content_list = []
