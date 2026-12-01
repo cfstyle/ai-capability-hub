@@ -28,7 +28,7 @@
       "key": "XIAOMISHU_PUSH_URL",
       "label": "内网推送接口地址",
       "type": "string",
-      "required": true,
+      "required": false,
       "secret": false,
       "default": "",
       "placeholder": "http://10.x.x.x/api/xiaomishu/push",

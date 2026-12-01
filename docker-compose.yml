@@ -26,6 +26,8 @@ services:
       - HUB_TRUST_RGONE_ADMIN_JWT=${HUB_TRUST_RGONE_ADMIN_JWT:-true}
       - HUB_INTERNAL_SERVICE_SECRET=${HUB_INTERNAL_SERVICE_SECRET:-}
       - TICM_ENDPOINT_URL=http://ticm-mcp:8081/mcp
+      - HUB_AUTO_SYNC_BUILTIN_SERVICES=${HUB_AUTO_SYNC_BUILTIN_SERVICES:-true}
+      - HUB_BUILTIN_SERVICES=${HUB_BUILTIN_SERVICES:-}
       - SERVICES_DIR=/app/services
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8080/healthz"]

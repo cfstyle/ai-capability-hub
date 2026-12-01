@@ -147,48 +147,60 @@ class PluginManager:
                 if not server_file:
                     raise PluginValidationError("压缩包内缺少核心入口文件: server.py")
 
-                # 3. 解析并校验 manifest.json
-                try:
-                    manifest_raw = zf.read(manifest_file).decode("utf-8")
-                    manifest = json.loads(manifest_raw)
-                except Exception as exc:
-                    raise PluginValidationError(f"manifest.json 解析失败: {exc}")
-
-                if not isinstance(manifest, dict) or not isinstance(manifest.get("service_id"), str):
-                    raise PluginValidationError("manifest.json 需要声明插件服务 ID")
-                service_id = manifest["service_id"].strip()
-                if not SERVICE_ID_REGEX.fullmatch(service_id):
-                    raise PluginValidationError(
-                        f"manifest.json 中的 service_id '{service_id}' 不合规：必须小写字母开头，仅含字母、数字、下划线、连字符(2-63字符)"
-                    )
-
-                env_schema = self.parse_env_schema(manifest)
-
                 if server_file.replace("\\", "/") != f"{prefix}server.py":
                     raise PluginValidationError("manifest.json 与 server.py 必须位于同一目录")
-                # 4. 预检 server.py 语法
-                server_code = zf.read(server_file).decode("utf-8")
-                try:
-                    compile(server_code, "server.py", "exec")
-                except SyntaxError as syn_err:
-                    raise PluginValidationError(f"server.py 存在 Python 语法错误: {syn_err}")
-
-                return {
-                    "valid": True,
-                    "service_id": service_id,
-                    "name": manifest.get("name", service_id),
-                    "version": manifest.get("version", "1.0.0"),
-                    "description": manifest.get("description", ""),
-                    "author": manifest.get("author", ""),
-                    "port": manifest.get("port", 8000),
-                    "tools": manifest.get("tools", []),
-                    "file_count": len([f for f in file_list if not f.endswith("/")]),
-                    "prefix": prefix,
-                    "manifest": manifest,
-                    "env_schema": [field.model_dump(mode="json") for field in env_schema],
-                }
+                return self._inspect_plugin_files(
+                    zf.read(manifest_file), zf.read(server_file), prefix,
+                    sum(not name.endswith("/") for name in file_list),
+                )
         except zipfile.BadZipFile:
             raise PluginValidationError("无效的 ZIP 压缩文件格式")
+
+    def _inspect_plugin_files(
+        self, manifest_bytes: bytes, server_bytes: bytes, prefix: str, file_count: int,
+    ) -> Dict[str, Any]:
+        try:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except (ValueError, UnicodeError) as exc:
+            raise PluginValidationError(f"manifest.json 解析失败: {exc}") from exc
+
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("service_id"), str):
+            raise PluginValidationError("manifest.json 需要声明插件服务 ID")
+        service_id = manifest["service_id"].strip()
+        if not SERVICE_ID_REGEX.fullmatch(service_id):
+            raise PluginValidationError(
+                f"manifest.json 中的 service_id '{service_id}' 不合规：必须小写字母开头，仅含字母、数字、下划线、连字符(2-63字符)"
+            )
+        env_schema = self.parse_env_schema(manifest)
+        try:
+            compile(server_bytes.decode("utf-8"), "server.py", "exec")
+        except (SyntaxError, UnicodeError) as exc:
+            raise PluginValidationError(f"server.py 存在 Python 语法错误: {exc}") from exc
+        return {
+            "valid": True,
+            "service_id": service_id,
+            "name": manifest.get("name", service_id),
+            "version": manifest.get("version", "1.0.0"),
+            "description": manifest.get("description", ""),
+            "author": manifest.get("author", ""),
+            "port": manifest.get("port", 8000),
+            "tools": manifest.get("tools", []),
+            "file_count": file_count,
+            "prefix": prefix,
+            "manifest": manifest,
+            "env_schema": [field.model_dump(mode="json") for field in env_schema],
+        }
+
+    def inspect_plugin_dir(self, service_dir: Path) -> Dict[str, Any]:
+        directory = self.service_directory(service_dir.name)
+        if service_dir.resolve() != directory:
+            raise PluginValidationError("插件目录无效")
+        files = [directory / name for name in ("manifest.json", "server.py")]
+        for path in files:
+            if path.is_symlink() or not path.is_file():
+                raise PluginValidationError(f"插件目录缺少有效的 {path.name}")
+        manifest_bytes, server_bytes = (path.read_bytes() for path in files)
+        return self._inspect_plugin_files(manifest_bytes, server_bytes, "", len(files))
 
     def extract_plugin(self, zip_bytes: bytes, target_service_id: str) -> Tuple[Path, Dict[str, Any]]:
         """解压插件到目标目录，返回目录路径及 manifest 数据"""

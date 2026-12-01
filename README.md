@@ -218,3 +218,18 @@ P0 聚焦验证以下关键技术点：
 ## License
 
 Private — Internal Use Only
+
+## 官方内置 MCP 服务
+
+Compose 默认启用 `HUB_AUTO_SYNC_BUILTIN_SERVICES=true`。本地直接运行 Python 时默认关闭。设置 `HUB_BUILTIN_SERVICES` 可在 `services/builtin-services.json` 中筛选启用项，例如 `echarts-viz`。管理员可以带管理凭据调用 `POST /api/v1/services/sync-builtin` 重试。管理员停用的服务会继续保持停用，已保存的运行变量和工具策略会保留。
+
+小秘书默认以模拟模式运行。切换到真实推送前，在服务运行配置中设置 `XIAOMISHU_PUSH_URL`，关闭 `MOCK_MODE` 并重启该服务。
+
+需要手动热发布时，执行 `python scripts/package-mcp.py --builtin` 或 `python scripts/package-mcp.py echarts-viz`，将 `dist/` 中的 ZIP 上传到 RgOne 的 MCP 服务治理页面。
+
+新装或升级后，设置 `ACH_URL` 和已有的 `HUB_ADMIN_API_KEY`，再检查两个白名单服务是否已托管上线。未启用管理密钥的环境可使用 RgOne 管理员 JWT，并将请求头替换为 `Authorization: Bearer ...`。
+
+```sh
+curl -fsS -H "X-Admin-Key: ${HUB_ADMIN_API_KEY}" "${ACH_URL%/}/api/v1/services" |
+python -c 'import json,sys; services={s["id"]:s for s in json.load(sys.stdin)}; assert all(services[s]["status"]=="active" and services[s]["runtime_mode"]=="managed_process" for s in ("xiaomishu","echarts-viz")); print("Builtin MCP services active")'
+```

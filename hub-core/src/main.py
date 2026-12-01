@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 from src.api.portal import portal_router
 from src.api.router import (
     _apply_manifest_tool_overrides, _load_service_manifest, api_router, discover_tools, restart_managed_service,
+    sync_builtin_services,
 )
 from src.config import load_config
 from src.gateway.aggregator import create_aggregator
@@ -176,9 +177,18 @@ def build_app() -> FastAPI:
         # 初始化数据库表结构
         await store.init_db()
 
+        handled_builtin_ids = set()
+        if config.auto_sync_builtin_services:
+            summary = await sync_builtin_services(store, aggregator, config)
+            handled_builtin_ids.update(summary["synced"])
+            handled_builtin_ids.update(
+                item["service_id"] for item in summary["skipped"] + summary["failed"]
+                if item["service_id"] and item["reason"] != "目录不存在"
+            )
+
         # 加载并自动同步初始 upstream_services 到数据库与聚合代理
         for svc in config.upstream_services:
-            if svc.enabled:
+            if svc.enabled and svc.service_id not in handled_builtin_ids:
                 manifest = _load_upstream_manifest(svc.service_id)
                 manifest_cred_schema: Optional[ServiceCredentialSchema] = None
                 if manifest and isinstance(manifest.get("credential_schema"), dict):
@@ -266,7 +276,8 @@ def build_app() -> FastAPI:
                         await store.update_service_status(service.id, ServiceStatus.DEGRADED)
 
         try:
-            await asyncio.gather(*(restore_service(service) for service in await store.list_services()))
+            await asyncio.gather(*(restore_service(service) for service in await store.list_services()
+                                   if service.id not in handled_builtin_ids))
             async with mcp_asgi.lifespan(mcp_asgi):
                 logger.info("Hub Core ready. MCP endpoint: %s", config.mcp_endpoint_path)
                 yield

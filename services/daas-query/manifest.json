@@ -1,0 +1,117 @@
+{
+  "service_id": "daas-query",
+  "name": "星环 DAAS 口径血缘与只读查询",
+  "version": "2.0.0",
+  "description": "面向行内星环数仓的统一智能查数与口径血缘服务（纯 Python 轻量转发至 sp-manager 内部只读桥接接口）。整合存储过程口径检索、上下游血缘追踪、版本变更归因诊断及受控星环只读 SQL 查询，输出标准 rows 可直接衔接 echarts-viz 生成分析图表。",
+  "entrypoint": "server.py",
+  "transport": "streamable-http",
+  "health_check": "/healthz",
+  "env_schema": [
+    {
+      "key": "SP_MANAGER_BASE_URL",
+      "label": "sp-manager 后端地址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "http://127.0.0.1:8000",
+      "placeholder": "http://10.0.0.20:8000",
+      "description": "sp-manager-backend 的内网根地址（不含尾部斜杠），请求时自动拼接接口前缀。"
+    },
+    {
+      "key": "SP_MANAGER_API_PREFIX",
+      "label": "MCP 桥接路径前缀",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "/api/mcp",
+      "placeholder": "/api/mcp",
+      "description": "sp-manager 挂载 MCP 桥接路由的前缀路径，默认 /api/mcp（实际请求 /api/mcp/sp/* 与 /api/mcp/daas/*）。"
+    },
+    {
+      "key": "SP_MANAGER_API_KEY",
+      "label": "机机共享密钥 (API Key)",
+      "type": "password",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "placeholder": "与 sp-manager 后端 MCP_BRIDGE_API_KEY 保持一致",
+      "description": "通过 X-Internal-Api-Key 请求头发送至 sp-manager 进行鉴权（加密落库，严禁明文外泄）。"
+    },
+    {
+      "key": "SP_MANAGER_TIMEOUT_SECONDS",
+      "label": "下游请求超时时间（秒）",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "35",
+      "description": "调用 sp-manager 内部接口的 HTTP 超时时间，建议略大于后端 DAAS 查询超时阈值。"
+    },
+    {
+      "key": "MOCK_MODE",
+      "label": "启用内置模拟演示模式",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "开启后不访问外部 sp-manager，直接返回本地模拟的口径、血缘、Diff 及数仓结果，便于快速联调图表闭环。"
+    }
+  ],
+  "tools": [
+    {
+      "name": "search_sp_catalog",
+      "description": "按中文业务词、指标名、跑批表名或存储过程名检索星环存储过程口径库，返回业务名称、统计口径白话说明、产出跑批表及最新版本号。查数前建议优先调用此工具定位现成跑批表。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "trace_sp_lineage",
+      "description": "基于血缘图谱追踪指定物理表或存储过程的上下游依赖关系（支持 upstream / downstream / both 及 1~3 跳深度），返回节点、边及源码证据行号。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "get_sp_detail",
+      "description": "获取指定星环存储过程的详细信息，包括最新版本号、SQL 方言、归属人、AI 业务口径说明、审计摘要、直接读写表及截断保护后的完整源码。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "diagnose_sp_changes",
+      "description": "排查指定报表表、存储过程（或其上游血缘链路）在近 N 天内发生的代码版本变更、精确 Unified Diff 与口径改动白话归因，适用于指标波动原因分析。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "list_datasources",
+      "description": "列出当前已启用且允许查询的星环 DAAS 数据源别名、默认库与业务说明（不含敏感连接串）。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "list_tables",
+      "description": "列出指定星环数据源中允许访问的表或视图（融合血缘产出跑批表与 system.tables_v 元数据），支持按 schema 和关键字过滤。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "describe_table",
+      "description": "查看星环指定表的字段名、数据类型、注释、脱敏列标记及脱敏样例数据，辅助生成准确只读 SQL。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "execute_readonly_query",
+      "description": "在指定星环数据源上执行单条受控只读 SQL（仅限 SELECT/WITH/SHOW/DESC/EXPLAIN），返回 columns 与 rows 对象数组（可直接传给 echarts-viz 画图）。注意：对配置了脱敏列的数据源，请直接投影字段名，避免对列重命名或套用表达式以免触发防绕过脱敏拦截。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    }
+  ]
+}

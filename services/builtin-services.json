@@ -1,0 +1,8 @@
+{
+  "services": [
+    {"service_id": "xiaomishu", "enabled": true, "category": "办公通知", "owner": "科技部"},
+    {"service_id": "echarts-viz", "enabled": true, "category": "数据分析", "owner": "科技部"},
+    {"service_id": "db-query", "enabled": true, "category": "数据分析", "owner": "科技部"},
+    {"service_id": "daas-query", "enabled": true, "category": "数据分析", "owner": "科技部"}
+  ]
+}

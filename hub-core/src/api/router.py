@@ -20,6 +20,7 @@ from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from pydantic import BaseModel, ValidationError
 
+from src.config import HubConfig
 from src.gateway.aggregator import HubAggregator
 from src.gateway.plugin_manager import plugin_manager, PluginValidationError
 from src.governance.auth import get_current_client_ip
@@ -358,6 +359,103 @@ async def restart_managed_service(
         logger.warning("Managed plugin %s restart failed during %s (%s)", service.id, phase, type(exc).__name__)
         await asyncio.to_thread(plugin_manager.stop_service, service.id)
         return await degraded("插件启动或工具发现失败，配置已保留，可调整后重试")
+
+
+async def sync_builtin_services(store: RegistryStore, aggregator: HubAggregator, config: HubConfig) -> Dict[str, Any]:
+    """Synchronize only explicitly enabled official MCP directories."""
+    import json
+
+    summary: Dict[str, Any] = {"synced": [], "skipped": [], "failed": []}
+    try:
+        whitelist = json.loads((plugin_manager.services_dir / "builtin-services.json").read_text(encoding="utf-8"))
+        entries = whitelist["services"]
+        if not isinstance(entries, list):
+            raise ValueError("services must be an array")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Builtin MCP whitelist unavailable (%s)", type(exc).__name__)
+        summary["failed"].append({"service_id": None, "reason": "白名单无法读取"})
+        return summary
+
+    override = {item.strip() for item in (config.builtin_services_override or "").split(",") if item.strip()}
+    seen = set()
+    for entry in entries:
+        service_id = entry.get("service_id") if isinstance(entry, dict) else None
+        if not isinstance(service_id, str):
+            summary["failed"].append({"service_id": None, "reason": "白名单条目缺少服务 ID"})
+            continue
+        if service_id in seen or entry.get("enabled") is not True or (override and service_id not in override):
+            logger.info("Skipping excluded builtin MCP %s", service_id)
+            continue
+        seen.add(service_id)
+        async with plugin_manager.service_lock(service_id):
+            existing = None
+            directory_found = False
+            try:
+                directory = plugin_manager.service_directory(service_id)
+                if not directory.is_dir():
+                    logger.warning("Builtin MCP directory missing: %s", service_id)
+                    summary["skipped"].append({"service_id": service_id, "reason": "目录不存在"})
+                    continue
+                directory_found = True
+                existing = await store.get_service(service_id)
+                info = plugin_manager.inspect_plugin_dir(directory)
+                if info["service_id"] != service_id:
+                    raise PluginValidationError("manifest 服务 ID 与白名单不匹配")
+                manifest = info["manifest"]
+                inactive = existing is not None and existing.status == ServiceStatus.INACTIVE
+                registration = ServiceRegistration(
+                    service_id=service_id, name=info["name"], description=info["description"],
+                    version=str(info["version"]), endpoint_url=existing.endpoint_url if existing else "http://127.0.0.1:1/mcp",
+                    owner=entry.get("owner", info["author"]), category=entry.get("category", "自研业务"),
+                    runtime_mode=existing.runtime_mode if inactive else "managed_process",
+                    credential_schema=manifest.get("credential_schema"), env_schema=info["env_schema"],
+                    **(existing.model_dump(include={"auth_mode", "auth_label", "auth_guide", "auth_entry_url", "usage_examples"}) if existing else {}),
+                )
+                metadata = registration.model_dump(exclude={"service_id", "trusted_credential_recipient"})
+                changed = existing is None or any(getattr(existing, key) != getattr(registration, key) for key in metadata)
+                current = await store.register_service(registration) if changed else existing
+                if inactive:
+                    summary["skipped"].append({"service_id": service_id, "reason": "管理员已停用"})
+                    continue
+                if (
+                    not changed and current.status == ServiceStatus.ACTIVE and not current.needs_restart
+                    and plugin_manager.is_service_running(service_id)
+                    and aggregator._mounted_services.get(service_id) == current.endpoint_url
+                ):
+                    summary["skipped"].append({"service_id": service_id, "reason": "已同步"})
+                    continue
+                result = await restart_managed_service(store, aggregator, current)
+                if not result.success:
+                    if result.status != ServiceStatus.DEGRADED:
+                        await store.update_service_status(service_id, ServiceStatus.DEGRADED)
+                    summary["failed"].append({"service_id": service_id, "reason": result.message})
+                    continue
+                summary["synced"].append(service_id)
+            except Exception as exc:
+                logger.warning("Builtin MCP %s sync failed (%s)", service_id, type(exc).__name__)
+                summary["failed"].append({"service_id": service_id, "reason": type(exc).__name__})
+                if not directory_found or (existing and existing.status == ServiceStatus.INACTIVE):
+                    continue
+                try:
+                    if not existing:
+                        await store.register_service(ServiceRegistration(
+                            service_id=service_id, name=service_id, runtime_mode="managed_process",
+                            endpoint_url="http://127.0.0.1:1/mcp",
+                        ))
+                    await asyncio.to_thread(plugin_manager.stop_service, service_id)
+                    await aggregator.unmount_service(service_id)
+                    await store.update_service_status(service_id, ServiceStatus.DEGRADED)
+                except Exception:
+                    logger.exception("Unable to record builtin MCP failure for %s", service_id)
+    return summary
+
+
+@api_router.post("/services/sync-builtin", summary="同步官方内置 MCP 服务")
+async def sync_builtin_services_endpoint(request: Request, _admin: str = Depends(verify_admin)) -> Dict[str, Any]:
+    from src.config import load_config
+
+    config = getattr(request.app.state, "config", None) or load_config()
+    return await sync_builtin_services(get_store(request), get_aggregator(request), config)
 
 
 # --- 插件自助发布路由 ---

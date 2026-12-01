@@ -1,0 +1,771 @@
+# -*- coding: utf-8 -*-
+"""
+星环 DAAS 口径血缘与只读查询 MCP 服务 (daas-query v2.0.0)
+架构模式：纯 Python 极薄代理壳，复用 mcp-runner:latest 托管运行；
+通过 httpx.AsyncClient(trust_env=False) 转发至 sp-manager-backend 的 8 个内部只读 MCP 桥接接口。
+协议: FastMCP + streamable-http, GET /healthz
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+from typing import Any
+
+import httpx
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+try:
+    from mcp.server.mcpserver import Context, MCPServer
+except ModuleNotFoundError as exc:
+    if exc.name != "mcp.server.mcpserver":
+        raise
+    from mcp.server.fastmcp import Context, FastMCP
+
+    MCPServer = None
+
+SERVICE_VERSION = "2.0.0"
+MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
+MCP_PORT = int(os.getenv("MCP_PORT", "8000"))
+MCP_SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "daas-query")
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+)
+logger = logging.getLogger(MCP_SERVICE_NAME)
+
+STANDARD_ERROR_CODES = {
+    "INVALID_CREDENTIALS",
+    "READONLY_VIOLATION",
+    "DOWNSTREAM_UNAVAILABLE",
+    "NOT_FOUND",
+}
+
+# 允许单元测试注入自定义 httpx.AsyncBaseTransport（生产默认 None）
+_CUSTOM_HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None
+
+
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_int(value: Any, default: int, minimum: int = 1, maximum: int = 300) -> int:
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _get_settings() -> dict[str, Any]:
+    base_url = os.getenv("SP_MANAGER_BASE_URL", "http://127.0.0.1:8000").strip().rstrip("/")
+    prefix = os.getenv("SP_MANAGER_API_PREFIX", "/api/mcp").strip()
+    if not prefix:
+        prefix = "/api/mcp"
+    if not prefix.startswith("/"):
+        prefix = "/" + prefix
+    prefix = prefix.rstrip("/")
+    return {
+        "base_url": base_url,
+        "api_prefix": prefix,
+        "api_key": os.getenv("SP_MANAGER_API_KEY", "").strip(),
+        "timeout_seconds": _parse_int(os.getenv("SP_MANAGER_TIMEOUT_SECONDS"), 35, minimum=3, maximum=300),
+        "mock_mode": _parse_bool(os.getenv("MOCK_MODE"), False),
+    }
+
+
+def _extract_user_id(ctx: Context | None) -> str:
+    """仅从 ACH 网关透传的 X-Hub-User-Id 请求头提取操作工号，绝不读取原始 Authorization。"""
+    if ctx is None:
+        return "local-test"
+    try:
+        req_ctx = getattr(ctx, "request_context", None)
+        request = getattr(req_ctx, "request", None)
+        headers = getattr(request, "headers", None)
+        if headers:
+            uid = headers.get("x-hub-user-id") or headers.get("X-Hub-User-Id")
+            if uid and str(uid).strip():
+                return str(uid).strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _error_payload(error_code: str, message: str) -> dict[str, Any]:
+    code = error_code if error_code in STANDARD_ERROR_CODES else "DOWNSTREAM_UNAVAILABLE"
+    return {"ok": False, "error_code": code, "message": message}
+
+
+def _normalize_http_error(status_code: int, body: Any) -> dict[str, Any]:
+    """将 sp-manager 返回的 HTTP 状态码和 JSON 体映射为 ACH 标准错误协议。"""
+    if isinstance(body, dict):
+        raw_code = str(body.get("error_code", "")).strip()
+        raw_msg = str(body.get("message") or body.get("detail") or "").strip()
+        if raw_code in STANDARD_ERROR_CODES and raw_msg:
+            return {"ok": False, "error_code": raw_code, "message": raw_msg}
+        if status_code in (401, 403):
+            return _error_payload(
+                "INVALID_CREDENTIALS",
+                raw_msg or "sp-manager 内部鉴权失败，请检查 SP_MANAGER_API_KEY 与后端 MCP_BRIDGE_ENABLED 配置。",
+            )
+        if status_code == 404:
+            return _error_payload("NOT_FOUND", raw_msg or "未在 sp-manager 中找到目标资源或桥接路由。")
+        if status_code in (400, 422):
+            return _error_payload("READONLY_VIOLATION", raw_msg or "请求参数或 SQL 未通过 sp-manager 安全校验。")
+        return _error_payload(
+            "DOWNSTREAM_UNAVAILABLE",
+            raw_msg or f"sp-manager 返回异常状态码 HTTP {status_code}。",
+        )
+
+    if status_code in (401, 403):
+        return _error_payload(
+            "INVALID_CREDENTIALS",
+            "sp-manager 拒绝访问（HTTP 401/403），请检查 SP_MANAGER_API_KEY 配置。",
+        )
+    if status_code == 404:
+        return _error_payload("NOT_FOUND", "目标资源或 sp-manager MCP 桥接路径不存在（HTTP 404）。")
+    if status_code in (400, 422):
+        return _error_payload("READONLY_VIOLATION", f"请求被 sp-manager 拒绝（HTTP {status_code}）。")
+    return _error_payload("DOWNSTREAM_UNAVAILABLE", f"sp-manager 服务返回异常状态码 HTTP {status_code}。")
+
+
+async def _call_sp_manager(
+    method: str,
+    rel_path: str,
+    *,
+    ctx: Context | None,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    tool_name: str,
+    audit_hint: str = "",
+) -> dict[str, Any]:
+    """统一转发请求至 sp-manager 内部只读桥接接口（强制 trust_env=False 禁用代理）。"""
+    settings = _get_settings()
+    user_id = _extract_user_id(ctx)
+
+    if not settings["base_url"]:
+        return _error_payload("INVALID_CREDENTIALS", "未配置环境变量 SP_MANAGER_BASE_URL。")
+    if not settings["api_key"]:
+        return _error_payload(
+            "INVALID_CREDENTIALS",
+            "未配置环境变量 SP_MANAGER_API_KEY，无法调用 sp-manager 内部桥接接口（或开启 MOCK_MODE 联调）。",
+        )
+
+    clean_rel = rel_path if rel_path.startswith("/") else "/" + rel_path
+    url = f"{settings['base_url']}{settings['api_prefix']}{clean_rel}"
+
+    clean_params = {k: v for k, v in (params or {}).items() if v is not None}
+    clean_body = {k: v for k, v in (json_body or {}).items() if v is not None} if json_body is not None else None
+
+    headers = {
+        "Accept": "application/json",
+        "X-Internal-Api-Key": settings["api_key"],
+        "X-Hub-User-Id": user_id,
+    }
+
+    client_kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(settings["timeout_seconds"]),
+        "trust_env": False,
+    }
+    if _CUSTOM_HTTP_TRANSPORT is not None:
+        client_kwargs["transport"] = _CUSTOM_HTTP_TRANSPORT
+
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.request(
+                method=method.upper(),
+                url=url,
+                params=clean_params or None,
+                json=clean_body,
+                headers=headers,
+            )
+    except httpx.TimeoutException:
+        logger.warning("audit tool=%s user_id=%s hint=%s error=TIMEOUT", tool_name, user_id, audit_hint)
+        return _error_payload(
+            "DOWNSTREAM_UNAVAILABLE",
+            f"调用 sp-manager 接口超时（超过 {settings['timeout_seconds']} 秒），请缩小查询范围或稍后重试。",
+        )
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "audit tool=%s user_id=%s hint=%s error=%s",
+            tool_name,
+            user_id,
+            audit_hint,
+            exc.__class__.__name__,
+        )
+        return _error_payload(
+            "DOWNSTREAM_UNAVAILABLE",
+            f"无法连接 sp-manager 后端服务（{exc.__class__.__name__}），请检查内网连通性与 SP_MANAGER_BASE_URL。",
+        )
+
+    parsed_body: Any = None
+    try:
+        parsed_body = resp.json()
+    except ValueError:
+        parsed_body = None
+
+    if resp.status_code >= 400:
+        err = _normalize_http_error(resp.status_code, parsed_body)
+        logger.warning(
+            "audit tool=%s user_id=%s hint=%s status=%s error=%s",
+            tool_name,
+            user_id,
+            audit_hint,
+            resp.status_code,
+            err["error_code"],
+        )
+        return err
+
+    if not isinstance(parsed_body, dict):
+        logger.warning("audit tool=%s user_id=%s hint=%s error=INVALID_JSON", tool_name, user_id, audit_hint)
+        return _error_payload("DOWNSTREAM_UNAVAILABLE", "sp-manager 返回了非 JSON 格式响应。")
+
+    if parsed_body.get("ok") is False:
+        err = _normalize_http_error(resp.status_code, parsed_body)
+        logger.warning(
+            "audit tool=%s user_id=%s hint=%s error=%s",
+            tool_name,
+            user_id,
+            audit_hint,
+            err["error_code"],
+        )
+        return err
+
+    logger.info("audit tool=%s user_id=%s hint=%s ok=true", tool_name, user_id, audit_hint)
+    return parsed_body
+
+
+# ---------------------------------------------------------------------------
+# MOCK_MODE 内置演示数据（零外部依赖，便于 DSH + echarts-viz 全链路演练）
+# ---------------------------------------------------------------------------
+
+
+def _mock_search_sp_catalog(keyword: str, limit: int) -> dict[str, Any]:
+    kw = (keyword or "").strip().lower()
+    catalog = [
+        {
+            "procedure_id": 1001,
+            "database_name": "dw_mart",
+            "procedure_name": "P_RPT_BRANCH_DEPOSIT_LOAN",
+            "is_active": True,
+            "latest_version": 12,
+            "updated_at": "2026-11-28T09:15:00+08:00",
+            "biz_name": "各支行存贷款余额及不良率日报统计",
+            "metric_rules": "按日终快照汇总各营业网点人民币存款余额、贷款余额及不良率（剔除同业与内部往来户，单位：亿元）。",
+            "keywords": ["存贷款", "存款余额", "贷款余额", "不良率", "支行排名", "业绩"],
+            "write_tables": ["dw_mart.rpt_branch_deposit_loan"],
+            "owners": ["chenfei"],
+            "match_reasons": ["biz_name", "keywords"],
+        },
+        {
+            "procedure_id": 1002,
+            "database_name": "dw_mart",
+            "procedure_name": "P_RPT_INCLUSIVE_LOAN_TWO_INC",
+            "is_active": True,
+            "latest_version": 8,
+            "updated_at": "2026-11-25T16:40:00+08:00",
+            "biz_name": "普惠小微两增口径贷款行业与支行汇总",
+            "metric_rules": "单户授信总额 1000 万元以下（含）小微企业及个体工商户贷款，排除贴现及表外垫款。",
+            "keywords": ["普惠小微", "两增口径", "行业分布", "小微贷款"],
+            "write_tables": ["dw_mart.rpt_inclusive_loan_dist"],
+            "owners": ["chenfei"],
+            "match_reasons": ["biz_name", "write_tables"],
+        },
+    ]
+    matched = [
+        item
+        for item in catalog
+        if not kw
+        or kw in item["procedure_name"].lower()
+        or kw in item["biz_name"].lower()
+        or kw in item["metric_rules"].lower()
+        or any(kw in k.lower() for k in item["keywords"])
+        or any(kw in t.lower() for t in item["write_tables"])
+    ]
+    if not matched:
+        matched = catalog
+    return {"ok": True, "count": len(matched[:limit]), "items": matched[:limit]}
+
+
+def _mock_trace_sp_lineage(target: str, direction: str, depth: int) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "target": target,
+        "direction": direction,
+        "depth": depth,
+        "nodes": [
+            {"id": "ods.core_acct_bal_d", "type": "table", "label": "ods.core_acct_bal_d", "is_active": True},
+            {
+                "id": "dw_mart.P_RPT_BRANCH_DEPOSIT_LOAN",
+                "type": "procedure",
+                "label": "dw_mart.P_RPT_BRANCH_DEPOSIT_LOAN",
+                "is_active": True,
+            },
+            {
+                "id": "dw_mart.rpt_branch_deposit_loan",
+                "type": "table",
+                "label": "dw_mart.rpt_branch_deposit_loan",
+                "is_active": True,
+            },
+        ],
+        "edges": [
+            {
+                "source": "ods.core_acct_bal_d",
+                "target": "dw_mart.P_RPT_BRANCH_DEPOSIT_LOAN",
+                "edge_type": "read",
+                "procedure_name": "P_RPT_BRANCH_DEPOSIT_LOAN",
+                "line_number": 24,
+                "evidence": "FROM ods.core_acct_bal_d WHERE etl_dt = P_DATE",
+            },
+            {
+                "source": "dw_mart.P_RPT_BRANCH_DEPOSIT_LOAN",
+                "target": "dw_mart.rpt_branch_deposit_loan",
+                "edge_type": "write",
+                "procedure_name": "P_RPT_BRANCH_DEPOSIT_LOAN",
+                "line_number": 18,
+                "evidence": "INSERT INTO dw_mart.rpt_branch_deposit_loan",
+            },
+        ],
+        "dynamic_sql_warnings": [],
+    }
+
+
+def _mock_get_sp_detail(procedure_name: str, database_name: str | None, include_source: bool) -> dict[str, Any]:
+    sample_source = "\n".join(
+        [
+            "CREATE OR REPLACE PROCEDURE dw_mart.P_RPT_BRANCH_DEPOSIT_LOAN(IN P_DATE VARCHAR(10))",
+            "BEGIN",
+            "  DELETE FROM dw_mart.rpt_branch_deposit_loan WHERE etl_dt = P_DATE;",
+            "  INSERT INTO dw_mart.rpt_branch_deposit_loan",
+            "  SELECT etl_dt, org_id, org_name, SUM(dep_bal)/1e8, SUM(loan_bal)/1e8",
+            "  FROM ods.core_acct_bal_d",
+            "  WHERE etl_dt = P_DATE AND acct_type <> 'INTERBANK'",
+            "  GROUP BY etl_dt, org_id, org_name;",
+            "END;",
+        ]
+    )
+    return {
+        "ok": True,
+        "database_name": database_name or "dw_mart",
+        "procedure_name": procedure_name,
+        "is_active": True,
+        "latest_version": 12,
+        "dialect": "db2",
+        "owners": ["chenfei"],
+        "biz_name": "各支行存贷款余额及不良率日报统计",
+        "metric_rules": "按日终快照汇总各营业网点存款余额、贷款余额及不良率（剔除同业与保证金内部户，单位：亿元）。",
+        "keywords": ["存贷款", "支行排名", "不良率"],
+        "diff_summary": "v12 新增排除同业往来科目 INTERBANK，避免存款虚高。",
+        "read_tables": ["ods.core_acct_bal_d"],
+        "write_tables": ["dw_mart.rpt_branch_deposit_loan"],
+        "called_procedures": [],
+        "source_code": sample_source if include_source else None,
+        "source_truncated": False,
+        "source_total_chars": len(sample_source),
+    }
+
+
+def _mock_diagnose_sp_changes(target: str | None, days: int) -> dict[str, Any]:
+    diff_text = "\n".join(
+        [
+            "@@ -6,2 +6,3 @@",
+            "-  WHERE etl_dt = P_DATE",
+            "+  WHERE etl_dt = P_DATE",
+            "+    AND acct_type <> 'INTERBANK'",
+        ]
+    )
+    return {
+        "ok": True,
+        "target": target or "",
+        "days": days,
+        "related_procedures_count": 1,
+        "changes": [
+            {
+                "procedure_name": "P_RPT_BRANCH_DEPOSIT_LOAN",
+                "database_name": "dw_mart",
+                "from_version": 11,
+                "to_version": 12,
+                "changed_at": "2026-11-28T09:15:00+08:00",
+                "operator": "chenfei",
+                "change_summary": "口径调整：剔除同业往来户",
+                "diff_summary": "在 WHERE 条件中新增 AND acct_type <> 'INTERBANK'，导致部分支行存款口径较前日小幅下调。",
+                "diff": diff_text,
+                "diff_truncated": False,
+            }
+        ],
+    }
+
+
+def _mock_daas_datasources() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "count": 1,
+        "datasources": [
+            {
+                "datasource": "demo_daas",
+                "default_database": "dw_mart",
+                "description": "模拟星环数仓（MOCK_MODE），含支行存贷款与普惠小微行业分布跑批表",
+                "table_policy": "lineage_write_and_allowlist",
+            }
+        ],
+    }
+
+
+def _mock_daas_tables(datasource: str, keyword: str | None) -> dict[str, Any]:
+    kw = (keyword or "").strip().lower()
+    tables = [
+        {
+            "table_name": "dw_mart.rpt_branch_deposit_loan",
+            "table_type": "table",
+            "comment": "各支行存贷款余额及不良率日报统计",
+            "producer_procedure": "dw_mart.P_RPT_BRANCH_DEPOSIT_LOAN",
+        },
+        {
+            "table_name": "dw_mart.rpt_inclusive_loan_dist",
+            "table_type": "table",
+            "comment": "普惠小微两增口径贷款行业分布汇总",
+            "producer_procedure": "dw_mart.P_RPT_INCLUSIVE_LOAN_TWO_INC",
+        },
+    ]
+    matched = [t for t in tables if not kw or kw in t["table_name"].lower() or kw in t["comment"].lower()]
+    return {"ok": True, "datasource": datasource, "count": len(matched), "truncated": False, "tables": matched}
+
+
+def _mock_daas_describe(datasource: str, table_name: str) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "datasource": datasource,
+        "table_name": table_name,
+        "columns": [
+            {"name": "etl_dt", "type": "string", "comment": "统计日期", "masked": False},
+            {"name": "org_name", "type": "string", "comment": "支行名称", "masked": False},
+            {"name": "dep_bal_yi", "type": "double", "comment": "存款余额（亿元）", "masked": False},
+            {"name": "loan_bal_yi", "type": "double", "comment": "贷款余额（亿元）", "masked": False},
+            {"name": "npl_rate", "type": "double", "comment": "不良率（%）", "masked": False},
+            {"name": "cust_mgr_id", "type": "string", "comment": "责任人证件号（脱敏）", "masked": True},
+        ],
+        "sample_rows": [
+            {
+                "etl_dt": "2026-11-30",
+                "org_name": "营业部",
+                "dep_bal_yi": 68.5,
+                "loan_bal_yi": 52.3,
+                "npl_rate": 0.72,
+                "cust_mgr_id": "3206********1234",
+            },
+            {
+                "etl_dt": "2026-11-30",
+                "org_name": "长江镇支行",
+                "dep_bal_yi": 53.6,
+                "loan_bal_yi": 44.1,
+                "npl_rate": 0.68,
+                "cust_mgr_id": "3206********4567",
+            },
+        ],
+    }
+
+
+def _mock_daas_query(datasource: str, max_rows: int | None) -> dict[str, Any]:
+    rows = [
+        {"org_name": "营业部", "dep_bal_yi": 68.5, "loan_bal_yi": 52.3, "npl_rate": 0.72},
+        {"org_name": "长江镇支行", "dep_bal_yi": 53.6, "loan_bal_yi": 44.1, "npl_rate": 0.68},
+        {"org_name": "城南支行", "dep_bal_yi": 45.2, "loan_bal_yi": 36.8, "npl_rate": 0.85},
+        {"org_name": "城北支行", "dep_bal_yi": 41.0, "loan_bal_yi": 31.4, "npl_rate": 0.91},
+        {"org_name": "白蒲支行", "dep_bal_yi": 38.9, "loan_bal_yi": 29.7, "npl_rate": 1.05},
+    ]
+    limit = max(1, int(max_rows)) if max_rows is not None else 100
+    sliced = rows[:limit]
+    return {
+        "ok": True,
+        "datasource": datasource,
+        "columns": ["org_name", "dep_bal_yi", "loan_bal_yi", "npl_rate"],
+        "rows": sliced,
+        "row_count": len(sliced),
+        "truncated": len(rows) > limit,
+        "max_rows_applied": limit,
+        "execution_ms": 8.4,
+    }
+
+
+# ---------------------------------------------------------------------------
+# FastMCP 服务定义与 8 个 L1 只读工具
+# ---------------------------------------------------------------------------
+
+if MCPServer is None:
+    mcp = FastMCP(name=MCP_SERVICE_NAME, host=MCP_HOST, port=MCP_PORT)
+else:
+    mcp = MCPServer(name=MCP_SERVICE_NAME)
+
+
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(_request: Request) -> JSONResponse:
+    settings = _get_settings()
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "ok",
+            "service": MCP_SERVICE_NAME,
+            "version": SERVICE_VERSION,
+            "mode": "mock" if settings["mock_mode"] else "proxy",
+            "bridge_configured": bool(settings["base_url"] and settings["api_key"]),
+            "api_prefix": settings["api_prefix"],
+        },
+    )
+
+
+@mcp.tool()
+async def search_sp_catalog(
+    keyword: str,
+    database_name: str | None = None,
+    active_only: bool = True,
+    limit: int = 15,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """按中文业务词、指标名、跑批表名或存储过程名检索星环口径库与产出表。"""
+    kw = (keyword or "").strip()
+    if not kw:
+        return _error_payload("READONLY_VIOLATION", "参数 keyword 不能为空。")
+    safe_limit = _parse_int(limit, 15, minimum=1, maximum=50)
+    if _get_settings()["mock_mode"]:
+        return _mock_search_sp_catalog(kw, safe_limit)
+    return await _call_sp_manager(
+        "GET",
+        "/sp/search/",
+        ctx=ctx,
+        params={
+            "keyword": kw,
+            "database_name": database_name.strip() if database_name and database_name.strip() else None,
+            "active_only": "true" if active_only else "false",
+            "limit": safe_limit,
+        },
+        tool_name="search_sp_catalog",
+        audit_hint=f"kw={kw[:32]}",
+    )
+
+
+@mcp.tool()
+async def trace_sp_lineage(
+    target: str,
+    direction: str = "both",
+    depth: int = 2,
+    active_only: bool = True,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """基于血缘图谱追踪指定物理表或存储过程的上下游依赖关系（1~3 跳）。"""
+    clean_target = (target or "").strip()
+    if not clean_target:
+        return _error_payload("READONLY_VIOLATION", "参数 target 不能为空。")
+    clean_dir = (direction or "both").strip().lower()
+    if clean_dir not in {"upstream", "downstream", "both"}:
+        return _error_payload("READONLY_VIOLATION", "参数 direction 仅支持 upstream / downstream / both。")
+    safe_depth = _parse_int(depth, 2, minimum=1, maximum=3)
+    if _get_settings()["mock_mode"]:
+        return _mock_trace_sp_lineage(clean_target, clean_dir, safe_depth)
+    return await _call_sp_manager(
+        "GET",
+        "/sp/lineage/",
+        ctx=ctx,
+        params={
+            "target": clean_target,
+            "direction": clean_dir,
+            "depth": safe_depth,
+            "active_only": "true" if active_only else "false",
+        },
+        tool_name="trace_sp_lineage",
+        audit_hint=f"target={clean_target[:64]}",
+    )
+
+
+@mcp.tool()
+async def get_sp_detail(
+    procedure_name: str,
+    database_name: str | None = None,
+    include_source: bool = True,
+    max_source_chars: int = 12000,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """获取指定星环存储过程的元数据、AI 业务口径、审计摘要、读写表与源码。"""
+    clean_proc = (procedure_name or "").strip()
+    if not clean_proc:
+        return _error_payload("READONLY_VIOLATION", "参数 procedure_name 不能为空。")
+    safe_chars = _parse_int(max_source_chars, 12000, minimum=500, maximum=30000)
+    if _get_settings()["mock_mode"]:
+        return _mock_get_sp_detail(clean_proc, database_name, include_source)
+    return await _call_sp_manager(
+        "GET",
+        "/sp/detail/",
+        ctx=ctx,
+        params={
+            "procedure_name": clean_proc,
+            "database_name": database_name.strip() if database_name and database_name.strip() else None,
+            "include_source": "true" if include_source else "false",
+            "max_source_chars": safe_chars,
+        },
+        tool_name="get_sp_detail",
+        audit_hint=f"proc={clean_proc[:64]}",
+    )
+
+
+@mcp.tool()
+async def diagnose_sp_changes(
+    target: str | None = None,
+    days: int = 15,
+    depth: int = 2,
+    limit: int = 20,
+    max_diff_chars: int = 4000,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """排查指定表/存储过程及其上游血缘链路在近 N 天内的版本变更、Diff 与改动归因。"""
+    safe_days = _parse_int(days, 15, minimum=1, maximum=90)
+    safe_depth = _parse_int(depth, 2, minimum=1, maximum=3)
+    safe_limit = _parse_int(limit, 20, minimum=1, maximum=50)
+    safe_diff_chars = _parse_int(max_diff_chars, 4000, minimum=500, maximum=20000)
+    clean_target = target.strip() if target and target.strip() else None
+    if _get_settings()["mock_mode"]:
+        return _mock_diagnose_sp_changes(clean_target, safe_days)
+    return await _call_sp_manager(
+        "GET",
+        "/sp/recent-changes/",
+        ctx=ctx,
+        params={
+            "target": clean_target,
+            "days": safe_days,
+            "depth": safe_depth,
+            "limit": safe_limit,
+            "max_diff_chars": safe_diff_chars,
+        },
+        tool_name="diagnose_sp_changes",
+        audit_hint=f"target={(clean_target or 'ALL')[:64]}",
+    )
+
+
+@mcp.tool()
+async def list_datasources(ctx: Context = None) -> dict[str, Any]:
+    """列出当前已启用且允许查询的星环 DAAS 数据源别名与业务说明。"""
+    if _get_settings()["mock_mode"]:
+        return _mock_daas_datasources()
+    return await _call_sp_manager(
+        "GET",
+        "/daas/datasources/",
+        ctx=ctx,
+        tool_name="list_datasources",
+    )
+
+
+@mcp.tool()
+async def list_tables(
+    datasource: str,
+    schema: str | None = None,
+    keyword: str | None = None,
+    limit: int = 200,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """列出指定星环数据源中允许访问的表或视图（融合血缘产出表与 system.tables_v）。"""
+    clean_ds = (datasource or "").strip()
+    if not clean_ds:
+        return _error_payload("READONLY_VIOLATION", "参数 datasource 不能为空。")
+    safe_limit = _parse_int(limit, 200, minimum=1, maximum=200)
+    if _get_settings()["mock_mode"]:
+        return _mock_daas_tables(clean_ds, keyword)
+    return await _call_sp_manager(
+        "GET",
+        "/daas/tables/",
+        ctx=ctx,
+        params={
+            "datasource": clean_ds,
+            "schema": schema.strip() if schema and schema.strip() else None,
+            "keyword": keyword.strip() if keyword and keyword.strip() else None,
+            "limit": safe_limit,
+        },
+        tool_name="list_tables",
+        audit_hint=f"ds={clean_ds}",
+    )
+
+
+@mcp.tool()
+async def describe_table(
+    datasource: str,
+    table_name: str,
+    sample_rows: int | None = None,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """查看星环指定表的字段定义、类型注释、脱敏列标记及脱敏样例数据。"""
+    clean_ds = (datasource or "").strip()
+    clean_tbl = (table_name or "").strip()
+    if not clean_ds or not clean_tbl:
+        return _error_payload("READONLY_VIOLATION", "参数 datasource 与 table_name 均不能为空。")
+    safe_sample = _parse_int(sample_rows, 3, minimum=0, maximum=20) if sample_rows is not None else None
+    if _get_settings()["mock_mode"]:
+        return _mock_daas_describe(clean_ds, clean_tbl)
+    return await _call_sp_manager(
+        "GET",
+        "/daas/describe/",
+        ctx=ctx,
+        params={
+            "datasource": clean_ds,
+            "table_name": clean_tbl,
+            "sample_rows": safe_sample,
+        },
+        tool_name="describe_table",
+        audit_hint=f"ds={clean_ds},tbl={clean_tbl[:64]}",
+    )
+
+
+@mcp.tool()
+async def execute_readonly_query(
+    datasource: str,
+    sql: str,
+    max_rows: int | None = None,
+    columns_format: str | None = None,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """
+    在指定星环数据源上执行单条只读 SQL，返回标准 columns 与 rows（可直接传给 echarts-viz 绘图）。
+    提示：对于配置了脱敏列的数据源，请直接投影原始列名，不要对字段重命名或包裹表达式。
+    """
+    clean_ds = (datasource or "").strip()
+    clean_sql = (sql or "").strip()
+    if not clean_ds or not clean_sql:
+        return _error_payload("READONLY_VIOLATION", "参数 datasource 与 sql 均不能为空。")
+
+    clean_fmt: str | None = None
+    if columns_format is not None and str(columns_format).strip():
+        clean_fmt = str(columns_format).strip().lower()
+        if clean_fmt not in {"lower", "upper", "raw"}:
+            return _error_payload("READONLY_VIOLATION", "参数 columns_format 仅支持 lower / upper / raw。")
+
+    if _get_settings()["mock_mode"]:
+        return _mock_daas_query(clean_ds, max_rows)
+
+    sql_sha = hashlib.sha256(clean_sql.encode("utf-8")).hexdigest()[:12]
+    body: dict[str, Any] = {
+        "datasource": clean_ds,
+        "sql": clean_sql,
+    }
+    if max_rows is not None:
+        body["max_rows"] = _parse_int(max_rows, 100, minimum=1, maximum=500)
+    if clean_fmt is not None:
+        body["columns_format"] = clean_fmt
+
+    return await _call_sp_manager(
+        "POST",
+        "/daas/query/",
+        ctx=ctx,
+        json_body=body,
+        tool_name="execute_readonly_query",
+        audit_hint=f"ds={clean_ds},sql_sha={sql_sha}",
+    )
+
+
+if __name__ == "__main__":
+    if MCPServer is None:
+        mcp.run(transport="streamable-http")
+    else:
+        mcp.run(transport="streamable-http", host=MCP_HOST, port=MCP_PORT)

@@ -41,6 +41,8 @@ class HubConfig(BaseSettings):
     hub_name: str = Field(default="AI Capability Hub", description="Hub 实例名称")
     hub_version: str = Field(default="0.2.2", description="Hub 版本号")
     hub_env: str = Field(default="development", description="运行环境: development / test / production")
+    auto_sync_builtin_services: bool = Field(default=False)
+    builtin_services_override: Optional[str] = Field(default=None, validation_alias="HUB_BUILTIN_SERVICES")
     host: str = Field(default="0.0.0.0", description="监听地址")
     port: int = Field(default=8080, description="监听端口")
     database_url: str = Field(

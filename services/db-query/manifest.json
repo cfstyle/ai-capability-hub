@@ -1,0 +1,95 @@
+{
+  "service_id": "db-query",
+  "name": "多源数据库只读查询",
+  "version": "1.0.0",
+  "description": "面向行内关系型数据库的统一受控只读查询服务（支持 SQLite、MySQL、GoldenDB、GBase 8a/8c），提供数据源列表、表检索、表结构与脱敏样例查看及只读 SQL 执行，输出标准 rows 结构可直接衔接 echarts-viz 生成分析图表。",
+  "entrypoint": "server.py",
+  "transport": "streamable-http",
+  "health_check": "/healthz",
+  "env_schema": [
+    {
+      "key": "DB_DATASOURCES_JSON",
+      "label": "数据源连接配置 (JSON)",
+      "type": "json",
+      "required": false,
+      "secret": true,
+      "placeholder": "{\"biz_mysql\": {\"type\": \"mysql\", \"host\": \"10.0.0.1\", \"port\": 3306, \"database\": \"biz_db\", \"username\": \"readonly\", \"password\": \"***\", \"description\": \"业务明细库\"}}",
+      "description": "按数据源别名配置的 JSON 对象，支持 type 为 sqlite / mysql / goldendb / gbase8a / gbase8c，可选 allowed_tables 与 masked_columns。"
+    },
+    {
+      "key": "DB_DEFAULT_MAX_ROWS",
+      "label": "默认最大返回行数",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "100",
+      "description": "未显式传入 max_rows 时的默认返回行数上限（建议 50~200）。"
+    },
+    {
+      "key": "DB_HARD_MAX_ROWS",
+      "label": "单次查询硬上限行数",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "500",
+      "description": "单次查询不可突破的最大返回行数硬上限，防止大结果集撑爆上下文。"
+    },
+    {
+      "key": "DB_QUERY_TIMEOUT_SECONDS",
+      "label": "查询超时时间（秒）",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "15",
+      "description": "数据库连接与 SQL 执行超时阈值（秒）。"
+    },
+    {
+      "key": "DB_SAMPLE_ROWS",
+      "label": "表结构样例行数",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "3",
+      "description": "调用 describe_table 时附带的脱敏样例行数（设为 0 则不返回样例）。"
+    },
+    {
+      "key": "MOCK_MODE",
+      "label": "启用内置金融演示库",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "开启后自动挂载内置 SQLite 演示库（demo_bank），便于无外部数据库时直接联调查数与出图。"
+    }
+  ],
+  "tools": [
+    {
+      "name": "list_datasources",
+      "description": "列出当前已启用且可访问的数据库数据源别名、数据库类型及业务说明（不包含敏感连接串）。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "list_tables",
+      "description": "列出指定数据源中的表或视图名称及注释，支持按关键字模糊过滤。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "describe_table",
+      "description": "查看指定表的字段名、数据类型、字段注释及最多 N 行脱敏样例数据，辅助生成准确 SQL。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "execute_readonly_query",
+      "description": "在指定数据源上执行单条只读 SQL 查询（仅支持 SELECT / WITH / SHOW / DESC / EXPLAIN），返回 columns 与 rows 对象数组，可直接传给 echarts-viz 绘图。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    }
+  ]
+}
