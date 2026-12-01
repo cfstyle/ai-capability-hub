@@ -1305,6 +1305,88 @@ class RegistryStore:
 
         return await asyncio.to_thread(_sync_op)
 
+    async def get_user_usage(self, user_id: str) -> Dict[str, Any]:
+        """按员工 user_id 聚合个人 MCP 调用统计、Top 5 常用服务与近 7 日趋势"""
+        from datetime import timedelta
+
+        def _sync_op() -> Dict[str, Any]:
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                now_utc = datetime.now(timezone.utc)
+                today_str = now_utc.strftime("%Y-%m-%d")
+                month_str = now_utc.strftime("%Y-%m")
+                days = [(now_utc - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+                start_day = days[0]
+
+                cur.execute("""
+                    SELECT
+                        COUNT(*) as total_calls,
+                        COALESCE(SUM(CASE WHEN substr(timestamp, 1, 10) = ? THEN 1 ELSE 0 END), 0) as today_calls,
+                        COALESCE(SUM(CASE WHEN substr(timestamp, 1, 7) = ? THEN 1 ELSE 0 END), 0) as month_calls,
+                        COALESCE(SUM(CASE WHEN LOWER(result_status) = 'success' THEN 1 ELSE 0 END), 0) as success_calls
+                    FROM invocation_logs
+                    WHERE user_id = ?
+                """, (today_str, month_str, user_id))
+                row = cur.fetchone()
+                total_calls = row["total_calls"] if row else 0
+                today_calls = row["today_calls"] if row else 0
+                month_calls = row["month_calls"] if row else 0
+                success_calls = row["success_calls"] if row else 0
+                success_rate = round((success_calls / total_calls) * 100, 1) if total_calls > 0 else 0.0
+
+                cur.execute("""
+                    SELECT
+                        l.service_id as service_id,
+                        COALESCE(NULLIF(s.name, ''), l.service_id) as service_name,
+                        COUNT(*) as calls,
+                        COALESCE(SUM(CASE WHEN LOWER(l.result_status) = 'success' THEN 1 ELSE 0 END), 0) as succ
+                    FROM invocation_logs l
+                    LEFT JOIN services s ON l.service_id = s.id
+                    WHERE l.user_id = ?
+                    GROUP BY l.service_id
+                    ORDER BY calls DESC, l.service_id ASC
+                    LIMIT 5
+                """, (user_id,))
+                top_services = [
+                    {
+                        "service_id": item["service_id"],
+                        "service_name": item["service_name"],
+                        "calls": item["calls"],
+                        "success_rate": round((item["succ"] / item["calls"]) * 100, 1) if item["calls"] > 0 else 0.0,
+                    }
+                    for item in cur.fetchall()
+                ]
+
+                cur.execute("""
+                    SELECT
+                        substr(timestamp, 1, 10) as log_day,
+                        COUNT(*) as day_total,
+                        COALESCE(SUM(CASE WHEN LOWER(result_status) = 'success' THEN 1 ELSE 0 END), 0) as day_succ
+                    FROM invocation_logs
+                    WHERE user_id = ? AND substr(timestamp, 1, 10) >= ?
+                    GROUP BY log_day
+                """, (user_id, start_day))
+                trend_map = {r["log_day"]: (r["day_total"], r["day_succ"]) for r in cur.fetchall()}
+                daily_trends = [
+                    {
+                        "date": d,
+                        "calls": trend_map.get(d, (0, 0))[0],
+                        "success_calls": trend_map.get(d, (0, 0))[1],
+                    }
+                    for d in days
+                ]
+
+                return {
+                    "today_calls": today_calls,
+                    "month_calls": month_calls,
+                    "total_calls": total_calls,
+                    "success_rate": success_rate,
+                    "top_services": top_services,
+                    "daily_trends": daily_trends,
+                }
+
+        return await asyncio.to_thread(_sync_op)
+
     async def list_portal_capabilities(
         self,
         q: Optional[str] = None,

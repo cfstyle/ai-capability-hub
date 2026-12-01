@@ -11,7 +11,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from src.main import app
+from src.main import build_app
 from src.registry.models import (
     RegisteredTool,
     ServiceRegistration,
@@ -22,10 +22,16 @@ from src.registry.store import RegistryStore
 
 
 @pytest.fixture
-def test_client():
-    """构建测试客户端并获取应用内的 store"""
-    with TestClient(app) as client:
-        store = app.state.store
+def test_client(tmp_path, monkeypatch):
+    """构建测试客户端并隔离测试数据库"""
+    from src.config import load_config
+
+    monkeypatch.setenv("HUB_DATABASE_URL", f"sqlite:///{tmp_path / 'portal_test.db'}")
+    monkeypatch.setenv("HUB_UPSTREAM_SERVICES", "[]")
+    load_config.cache_clear()
+    isolated_app = build_app()
+    with TestClient(isolated_app) as client:
+        store = isolated_app.state.store
         yield client, store
 
 
@@ -178,3 +184,93 @@ def test_portal_real_statistics_increase(test_client):
     items = caps_resp.json()
     stat_item = next(it for it in items if it["id"] == unique_svc_id)
     assert stat_item["call_count"] == 2
+
+
+def test_portal_my_usage_requires_auth_and_aggregates(test_client):
+    """测试 /api/v1/portal/my-usage 鉴权及按员工聚合统计"""
+    client, store = test_client
+
+    import asyncio
+    from datetime import datetime, timezone
+    from src.governance.auth import USER_SCOPES, create_access_token
+
+    # 未登录应返回 401
+    unauth = client.get("/api/v1/portal/my-usage")
+    assert unauth.status_code == 401
+
+    user_id = "emp-usage-001"
+    other_user = "emp-usage-002"
+    svc_a = "svc_usage_alpha"
+    svc_b = "svc_usage_beta"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    async def _setup():
+        await store.register_service(ServiceRegistration(
+            service_id=svc_a,
+            name="债券估值查询",
+            endpoint_url="http://mock:8081/mcp",
+            description="A",
+            owner="test",
+        ))
+        await store.register_service(ServiceRegistration(
+            service_id=svc_b,
+            name="利率曲线分析",
+            endpoint_url="http://mock:8082/mcp",
+            description="B",
+            owner="test",
+        ))
+        await store.save_invocation_log({
+            "timestamp": now_iso,
+            "user_id": user_id,
+            "service_id": svc_a,
+            "tool_name": f"{svc_a}__query",
+            "result_status": "success",
+            "duration_ms": 10.0,
+        })
+        await store.save_invocation_log({
+            "timestamp": now_iso,
+            "user_id": user_id,
+            "service_id": svc_a,
+            "tool_name": f"{svc_a}__query",
+            "result_status": "error",
+            "duration_ms": 20.0,
+        })
+        await store.save_invocation_log({
+            "timestamp": now_iso,
+            "user_id": user_id,
+            "service_id": svc_b,
+            "tool_name": f"{svc_b}__curve",
+            "result_status": "success",
+            "duration_ms": 15.0,
+        })
+        # 其他员工的调用不应混入
+        await store.save_invocation_log({
+            "timestamp": now_iso,
+            "user_id": other_user,
+            "service_id": svc_a,
+            "tool_name": f"{svc_a}__query",
+            "result_status": "success",
+            "duration_ms": 10.0,
+        })
+
+    asyncio.run(_setup())
+
+    token = create_access_token(user_id=user_id, scopes=USER_SCOPES)
+    resp = client.get("/api/v1/portal/my-usage", headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["today_calls"] == 3
+    assert data["month_calls"] == 3
+    assert data["total_calls"] == 3
+    assert data["success_rate"] == 66.7
+    assert len(data["daily_trends"]) == 7
+    assert data["daily_trends"][-1]["calls"] == 3
+    assert data["daily_trends"][-1]["success_calls"] == 2
+    assert len(data["top_services"]) == 2
+    assert data["top_services"][0]["service_id"] == svc_a
+    assert data["top_services"][0]["service_name"] == "债券估值查询"
+    assert data["top_services"][0]["calls"] == 2
+    assert data["top_services"][0]["success_rate"] == 50.0
+    assert data["top_services"][1]["service_id"] == svc_b
+    assert data["top_services"][1]["calls"] == 1
+    assert data["top_services"][1]["success_rate"] == 100.0

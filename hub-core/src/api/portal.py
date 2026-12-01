@@ -441,3 +441,16 @@ async def unbind_portal_service_binding(
     return {"status": "ok", "service_id": service_id, "unbound": success}
 
 
+@portal_router.get(
+    "/my-usage",
+    summary="获取当前登录员工的个人 MCP 调用统计",
+)
+async def get_portal_my_usage(request: Request) -> dict:
+    """按当前员工 user_id 聚合今日/本月/累计调用、成功率、Top 5 服务及近 7 日趋势"""
+    store = _get_store(request)
+    ctx_user = get_current_user()
+    if not ctx_user or not ctx_user.sub or ctx_user.sub.lower() == "guest":
+        raise HTTPException(status_code=401, detail="请先登录企业工号")
+    return await store.get_user_usage(ctx_user.sub)
+
+
