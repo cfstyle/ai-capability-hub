@@ -144,7 +144,7 @@ else
     fi
 fi
 
-mkdir -p -- data/shared-packages data/wheels
+mkdir -p -- data logs data/shared-packages data/wheels
 
 echo "[ACH] 校验 Compose 配置并离线拉起服务..."
 "${compose[@]}" -f docker-compose.yml -f docker-compose.prod.yml config --quiet

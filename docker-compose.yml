@@ -7,8 +7,8 @@ services:
     ports:
       - "${HUB_PORT:-8080}:8080"
     volumes:
-      - hub-data:/app/data
-      - hub-logs:/app/logs
+      - ./data:/app/data
+      - ./logs:/app/logs
       - ./services:/app/services
       - ./data/shared-packages:/shared-packages:ro
       - ./data/wheels:/wheels:ro
@@ -38,10 +38,6 @@ services:
       - hub-internal
       - rgone-net
     restart: unless-stopped
-
-volumes:
-  hub-data:
-  hub-logs:
 
 networks:
   hub-internal:

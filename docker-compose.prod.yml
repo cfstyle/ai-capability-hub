@@ -1,7 +1,7 @@
 # 生产环境 Compose 覆盖配置
 # 用法：docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build
 # 必须先在环境变量或 .env 中配置强随机 HUB_ADMIN_API_KEY 与 HUB_CREDENTIAL_ENCRYPTION_KEY，
-# 确保重建容器并保留 hub-data 数据卷后，历史加密凭据仍可正确解密。
+# 确保重建容器并保留 ./data 目录后，历史加密凭据仍可正确解密。
 
 services:
   hub-core:
