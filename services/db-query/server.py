@@ -608,7 +608,7 @@ class DatasourceManager:
                     f"SQLite 数据源 `{alias}` 对应的数据库文件不存在。",
                 )
             return create_engine(
-                f"sqlite:///{resolved.as_uri()}?mode=ro&uri=true",
+                f"sqlite:///file:{resolved.as_posix()}?mode=ro&uri=true",
                 connect_args={"timeout": timeout_seconds},
             )
 

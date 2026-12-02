@@ -143,3 +143,30 @@ def test_mock_mode_and_healthz(monkeypatch: pytest.MonkeyPatch) -> None:
     assert q_res["ok"] is True
     assert q_res["row_count"] == 3
     assert q_res["rows"][0]["manager_phone"] == "138****5601"
+
+
+def test_sqlite_file_engine_is_strictly_readonly(sqlite_env: Path) -> None:
+    """本地 SQLite 文件数据源应以 mode=ro&uri=true 打开：可读但写操作被底层阻断"""
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+
+    svc = server.DatasourceManager()
+    engine = svc._build_engine(
+        "test_sqlite",
+        {"type": "sqlite", "path": str(sqlite_env)},
+        timeout_seconds=5,
+    )
+    try:
+        with engine.connect() as conn:
+            count = conn.execute(text("SELECT COUNT(*) FROM branch_kpi")).scalar_one()
+            assert count == 3
+
+            with pytest.raises(OperationalError):
+                conn.execute(
+                    text(
+                        "INSERT INTO branch_kpi (branch_code, branch_name, deposit_amt, owner_mobile) "
+                        "VALUES ('999', '非法写入', 0.0, '13000000000')"
+                    )
+                )
+    finally:
+        engine.dispose()

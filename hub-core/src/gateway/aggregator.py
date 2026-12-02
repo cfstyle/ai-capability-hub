@@ -75,7 +75,12 @@ class HubAggregator:
             cred_ctx = current_invocation_credential_cv.get()
             if cred_ctx and cred_ctx.get("service_id") == service_id:
                 env = os.getenv("HUB_ENV", "development").lower()
-                if env == "production" and urlparse(endpoint_url).scheme.lower() != "https":
+                parsed_endpoint = urlparse(endpoint_url)
+                is_loopback_http = (
+                    parsed_endpoint.scheme.lower() == "http"
+                    and (parsed_endpoint.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+                )
+                if env == "production" and parsed_endpoint.scheme.lower() != "https" and not is_loopback_http:
                     raise PermissionError(
                         f"Security policy violation: Refusing to send credentials over unprotected transport '{endpoint_url}' in production."
                     )

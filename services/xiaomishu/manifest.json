@@ -20,7 +20,7 @@
       "type": "boolean",
       "required": false,
       "secret": false,
-      "default": "true",
+      "default": "false",
       "placeholder": "true / false",
       "description": "外网或本机联调时开启；切入行内生产环境务必关闭（false）"
     },
