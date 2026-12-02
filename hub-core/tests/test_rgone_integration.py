@@ -386,8 +386,12 @@ def test_stateless_http_mcp_without_session_id(integrated_client):
 
 
 def test_startup_ticm_manifest_sync_and_backfill_preserves_trust(tmp_path, monkeypatch):
-    """启动时自动同步 services/ticm-mcp/manifest.json 的凭据字段与工具策略，并在旧库平滑补全时不覆盖信任状态"""
+    """启动时自动同步 fixtures/ticm-mcp/manifest.json 的凭据字段与工具策略，并在旧库平滑补全时不覆盖信任状态"""
     import json
+    from pathlib import Path
+    from src.gateway.plugin_manager import plugin_manager
+
+    monkeypatch.setattr(plugin_manager, "services_dir", Path(__file__).resolve().parent / "fixtures")
 
     db_file = tmp_path / "ticm_manifest_sync.db"
     rgone_secret = "test-rgone-shared-jwt-secret-9988"

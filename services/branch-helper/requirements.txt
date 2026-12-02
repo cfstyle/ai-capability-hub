@@ -1,2 +1,0 @@
-fastmcp>=2.0.0
-starlette>=0.37.0

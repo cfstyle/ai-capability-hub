@@ -211,7 +211,7 @@ async def test_ticm_credential_binding_and_dual_user_isolation(test_setup):
         # 通过独立 mock_ticm_backend ASGI 测试登录与 Cookie 隔离
         import importlib.util
         from pathlib import Path
-        backend_path = Path(__file__).resolve().parent.parent.parent / "services" / "ticm-mcp" / "mock_ticm_backend.py"
+        backend_path = Path(__file__).resolve().parent / "fixtures" / "ticm-mcp" / "mock_ticm_backend.py"
         spec = importlib.util.spec_from_file_location("ticm_backend_mod", str(backend_path))
         backend_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(backend_mod)

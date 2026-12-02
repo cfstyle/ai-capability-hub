@@ -1,11 +1,12 @@
 # 生产环境 Compose 覆盖配置
-# 用法：docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# 用法：docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build
 # 必须先在环境变量或 .env 中配置强随机 HUB_ADMIN_API_KEY 与 HUB_CREDENTIAL_ENCRYPTION_KEY，
 # 确保重建容器并保留 hub-data 数据卷后，历史加密凭据仍可正确解密。
-version: "3.9"
 
 services:
   hub-core:
+    image: ai-capability-hub-hub-core:latest
+    pull_policy: never
     environment:
       - HUB_ENV=production
       - HUB_LOG_LEVEL=${HUB_LOG_LEVEL:-INFO}
@@ -18,7 +19,7 @@ services:
       - HUB_HUB_JWT_ISSUER=${HUB_HUB_JWT_ISSUER:-${HUB_JWT_ISSUER:-ai-capability-hub}}
       - HUB_TRUST_RGONE_ADMIN_JWT=${HUB_TRUST_RGONE_ADMIN_JWT:-true}
       - HUB_INTERNAL_SERVICE_SECRET=${HUB_INTERNAL_SERVICE_SECRET:?HUB_INTERNAL_SERVICE_SECRET must be set in production}
-      - TICM_ENDPOINT_URL=${TICM_ENDPOINT_URL:-https://ticm-mcp:8081/mcp}
+      - HUB_UPSTREAM_SERVICES=${HUB_UPSTREAM_SERVICES:-[]}
       - HUB_AUTO_SYNC_BUILTIN_SERVICES=${HUB_AUTO_SYNC_BUILTIN_SERVICES:-true}
       - HUB_BUILTIN_SERVICES=${HUB_BUILTIN_SERVICES:-}
       - SERVICES_DIR=/app/services

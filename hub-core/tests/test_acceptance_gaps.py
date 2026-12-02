@@ -236,9 +236,9 @@ async def test_trust_binding_version_endpoint_and_production_transport(tmp_path,
 @pytest.mark.anyio
 async def test_ticm_real_http_boundaries_and_portal_four_states(tmp_path, monkeypatch, caplog):
     """验收缺口 1(日志无session) + 2(工具级免凭据日历) + 3(分离TICM业务接口+并发双客户端+改密重登+解绑隔离) + 4(门户四状态)"""
-    root = Path(__file__).resolve().parents[2]
-    backend_mod = _load_module("mock_ticm_backend_e2e", root / "services" / "ticm-mcp" / "mock_ticm_backend.py")
-    ticm_mod = _load_module("ticm_mcp_e2e", root / "services" / "ticm-mcp" / "server.py")
+    fixtures_dir = Path(__file__).resolve().parent / "fixtures" / "ticm-mcp"
+    backend_mod = _load_module("mock_ticm_backend_e2e", fixtures_dir / "mock_ticm_backend.py")
+    ticm_mod = _load_module("ticm_mcp_e2e", fixtures_dir / "server.py")
 
     # 1. 启动独立的模拟 TICM 业务后端 HTTP 服务
     backend_app = backend_mod.build_backend_app()

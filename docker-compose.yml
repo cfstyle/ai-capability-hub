@@ -1,7 +1,6 @@
-version: "3.9"
-
 services:
   hub-core:
+    image: ai-capability-hub-hub-core:latest
     build:
       context: .
       dockerfile: hub-core/Dockerfile
@@ -25,7 +24,7 @@ services:
       - HUB_HUB_JWT_ISSUER=${HUB_HUB_JWT_ISSUER:-${HUB_JWT_ISSUER:-ai-capability-hub}}
       - HUB_TRUST_RGONE_ADMIN_JWT=${HUB_TRUST_RGONE_ADMIN_JWT:-true}
       - HUB_INTERNAL_SERVICE_SECRET=${HUB_INTERNAL_SERVICE_SECRET:-}
-      - TICM_ENDPOINT_URL=http://ticm-mcp:8081/mcp
+      - HUB_UPSTREAM_SERVICES=${HUB_UPSTREAM_SERVICES:-[]}
       - HUB_AUTO_SYNC_BUILTIN_SERVICES=${HUB_AUTO_SYNC_BUILTIN_SERVICES:-true}
       - HUB_BUILTIN_SERVICES=${HUB_BUILTIN_SERVICES:-}
       - SERVICES_DIR=/app/services
@@ -35,51 +34,9 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-    depends_on:
-      ticm-mcp:
-        condition: service_healthy
-      message-mcp:
-        condition: service_healthy
     networks:
       - hub-internal
       - rgone-net
-    restart: unless-stopped
-
-  ticm-mcp:
-    image: mcp-runner:latest
-    working_dir: /app
-    volumes:
-      - ./services/ticm-mcp:/app:ro
-      - ./data/shared-packages:/shared-packages:ro
-      - ./data/wheels:/wheels:ro
-    environment:
-      - TICM_HOST=0.0.0.0
-      - PYTHONDONTWRITEBYTECODE=1
-    command: ["python", "server.py"]
-    expose:
-      - "8081"
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8081/healthz"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-    networks:
-      - hub-internal
-    restart: unless-stopped
-
-  message-mcp:
-    build:
-      context: ./services/message-mcp
-      dockerfile: Dockerfile
-    expose:
-      - "8082"
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8082/healthz"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-    networks:
-      - hub-internal
     restart: unless-stopped
 
 volumes:

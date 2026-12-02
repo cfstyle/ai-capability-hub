@@ -7,7 +7,7 @@ from fastmcp import Client
 
 
 def test_ticm_bond_detail_known_and_unknown_codes():
-    server_path = Path(__file__).resolve().parents[2] / "services" / "ticm-mcp" / "server.py"
+    server_path = Path(__file__).resolve().parent / "fixtures" / "ticm-mcp" / "server.py"
     server = runpy.run_path(str(server_path))["mcp"]
 
     async def check_tool():
