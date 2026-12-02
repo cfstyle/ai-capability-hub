@@ -1,0 +1,57 @@
+{
+  "manifest_version": "1.0.0",
+  "service_id": "rgone-portal",
+  "name": "RgOne 案例投稿",
+  "version": "1.0.0",
+  "description": "在 DeepSeek Harness 对话中将最佳实践、工作流或排障实录一键投稿至 RgOne 案例广场，提交后进入管理员审核发布队列。",
+  "author": "科技部",
+  "entrypoint": "server.py",
+  "protocol": "streamable-http",
+  "port": 8093,
+  "healthz_path": "/healthz",
+  "mcp_path": "/mcp",
+  "credential_schema": {
+    "enabled": false
+  },
+  "env_schema": [
+    {
+      "key": "RGONE_BASE_URL",
+      "label": "RgOne 门户后端地址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "http://backend:8000",
+      "placeholder": "http://backend:8000",
+      "description": "RgOne 后端服务内网基础地址（本地联调可设为 http://127.0.0.1:8000）"
+    },
+    {
+      "key": "RGONE_INTERNAL_SECRET",
+      "label": "RgOne 内部通信密钥",
+      "type": "string",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "placeholder": "与 RgOne CAPABILITY_HUB_INTERNAL_SECRET 保持一致",
+      "description": "用于调用 RgOne 内部投稿接口的 X-Internal-Secret 密钥"
+    },
+    {
+      "key": "MOCK_MODE",
+      "label": "模拟模式开关",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "placeholder": "true / false",
+      "description": "仅用于离线单测/演示，生产环境请保持 false"
+    }
+  ],
+  "tools": [
+    {
+      "name": "submit_article_to_square",
+      "description": "将整理好的 AI 实战案例、提示词技巧或排查实录投稿至 RgOne 案例广场（提交后待管理员审核发布）",
+      "risk_level": "L2",
+      "requires_credentials": false,
+      "requires_confirmation": true
+    }
+  ]
+}
