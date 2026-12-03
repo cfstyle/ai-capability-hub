@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -63,8 +64,11 @@ XIAOMISHU_USER_PREFIX = os.getenv("XIAOMISHU_USER_PREFIX", "").strip()
 XIAOMISHU_API_TIMEOUT = _env_float("XIAOMISHU_API_TIMEOUT", 8.0)
 XIAOMISHU_MAX_CONTENT_LENGTH = _env_int("XIAOMISHU_MAX_CONTENT_LENGTH", 2000)
 XIAOMISHU_EXTRA_HEADERS_JSON = os.getenv("XIAOMISHU_EXTRA_HEADERS_JSON", "").strip()
-# 仅在 MOCK_MODE=true 且未经过 Hub 网关透传工号头时生效，用于本机单测/调试
+# 仅在 MOCK_MODE=true 且未处于 HTTP 请求上下文时生效，用于本机纯函数单测/调试
 MOCK_DEFAULT_USER = os.getenv("MOCK_DEFAULT_USER", "100001").strip()
+DEFAULT_EMP_NO_PATTERN = r"^[0-9]{6,10}$"
+XIAOMISHU_EMP_NO_PATTERN = os.getenv("XIAOMISHU_EMP_NO_PATTERN", DEFAULT_EMP_NO_PATTERN).strip() or DEFAULT_EMP_NO_PATTERN
+_FORBIDDEN_SEPARATORS = ("|", ",", "，", ";", "；", "、")
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -99,18 +103,55 @@ async def healthz(_request: Request) -> JSONResponse:
 # 内部辅助函数
 # =============================================================================
 def _resolve_current_user() -> str:
-    """从 Hub 透传请求头中提取当前登录员工工号。"""
+    """从 Hub 透传请求头中提取当前登录员工工号。
+    若当前处于 HTTP 请求上下文但缺失或为 guest，绝不回退到 MOCK_DEFAULT_USER。
+    """
     try:
         http_req = get_http_request()
-        emp_no = http_req.headers.get("X-Hub-User-Id", "").strip()
-        if emp_no and emp_no.lower() != "guest":
-            return emp_no
     except Exception:
         logger.debug("当前调用上下文未获取到 HTTP Request 对象")
+        return MOCK_DEFAULT_USER if MOCK_MODE else ""
 
-    if MOCK_MODE:
-        return MOCK_DEFAULT_USER
-    return ""
+    emp_no = http_req.headers.get("X-Hub-User-Id", "").strip()
+    if not emp_no or emp_no.lower() == "guest":
+        return ""
+    return emp_no
+
+
+def _validate_and_build_touser(raw_emp_no: str) -> str:
+    """
+    不可绕过的接收人硬编码白名单校验（最后一道红线）：
+    1. 仅接受单个经 strip 的员工工号；
+    2. 严禁空值、@all（忽略大小写）、all 及任何 @ / 通配符（*、?）；
+    3. 严禁任何多用户分隔符（|、,、，、;、；、空白符）；
+    4. 严格匹配工号白名单正则（默认 ^[0-9]{6,10}$）。
+    """
+    emp_no = (raw_emp_no or "").strip()
+    if not emp_no:
+        raise ValueError("未识别到当前登录员工工号（请求头缺少 X-Hub-User-Id），拒绝发送小秘书消息。")
+
+    lowered = emp_no.lower()
+    if lowered in {"@all", "all"} or "@" in emp_no or "*" in emp_no or "?" in emp_no:
+        raise ValueError(f"安全拦截：禁止使用广播或通配符接收人（{emp_no!r}）。")
+
+    if any(sep in emp_no for sep in _FORBIDDEN_SEPARATORS) or any(ch.isspace() for ch in emp_no):
+        raise ValueError(f"安全拦截：接收人工号禁止包含多用户分隔符或空白符（{emp_no!r}）。")
+
+    pattern = os.getenv("XIAOMISHU_EMP_NO_PATTERN", XIAOMISHU_EMP_NO_PATTERN).strip() or DEFAULT_EMP_NO_PATTERN
+    if not re.fullmatch(pattern, emp_no):
+        raise ValueError(f"安全拦截：工号格式不符合白名单规范（{emp_no!r}）。")
+
+    prefix = XIAOMISHU_USER_PREFIX
+    if prefix and (
+        "@" in prefix
+        or "*" in prefix
+        or "?" in prefix
+        or any(sep in prefix for sep in _FORBIDDEN_SEPARATORS)
+        or any(ch.isspace() for ch in prefix)
+    ):
+        raise ValueError("安全拦截：XIAOMISHU_USER_PREFIX 包含非法字符。")
+
+    return f"{prefix}{emp_no}" if prefix else emp_no
 
 
 def _build_extra_headers() -> dict[str, str]:
@@ -199,13 +240,13 @@ def _parse_downstream_result(resp: httpx.Response) -> tuple[bool, str, Any]:
     return True, "ok", data
 
 
-async def _post_secretary_api(touser: str, final_content: str) -> dict[str, Any]:
+async def _post_secretary_api(emp_no: str, final_content: str) -> dict[str, Any]:
     """
-    底层推送函数（支持单个或逗号分隔多个 touser）。
-    当前版本由上层工具强制仅传入当前登录员工本人；后续若新增受控多人推送工具可直接复用。
+    底层推送函数：严格锁定单工号接收人，构造请求体前强制执行不可绕过的白名单断言。
     """
+    touser = _validate_and_build_touser(emp_no)
     payload = {
-        "touser": touser.strip(),
+        "touser": touser,
         "content": final_content,
     }
     sent_at = datetime.now(BEIJING_TZ).isoformat()
@@ -342,12 +383,13 @@ async def send_wecom_to_self(
             "message": "未识别到当前登录员工工号（请求头缺少 X-Hub-User-Id），无法向本人推送小秘书消息。",
         }
 
-    # 安全防线：当前工具严格仅允许推送单人（本人），拦截任何逗号或空白分隔的多人注入尝试
-    if "," in emp_no or "，" in emp_no or any(ch.isspace() for ch in emp_no):
+    try:
+        _validate_and_build_touser(emp_no)
+    except ValueError as exc:
         return {
             "success": False,
             "error_code": "INVALID_PARAMS",
-            "message": "当前员工标识格式异常，仅允许向单个本人账号推送。",
+            "message": str(exc),
         }
 
     final_content = _build_message_content(content=content, title=title)
@@ -358,8 +400,7 @@ async def send_wecom_to_self(
             "message": f"消息总长度（含时间、来源与标题）超出上限 {XIAOMISHU_MAX_CONTENT_LENGTH} 字符，请精简后重试。",
         }
 
-    touser = f"{XIAOMISHU_USER_PREFIX}{emp_no}" if XIAOMISHU_USER_PREFIX else emp_no
-    return await _post_secretary_api(touser=touser, final_content=final_content)
+    return await _post_secretary_api(emp_no=emp_no, final_content=final_content)
 
 
 if __name__ == "__main__":

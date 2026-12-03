@@ -290,3 +290,37 @@ def test_test_tool_call_debug_enforces_active_service(tmp_path):
         assert audit_resp.status_code == 200
         logs = audit_resp.json()["items"]
         assert any("rejected" in l["result_status"] for l in logs)
+
+
+def test_on_list_tools_new_user_l0_auto_granted_and_l1_hidden(temp_store):
+    """新用户无授权表记录时，tools/list 自动暴露 L0 工具且严禁暴露未授权 L1 工具"""
+    store = temp_store
+
+    async def _run():
+        await store.register_service(ServiceRegistration(
+            service_id="l0_svc", name="L0", endpoint_url="http://127.0.0.1:9010/mcp", description="", owner=""
+        ))
+        await store.register_service(ServiceRegistration(
+            service_id="l1_svc", name="L1", endpoint_url="http://127.0.0.1:9011/mcp", description="", owner=""
+        ))
+        await store.save_tools("l0_svc", [
+            RegisteredTool(id="l0_svc__ping", service_id="l0_svc", name="ping", description="", input_schema={}, risk_level=ToolRiskLevel.L0),
+        ])
+        await store.save_tools("l1_svc", [
+            RegisteredTool(id="l1_svc__secret", service_id="l1_svc", name="secret", description="", input_schema={}, risk_level=ToolRiskLevel.L1),
+        ])
+
+        gw = GovernanceMiddleware(store=store)
+        set_current_user(TokenPayload(sub="brand_new_emp", client_id="dsh", scopes=["hub:tools:call"]))
+
+        class DummyTool:
+            def __init__(self, name: str):
+                self.name = name
+
+        async def call_next(_ctx):
+            return [DummyTool("l0_svc__ping"), DummyTool("l1_svc__secret")]
+
+        visible = await gw.on_list_tools(None, call_next)  # type: ignore[arg-type]
+        assert [t.name for t in visible] == ["l0_svc__ping"]
+
+    asyncio.run(_run())

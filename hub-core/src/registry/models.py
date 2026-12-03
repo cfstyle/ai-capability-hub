@@ -357,7 +357,10 @@ class UserMcpDetail(BaseModel):
     credential_version: int
     approved_tools: List[str]
     pending_tools: List[str]
+    risk_level: ToolRiskLevel = Field(default=ToolRiskLevel.L0, description="服务最高风险等级")
+    access_status: str = Field(default="auto_granted", description="授权态: auto_granted / unapplied / pending / rejected / granted")
     user_enabled: bool = Field(default=True, description="当前用户个人是否开启该服务")
+    effective_enabled: bool = Field(default=True, description="最终生效态: (access_status in ['auto_granted', 'granted']) && user_enabled")
     updated_at: Optional[datetime] = None
 
 
@@ -500,6 +503,7 @@ class PortalOverview(BaseModel):
     tools_count: int = Field(default=0, description="可用工具总数")
     total_calls: int = Field(default=0, description="累计真实总调用量")
     active_services_count: int = Field(default=0, description="在线可用服务数")
+    my_mcp_count: int = Field(default=0, description="当前用户实际生效的 MCP 服务数")
     health_rate: float = Field(default=100.0, description="整体服务健康率(%)")
     daily_trends: List[PortalTrendItem] = Field(
         default_factory=list, description="近7日调用趋势"
@@ -519,7 +523,10 @@ class PortalCapabilityCard(BaseModel):
     auth_label: str = Field(default="Hub 统一认证", description="认证方式标签")
     auth_guide: str = Field(default="", description="统一认证引导说明")
     auth_entry_url: str = Field(default="", description="统一认证入口")
+    risk_level: ToolRiskLevel = Field(default=ToolRiskLevel.L0, description="服务最高风险等级")
+    access_status: str = Field(default="auto_granted", description="授权态: auto_granted / unapplied / pending / rejected / granted")
     user_enabled: bool = Field(default=True, description="当前用户个人是否开启该服务")
+    effective_enabled: bool = Field(default=True, description="最终生效态: (access_status in ['auto_granted', 'granted']) && user_enabled")
     call_count: int = Field(default=0, description="累计真实调用次数")
     recent_calls_7d: int = Field(default=0, description="近7日调用次数")
     last_active_at: Optional[str] = Field(default=None, description="最后活跃时间")

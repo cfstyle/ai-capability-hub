@@ -2,6 +2,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   buildPermissionRequestPayload,
+  computeEffectiveEnabled,
+  countEffectiveEnabledCapabilities,
+  getCapabilityAccessBadge,
+  getCapabilitySwitchAction,
   getMyMcpStatusClass,
   getMyMcpStatusLabel,
   selectedToolsRequireCredentials,
@@ -110,4 +114,39 @@ test('apply modal hides password form and omits credentials when only non-creden
     credentialForm: { username: 'zhangsan', password: 'pwd_zhangsan_123' },
   })
   assert.deepEqual(payloadWithCred.credentials, { username: 'zhangsan', password: 'pwd_zhangsan_123' })
+})
+
+test('capability access_status state machine computes effective_enabled, switch actions, badges and count', () => {
+  const l0Default = { risk_level: 'L0', access_status: 'auto_granted', user_enabled: true }
+  assert.equal(computeEffectiveEnabled(l0Default), true)
+  assert.equal(getCapabilitySwitchAction(l0Default), 'toggle')
+  assert.equal(getCapabilityAccessBadge(l0Default), null)
+
+  const l0Disabled = { risk_level: 'L0', access_status: 'auto_granted', user_enabled: false }
+  assert.equal(computeEffectiveEnabled(l0Disabled), false)
+
+  const l1Unapplied = { risk_level: 'L1', access_status: 'unapplied', user_enabled: true }
+  assert.equal(computeEffectiveEnabled(l1Unapplied), false)
+  assert.equal(getCapabilitySwitchAction(l1Unapplied), 'apply')
+  assert.equal(getCapabilityAccessBadge(l1Unapplied)?.label, '需申请')
+
+  const l1Pending = { risk_level: 'L1', access_status: 'pending', user_enabled: true }
+  assert.equal(computeEffectiveEnabled(l1Pending), false)
+  assert.equal(getCapabilitySwitchAction(l1Pending), 'locked_pending')
+  assert.equal(getCapabilityAccessBadge(l1Pending)?.label, '审批中')
+
+  const l1Rejected = { risk_level: 'L1', access_status: 'rejected', user_enabled: true }
+  assert.equal(computeEffectiveEnabled(l1Rejected), false)
+  assert.equal(getCapabilitySwitchAction(l1Rejected), 'apply')
+  assert.equal(getCapabilityAccessBadge(l1Rejected)?.label, '已驳回')
+
+  const l1Granted = { risk_level: 'L1', access_status: 'granted', user_enabled: true }
+  assert.equal(computeEffectiveEnabled(l1Granted), true)
+  assert.equal(getCapabilitySwitchAction(l1Granted), 'toggle')
+  assert.equal(getCapabilityAccessBadge(l1Granted)?.label, '已授权')
+
+  assert.equal(
+    countEffectiveEnabledCapabilities([l0Default, l0Disabled, l1Unapplied, l1Pending, l1Rejected, l1Granted]),
+    2,
+  )
 })

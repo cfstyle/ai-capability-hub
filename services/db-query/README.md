@@ -1,6 +1,8 @@
 # db-query（多源数据库受控只读查询 MCP）
 
-基于 FastMCP (`streamable-http`) 与 `SQLAlchemy 2.x` 构建的纯 Python 数据库只读查询能力，支持 **SQLite / MySQL / GoldenDB / GBase 8a / GBase 8c**，输出标准 `rows` 对象数组，可直接衔接 `echarts-viz` 完成数据分析与图表展示。
+基于 FastMCP (`streamable-http`) 与 `SQLAlchemy 2.x` 构建的纯 Python 数据库只读查询能力，支持 **SQLite / MySQL / PostgreSQL / GoldenDB / GBase 8a / GBase 8c**，输出标准 `rows` 对象数组，可直接衔接 `echarts-viz` 完成数据分析与图表展示。
+
+> **权限与纳管说明**：出于行内数据安全管控，`db-query` 的所有数据源连接串均由管理员在后台服务级环境变量中统一纳管并控制只读/表级白名单，个人用户申请使用后无需也不支持填写个人连接串。
 
 ## 工具清单（全部 L1 受控只读）
 
@@ -30,17 +32,24 @@
     "allowed_tables": ["branch_kpi", "loan_summary"],
     "masked_columns": ["id_card", "mobile", "account_no"]
   },
-  "core_goldendb": {
-    "type": "goldendb",
+  "ods_postgres": {
+    "type": "postgresql",
     "host": "10.10.2.30",
-    "port": 8880,
+    "port": 5432,
     "database": "ods_ro",
     "username": "ai_readonly",
     "password": "CHANGE_ME",
-    "description": "GoldenDB 分布式只读库"
+    "description": "PostgreSQL 数仓只读库"
   }
 }
 ```
+
+字段说明：
+- `type`：数据库类型（`sqlite` / `mysql` / `postgresql` / `goldendb` / `gbase8a` / `gbase8c`）。
+- `host` / `port` / `database` / `username` / `password`：关系型数据库连接参数（`sqlite` 仅需 `path`）。
+- `description`：数据源业务说明，展示给助手与调试台。
+- `allowed_tables`：可选，允许查询的表名白名单数组；留空则按账号权限读取。
+- `masked_columns`：可选，返回结果中自动脱敏掩码的敏感字段名数组。
 
 ## 安全控制
 

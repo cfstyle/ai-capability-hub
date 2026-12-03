@@ -48,6 +48,98 @@ from src.registry.models import (
 
 logger = logging.getLogger(__name__)
 
+_RISK_ORDER: Dict[str, int] = {
+    ToolRiskLevel.L0.value: 0,
+    ToolRiskLevel.L1.value: 1,
+    ToolRiskLevel.L2.value: 2,
+    ToolRiskLevel.L3.value: 3,
+}
+
+
+def _highest_risk_level(risk_levels: List[str]) -> ToolRiskLevel:
+    """计算服务下所有工具的最高风险等级（无工具时默认 L0）"""
+    highest = ToolRiskLevel.L0
+    highest_rank = 0
+    for rl in risk_levels:
+        rank = _RISK_ORDER.get(str(rl), 0)
+        if rank > highest_rank:
+            highest_rank = rank
+            highest = ToolRiskLevel(str(rl))
+    return highest
+
+
+def _compute_access_and_effective_status(
+    risk_level: ToolRiskLevel,
+    user_id: Optional[str],
+    user_enabled: bool,
+    has_active_grant: bool,
+    latest_request_status: Optional[str],
+) -> Tuple[str, bool]:
+    """
+    统一单一真值状态计算：
+    - L0 服务对所有登录员工动态判定为 auto_granted；
+    - > L0 服务按授权记录与审批单判定为 granted / pending / rejected / unapplied；
+    - effective_enabled = (access_status in {'auto_granted', 'granted'}) and user_enabled
+    """
+    if risk_level == ToolRiskLevel.L0:
+        access_status = "auto_granted"
+    elif not user_id or user_id.lower() == "guest":
+        access_status = "unapplied"
+    elif has_active_grant:
+        access_status = "granted"
+    elif latest_request_status == PermissionRequestStatus.PENDING.value:
+        access_status = "pending"
+    elif latest_request_status == PermissionRequestStatus.REJECTED.value:
+        access_status = "rejected"
+    else:
+        access_status = "unapplied"
+
+    effective_enabled = (access_status in {"auto_granted", "granted"}) and bool(user_enabled)
+    return access_status, effective_enabled
+
+
+def _load_user_access_context(
+    cur: sqlite3.Cursor,
+    user_id: Optional[str],
+) -> Tuple[Set[str], Set[str], Dict[str, str]]:
+    """一次性加载用户的个人开关关闭集、已授权服务集及最新申请状态映射"""
+    if not user_id or user_id.lower() == "guest":
+        return set(), set(), {}
+
+    cur.execute(
+        "SELECT service_id FROM user_enabled_services WHERE user_id = ? AND enabled = 0",
+        (user_id,),
+    )
+    disabled_service_ids = {r["service_id"] for r in cur.fetchall()}
+
+    cur.execute(
+        """
+        SELECT DISTINCT t.service_id
+        FROM user_grants g
+        JOIN tools t ON g.tool_id = t.id
+        WHERE g.user_id = ? AND g.status = 'active'
+        """,
+        (user_id,),
+    )
+    granted_service_ids = {r["service_id"] for r in cur.fetchall()}
+
+    cur.execute(
+        """
+        SELECT service_id, status
+        FROM permission_requests
+        WHERE user_id = ?
+        ORDER BY created_at DESC, id DESC
+        """,
+        (user_id,),
+    )
+    latest_request_status: Dict[str, str] = {}
+    for row in cur.fetchall():
+        sid = row["service_id"]
+        if sid not in latest_request_status:
+            latest_request_status[sid] = row["status"]
+
+    return disabled_service_ids, granted_service_ids, latest_request_status
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -1244,7 +1336,7 @@ class RegistryStore:
 
         return await asyncio.to_thread(_sync_op)
 
-    async def get_portal_overview(self) -> PortalOverview:
+    async def get_portal_overview(self, user_id: Optional[str] = None) -> PortalOverview:
         """获取面向门户的真实运行概览与7天调用趋势"""
         from datetime import timedelta
 
@@ -1252,19 +1344,40 @@ class RegistryStore:
             with self._get_connection() as conn:
                 cur = conn.cursor()
                 # 1. 已发布可用服务总数与全量服务数
-                cur.execute("SELECT COUNT(*) as cnt FROM services WHERE status = 'active'")
-                active_svcs = cur.fetchone()["cnt"]
+                cur.execute("SELECT id FROM services WHERE status = 'active'")
+                active_service_rows = cur.fetchall()
+                active_svcs = len(active_service_rows)
 
                 cur.execute("SELECT COUNT(*) as cnt FROM services")
                 total_svcs = cur.fetchone()["cnt"]
 
-                # 2. 已发布可用服务的可用工具数
+                # 2. 已发布可用服务的可用工具数与风险等级映射
                 cur.execute("""
-                    SELECT COUNT(*) as cnt FROM tools t
+                    SELECT t.service_id, t.risk_level FROM tools t
                     JOIN services s ON t.service_id = s.id
                     WHERE s.status = 'active'
                 """)
-                tools_cnt = cur.fetchone()["cnt"]
+                active_tool_rows = cur.fetchall()
+                tools_cnt = len(active_tool_rows)
+
+                my_mcp_count = 0
+                if user_id and user_id.lower() != "guest":
+                    service_risk_lists: Dict[str, List[str]] = {}
+                    for tr in active_tool_rows:
+                        service_risk_lists.setdefault(tr["service_id"], []).append(tr["risk_level"] or "L0")
+                    disabled_ids, granted_ids, latest_reqs = _load_user_access_context(cur, user_id)
+                    for sr in active_service_rows:
+                        sid = sr["id"]
+                        risk = _highest_risk_level(service_risk_lists.get(sid, []))
+                        _, eff_enabled = _compute_access_and_effective_status(
+                            risk_level=risk,
+                            user_id=user_id,
+                            user_enabled=(sid not in disabled_ids),
+                            has_active_grant=(sid in granted_ids),
+                            latest_request_status=latest_reqs.get(sid),
+                        )
+                        if eff_enabled:
+                            my_mcp_count += 1
 
                 # 3. 真实总调用次数
                 cur.execute("SELECT COUNT(*) as cnt FROM invocation_logs")
@@ -1302,6 +1415,7 @@ class RegistryStore:
                     tools_count=tools_cnt,
                     total_calls=total_calls,
                     active_services_count=active_svcs,
+                    my_mcp_count=my_mcp_count,
                     health_rate=health_rate,
                     daily_trends=daily_trends,
                 )
@@ -1406,27 +1520,24 @@ class RegistryStore:
                 now_utc = datetime.now(timezone.utc)
                 seven_days_ago = (now_utc - timedelta(days=7)).isoformat()
 
-                disabled_service_ids: Set[str] = set()
-                if user_id and user_id.lower() != "guest":
-                    cur.execute(
-                        "SELECT service_id FROM user_enabled_services WHERE user_id = ? AND enabled = 0",
-                        (user_id,),
-                    )
-                    disabled_service_ids = {r["service_id"] for r in cur.fetchall()}
+                disabled_service_ids, granted_service_ids, latest_request_status = _load_user_access_context(
+                    cur, user_id
+                )
 
                 # 1. 查询所有 active 服务（绝不泄露草稿、未发布或停用服务）
                 cur.execute("SELECT * FROM services WHERE status = 'active' ORDER BY created_at ASC")
                 service_rows = cur.fetchall()
 
-                # 2. 查询各服务可用工具数量
-                cur.execute("SELECT service_id, COUNT(*) as cnt FROM tools GROUP BY service_id")
-                tool_counts = {r["service_id"]: r["cnt"] for r in cur.fetchall()}
-
-                # 3. 查询各服务工具详情，用于关键字模糊搜索
-                cur.execute("SELECT service_id, name, description FROM tools")
+                # 2. 查询各服务可用工具数量、详情及风险等级
+                cur.execute("SELECT service_id, name, description, risk_level FROM tools")
+                tool_counts: Dict[str, int] = {}
                 service_tools: Dict[str, List[Tuple[str, str]]] = {}
+                service_risk_lists: Dict[str, List[str]] = {}
                 for r in cur.fetchall():
-                    service_tools.setdefault(r["service_id"], []).append((r["name"], r["description"] or ""))
+                    sid = r["service_id"]
+                    tool_counts[sid] = tool_counts.get(sid, 0) + 1
+                    service_tools.setdefault(sid, []).append((r["name"], r["description"] or ""))
+                    service_risk_lists.setdefault(sid, []).append(r["risk_level"] or "L0")
 
                 # 4. 查询各服务的真实调用统计
                 cur.execute("""
@@ -1468,6 +1579,15 @@ class RegistryStore:
                             continue
 
                     stat = stats_map.get(svc.id, {"total_calls": 0, "recent_calls": 0, "last_active": None})
+                    risk_level = _highest_risk_level(service_risk_lists.get(svc.id, []))
+                    user_enabled = svc.id not in disabled_service_ids
+                    access_status, effective_enabled = _compute_access_and_effective_status(
+                        risk_level=risk_level,
+                        user_id=user_id,
+                        user_enabled=user_enabled,
+                        has_active_grant=(svc.id in granted_service_ids),
+                        latest_request_status=latest_request_status.get(svc.id),
+                    )
 
                     cards.append(PortalCapabilityCard(
                         id=svc.id,
@@ -1480,7 +1600,10 @@ class RegistryStore:
                         auth_label=svc.auth_label,
                         auth_guide=svc.auth_guide,
                         auth_entry_url=svc.auth_entry_url,
-                        user_enabled=(svc.id not in disabled_service_ids),
+                        risk_level=risk_level,
+                        access_status=access_status,
+                        user_enabled=user_enabled,
+                        effective_enabled=effective_enabled,
                         call_count=stat["total_calls"],
                         recent_calls_7d=stat["recent_calls"],
                         last_active_at=stat["last_active"],
@@ -2096,11 +2219,13 @@ class RegistryStore:
                 cur.execute(f"SELECT * FROM services WHERE id IN ({placeholders})", list(service_ids))
                 service_rows = cur.fetchall()
 
-                cur.execute(
-                    "SELECT service_id FROM user_enabled_services WHERE user_id = ? AND enabled = 0",
-                    (user_id,),
+                disabled_service_ids, granted_service_ids, latest_request_status = _load_user_access_context(
+                    cur, user_id
                 )
-                disabled_service_ids = {r["service_id"] for r in cur.fetchall()}
+                cur.execute("SELECT service_id, risk_level FROM tools")
+                service_risk_lists: Dict[str, List[str]] = {}
+                for tr in cur.fetchall():
+                    service_risk_lists.setdefault(tr["service_id"], []).append(tr["risk_level"] or "L0")
 
                 items = []
                 for s_row in service_rows:
@@ -2177,6 +2302,15 @@ class RegistryStore:
                         up_at = binding_row["updated_at"]
 
                     downstream_avail = "unavailable" if svc.status != ServiceStatus.ACTIVE else (svc.downstream_status or "available")
+                    risk_level = _highest_risk_level(service_risk_lists.get(sid, []))
+                    user_enabled = sid not in disabled_service_ids
+                    access_status, effective_enabled = _compute_access_and_effective_status(
+                        risk_level=risk_level,
+                        user_id=user_id,
+                        user_enabled=user_enabled,
+                        has_active_grant=(sid in granted_service_ids),
+                        latest_request_status=latest_request_status.get(sid),
+                    )
 
                     items.append({
                         "service_id": sid,
@@ -2192,7 +2326,10 @@ class RegistryStore:
                         "credential_version": version,
                         "approved_tools": approved,
                         "pending_tools": pending,
-                        "user_enabled": (sid not in disabled_service_ids),
+                        "risk_level": risk_level,
+                        "access_status": access_status,
+                        "user_enabled": user_enabled,
+                        "effective_enabled": effective_enabled,
                         "updated_at": up_at,
                     })
 
@@ -2301,6 +2438,30 @@ class RegistryStore:
                     (user_id,),
                 )
                 return {r["service_id"] for r in cur.fetchall()}
+
+        return await asyncio.to_thread(_sync_op)
+
+    async def get_user_service_access_status(
+        self,
+        user_id: str,
+        service_id: str,
+    ) -> Tuple[ToolRiskLevel, str, bool, bool]:
+        """获取指定用户对某服务的风险等级、授权态、个人开关态与最终生效态"""
+        def _sync_op() -> Tuple[ToolRiskLevel, str, bool, bool]:
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT risk_level FROM tools WHERE service_id = ?", (service_id,))
+                risk_level = _highest_risk_level([r["risk_level"] or "L0" for r in cur.fetchall()])
+                disabled_ids, granted_ids, latest_reqs = _load_user_access_context(cur, user_id)
+                user_enabled = service_id not in disabled_ids
+                access_status, effective_enabled = _compute_access_and_effective_status(
+                    risk_level=risk_level,
+                    user_id=user_id,
+                    user_enabled=user_enabled,
+                    has_active_grant=(service_id in granted_ids),
+                    latest_request_status=latest_reqs.get(service_id),
+                )
+                return risk_level, access_status, user_enabled, effective_enabled
 
         return await asyncio.to_thread(_sync_op)
 

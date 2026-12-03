@@ -72,7 +72,13 @@ def _resolve_public_mcp_url(request: Request) -> str:
 async def get_portal_overview(request: Request) -> PortalOverview:
     """获取门户概览统计：已发布服务数、工具总数、真实累计调用量、近 7 日每日调用趋势与健康率"""
     store = _get_store(request)
-    return await store.get_portal_overview()
+    ctx_user = get_current_user()
+    effective_uid = (
+        ctx_user.sub
+        if ctx_user and ctx_user.sub and ctx_user.sub.lower() != "guest"
+        else None
+    )
+    return await store.get_portal_overview(user_id=effective_uid)
 
 
 @portal_router.get(
@@ -410,15 +416,29 @@ async def toggle_portal_service_enabled(
     if not svc:
         raise HTTPException(status_code=404, detail=f"Service '{service_id}' not found")
 
+    risk_level, access_status, _cur_enabled, _cur_eff = await store.get_user_service_access_status(
+        user_id=ctx_user.sub,
+        service_id=service_id,
+    )
+    if body.enabled and access_status not in {"auto_granted", "granted"}:
+        raise HTTPException(
+            status_code=403,
+            detail=f"服务「{svc.name}」为 {risk_level.value} 级能力，需审批授权后才可启用，请先提交权限申请",
+        )
+
     result = await store.set_user_service_enabled(
         user_id=ctx_user.sub,
         service_id=service_id,
         enabled=body.enabled,
     )
+    effective_enabled = (access_status in {"auto_granted", "granted"}) and bool(result["enabled"])
     return {
         "status": "ok",
         "service_id": service_id,
+        "risk_level": risk_level.value,
+        "access_status": access_status,
         "user_enabled": result["enabled"],
+        "effective_enabled": effective_enabled,
         "updated_at": result["updated_at"],
     }
 

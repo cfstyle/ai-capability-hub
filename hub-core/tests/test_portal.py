@@ -274,3 +274,147 @@ def test_portal_my_usage_requires_auth_and_aggregates(test_client):
     assert data["top_services"][1]["service_id"] == svc_b
     assert data["top_services"][1]["calls"] == 1
     assert data["top_services"][1]["success_rate"] == 100.0
+
+
+def test_portal_access_status_state_machine_and_my_mcp_count(test_client):
+    """验证单一真值状态模型：L0 自动可用、>L0 需申请与审批、my_mcp_count 与 effective_enabled 严格一致"""
+    client, store = test_client
+
+    import asyncio
+    from src.governance.auth import ADMIN_SCOPES, USER_SCOPES, create_access_token
+    from src.registry.models import PermissionRequestReview, PermissionRequestStatus, RegisteredTool, ToolRiskLevel
+
+    svc_l0 = "svc_l0_builtin"
+    svc_l1 = "svc_l1_sensitive"
+
+    async def _setup():
+        await store.register_service(ServiceRegistration(
+            service_id=svc_l0,
+            name="L0 公共通知",
+            endpoint_url="http://mock:8090/mcp",
+            description="L0 服务",
+            owner="test",
+        ))
+        await store.save_tools(svc_l0, [
+            RegisteredTool(
+                id=f"{svc_l0}__notify",
+                service_id=svc_l0,
+                name="notify",
+                description="发通知",
+                input_schema={},
+                risk_level=ToolRiskLevel.L0,
+            ),
+        ])
+        await store.register_service(ServiceRegistration(
+            service_id=svc_l1,
+            name="L1 敏感查询",
+            endpoint_url="http://mock:8091/mcp",
+            description="L1 服务",
+            owner="test",
+        ))
+        await store.save_tools(svc_l1, [
+            RegisteredTool(
+                id=f"{svc_l1}__query_secret",
+                service_id=svc_l1,
+                name="query_secret",
+                description="查敏感数据",
+                input_schema={},
+                risk_level=ToolRiskLevel.L1,
+            ),
+        ])
+
+    asyncio.run(_setup())
+
+    new_emp = "09998888"
+    emp_headers = {"Authorization": f"Bearer {create_access_token(user_id=new_emp, scopes=USER_SCOPES)}"}
+
+    # 1. 全新员工首次登录：L0 auto_granted 且 effective_enabled=True；L1 unapplied 且 effective_enabled=False
+    caps_resp = client.get("/api/v1/portal/capabilities", headers=emp_headers)
+    assert caps_resp.status_code == 200
+    caps = {item["id"]: item for item in caps_resp.json()}
+    assert caps[svc_l0]["risk_level"] == "L0"
+    assert caps[svc_l0]["access_status"] == "auto_granted"
+    assert caps[svc_l0]["user_enabled"] is True
+    assert caps[svc_l0]["effective_enabled"] is True
+
+    assert caps[svc_l1]["risk_level"] == "L1"
+    assert caps[svc_l1]["access_status"] == "unapplied"
+    assert caps[svc_l1]["effective_enabled"] is False
+
+    overview_resp = client.get("/api/v1/portal/overview", headers=emp_headers)
+    assert overview_resp.status_code == 200
+    expected_count = sum(1 for item in caps.values() if item["effective_enabled"])
+    assert overview_resp.json()["my_mcp_count"] == expected_count
+
+    # 2. 未获批的 L1 服务禁止通过偏好接口直接开启
+    forbidden_toggle = client.put(
+        f"/api/v1/portal/my-mcps/{svc_l1}/toggle",
+        json={"enabled": True},
+        headers=emp_headers,
+    )
+    assert forbidden_toggle.status_code == 403
+
+    # 3. 提交权限申请 -> pending；管理员驳回 -> rejected；再次申请并审批通过 -> granted & effective_enabled=True
+    req_resp = client.post(
+        "/api/v1/portal/permission-requests",
+        json={
+            "user_id": new_emp,
+            "user_name": "新员工",
+            "service_id": svc_l1,
+            "service_name": "L1 敏感查询",
+            "tool_ids": [f"{svc_l1}__query_secret"],
+            "reason": "业务需要",
+        },
+        headers=emp_headers,
+    )
+    assert req_resp.status_code == 200
+    req_id_1 = req_resp.json()["id"]
+
+    caps_pending = {item["id"]: item for item in client.get("/api/v1/portal/capabilities", headers=emp_headers).json()}
+    assert caps_pending[svc_l1]["access_status"] == "pending"
+    assert caps_pending[svc_l1]["effective_enabled"] is False
+
+    asyncio.run(store.review_permission_request(
+        req_id_1,
+        PermissionRequestReview(status=PermissionRequestStatus.REJECTED, review_comment="暂不通过"),
+    ))
+    caps_rejected = {item["id"]: item for item in client.get("/api/v1/portal/capabilities", headers=emp_headers).json()}
+    assert caps_rejected[svc_l1]["access_status"] == "rejected"
+    assert caps_rejected[svc_l1]["effective_enabled"] is False
+
+    req_resp_2 = client.post(
+        "/api/v1/portal/permission-requests",
+        json={
+            "user_id": new_emp,
+            "user_name": "新员工",
+            "service_id": svc_l1,
+            "service_name": "L1 敏感查询",
+            "tool_ids": [f"{svc_l1}__query_secret"],
+            "reason": "补充说明后重新申请",
+        },
+        headers=emp_headers,
+    )
+    assert req_resp_2.status_code == 200
+    req_id_2 = req_resp_2.json()["id"]
+    asyncio.run(store.review_permission_request(
+        req_id_2,
+        PermissionRequestReview(status=PermissionRequestStatus.APPROVED, review_comment="同意开通"),
+    ))
+
+    caps_granted = {item["id"]: item for item in client.get("/api/v1/portal/capabilities", headers=emp_headers).json()}
+    assert caps_granted[svc_l1]["access_status"] == "granted"
+    assert caps_granted[svc_l1]["user_enabled"] is True
+    assert caps_granted[svc_l1]["effective_enabled"] is True
+    overview_after_grant = client.get("/api/v1/portal/overview", headers=emp_headers).json()
+    assert overview_after_grant["my_mcp_count"] == expected_count + 1
+
+    # 4. 用户关闭 L1 开关 -> user_enabled=False, effective_enabled=False，my_mcp_count 同步 -1
+    toggle_off = client.put(
+        f"/api/v1/portal/my-mcps/{svc_l1}/toggle",
+        json={"enabled": False},
+        headers=emp_headers,
+    )
+    assert toggle_off.status_code == 200
+    assert toggle_off.json()["user_enabled"] is False
+    assert toggle_off.json()["effective_enabled"] is False
+    assert client.get("/api/v1/portal/overview", headers=emp_headers).json()["my_mcp_count"] == expected_count

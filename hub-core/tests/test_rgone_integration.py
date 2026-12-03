@@ -559,3 +559,72 @@ def test_audit_log_records_client_ip_and_non_username_cred_summary(integrated_cl
     assert len(items) >= 1
     assert items[0]["client_ip"] == "10.88.12.34"
 
+
+def test_rgone_portal_article_submit_secret_validation(monkeypatch):
+    """验证 rgone-portal 投稿工具：密钥缺失/不一致时给出清晰排障指引，一致时投稿成功"""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+    import httpx
+
+    server_path = Path(__file__).resolve().parents[2] / "services" / "rgone-portal" / "server.py"
+    spec = importlib.util.spec_from_file_location("rgone_portal_server_test", server_path)
+    assert spec and spec.loader
+    rgone_portal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rgone_portal)
+
+    monkeypatch.setattr(rgone_portal, "MOCK_MODE", False)
+    monkeypatch.setattr(rgone_portal, "get_http_request", lambda: SimpleNamespace(headers={"X-Hub-User-Id": "06700956"}))
+
+    # 1. 密钥缺失 -> 返回 DOWNSTREAM_UNAVAILABLE 与清晰配置引导
+    monkeypatch.setattr(rgone_portal, "RGONE_INTERNAL_SECRET", "")
+    missing_res = asyncio.run(rgone_portal.submit_article_to_square(
+        title="测试标题",
+        summary="摘要",
+        content="正文内容",
+    ))
+    assert missing_res["success"] is False
+    assert missing_res["error_code"] == "DOWNSTREAM_UNAVAILABLE"
+    assert "CAPABILITY_HUB_INTERNAL_SECRET" in missing_res["message"]
+
+    # 2. 密钥不一致 -> 下游返回 403，工具返回 INVALID_CREDENTIALS 与核对指引
+    expected_secret = "shared-secret-32chars-0011223344"
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def post(self, url: str, **kwargs):
+            req_secret = (kwargs.get("headers") or {}).get("X-Internal-Secret", "")
+            if req_secret != expected_secret:
+                return httpx.Response(403, json={"detail": "内部鉴权密钥无效"})
+            return httpx.Response(201, json={"id": 42, "title": "测试标题", "review_status": "pending"})
+
+    monkeypatch.setattr(rgone_portal.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(rgone_portal, "RGONE_INTERNAL_SECRET", "wrong-secret")
+    mismatch_res = asyncio.run(rgone_portal.submit_article_to_square(
+        title="测试标题",
+        summary="摘要",
+        content="正文内容",
+    ))
+    assert mismatch_res["success"] is False
+    assert mismatch_res["error_code"] == "INVALID_CREDENTIALS"
+    assert "CAPABILITY_HUB_INTERNAL_SECRET" in mismatch_res["message"]
+
+    # 3. 密钥一致 -> 投稿成功
+    monkeypatch.setattr(rgone_portal, "RGONE_INTERNAL_SECRET", expected_secret)
+    ok_res = asyncio.run(rgone_portal.submit_article_to_square(
+        title="测试标题",
+        summary="摘要",
+        content="正文内容",
+    ))
+    assert ok_res["success"] is True
+    assert ok_res["id"] == 42
+    assert ok_res["review_status"] == "pending"
+

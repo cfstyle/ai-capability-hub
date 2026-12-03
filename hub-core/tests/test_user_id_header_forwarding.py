@@ -169,7 +169,10 @@ def test_xiaomishu_publish_and_self_message_in_mock_mode(isolated_hub):
         assert tool["requires_credentials"] is False
         asyncio.run(app.state.store.grant_tools("008001", [tool["id"]]))
 
-        sent = call_gateway(hub_url, "xiaomishu_send_wecom_to_self", {"content": "模拟消息"}, bearer_for("008001"))
+        sent = call_gateway(hub_url, "xiaomishu_send_wecom_to_self", {"content": "模拟消息"}, {
+            **bearer_for("008001"),
+            "X-Hub-User-Id": "@all",
+        })
         assert sent["success"] and sent["mock"]
         assert sent["data"]["touser"] == "008001"
 

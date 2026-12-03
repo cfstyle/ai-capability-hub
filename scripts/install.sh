@@ -93,10 +93,7 @@ if [[ ! "$hub_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( hub_port > 65535 )); then
     exit 1
 fi
 
-if ! docker network inspect rgone-net >/dev/null 2>&1; then
-    echo "错误: Docker 共享网络 rgone-net 不存在，请先在 RgOne 目录运行 sh install.sh。" >&2
-    exit 1
-fi
+docker network inspect rgone-shared-net >/dev/null 2>&1 || docker network create rgone-shared-net
 
 if [[ -f images.tar ]]; then
     if [[ -f SHA256SUMS ]]; then

@@ -170,3 +170,33 @@ def test_sqlite_file_engine_is_strictly_readonly(sqlite_env: Path) -> None:
                 )
     finally:
         engine.dispose()
+
+
+def test_multiple_datasources_list_and_query(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db1 = tmp_path / "ds_one.db"
+    db2 = tmp_path / "ds_two.db"
+    for path, table, val in ((db1, "t_alpha", "alpha_row"), (db2, "t_beta", "beta_row")):
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+            conn.execute(f"INSERT INTO {table} VALUES (1, ?)", (val,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    ds_cfg = {
+        "ds_alpha": {"type": "sqlite", "path": str(db1), "description": "一号库"},
+        "ds_beta": {"type": "sqlite", "path": str(db2), "description": "二号库"},
+    }
+    monkeypatch.setenv("MOCK_MODE", "false")
+    monkeypatch.setenv("DB_DATASOURCES_JSON", json.dumps(ds_cfg, ensure_ascii=False))
+
+    listed = asyncio.run(server.list_datasources())
+    assert listed["ok"] is True
+    assert listed["count"] == 2
+    assert {item["datasource"] for item in listed["datasources"]} == {"ds_alpha", "ds_beta"}
+
+    res1 = asyncio.run(server.execute_readonly_query("ds_alpha", "SELECT label FROM t_alpha"))
+    res2 = asyncio.run(server.execute_readonly_query("ds_beta", "SELECT label FROM t_beta"))
+    assert res1["ok"] is True and res1["rows"][0]["label"] == "alpha_row"
+    assert res2["ok"] is True and res2["rows"][0]["label"] == "beta_row"

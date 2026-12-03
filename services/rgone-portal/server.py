@@ -25,7 +25,11 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-RGONE_BASE_URL = (os.getenv("RGONE_BASE_URL", "http://backend:8000") or "http://backend:8000").strip().rstrip("/")
+RGONE_BASE_URL = (
+    os.getenv("RGONE_API_BASE_URL")
+    or os.getenv("RGONE_BASE_URL")
+    or "http://backend:8000"
+).strip().rstrip("/")
 RGONE_INTERNAL_SECRET = os.getenv("RGONE_INTERNAL_SECRET", "").strip()
 MOCK_MODE = _env_bool("MOCK_MODE", False)
 MOCK_DEFAULT_USER = os.getenv("MOCK_DEFAULT_USER", "100001").strip()
@@ -122,7 +126,10 @@ async def submit_article_to_square(
         return {
             "success": False,
             "error_code": "DOWNSTREAM_UNAVAILABLE",
-            "message": "未配置 RGONE_INTERNAL_SECRET，请在管理后台完善 rgone-portal 服务运行配置。",
+            "message": (
+                "未配置 RGONE_INTERNAL_SECRET，请在管理后台「MCP 能力中心 -> rgone-portal -> 环境变量」中"
+                "填写与 RgOne .env 中 CAPABILITY_HUB_INTERNAL_SECRET 完全一致的密钥并保存重启。"
+            ),
         }
 
     url = f"{RGONE_BASE_URL}/api/v1/articles/internal/submit"
@@ -160,7 +167,10 @@ async def submit_article_to_square(
         return {
             "success": False,
             "error_code": "INVALID_CREDENTIALS",
-            "message": f"RgOne 内部鉴权被拒绝（HTTP {resp.status_code}），请检查 RGONE_INTERNAL_SECRET。",
+            "message": (
+                f"RgOne 内部鉴权被拒绝（HTTP {resp.status_code}）。请核对 rgone-portal 的 "
+                "RGONE_INTERNAL_SECRET 是否与 RgOne .env 中的 CAPABILITY_HUB_INTERNAL_SECRET 完全一致。"
+            ),
         }
 
     if not (200 <= resp.status_code < 300):
