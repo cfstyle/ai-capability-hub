@@ -324,3 +324,62 @@ def test_on_list_tools_new_user_l0_auto_granted_and_l1_hidden(temp_store):
         assert [t.name for t in visible] == ["l0_svc__ping"]
 
     asyncio.run(_run())
+
+
+def test_business_error_audit_status_and_response_summary(temp_store):
+    """工具返回业务错误码（如 NOT_FOUND）或 ok=False 时，禁止误记为 success 且落库脱敏 response_summary"""
+    store = temp_store
+
+    async def _run():
+        await store.register_service(ServiceRegistration(
+            service_id="biz_svc", name="Biz", endpoint_url="http://127.0.0.1:9012/mcp", description="", owner=""
+        ))
+        await store.save_tools("biz_svc", [
+            RegisteredTool(id="biz_svc__lookup", service_id="biz_svc", name="lookup", description="", input_schema={}, risk_level=ToolRiskLevel.L0),
+        ])
+
+        gw = GovernanceMiddleware(store=store)
+        set_current_user(TokenPayload(sub="emp_001", client_id="dsh", scopes=["hub:tools:call"]))
+
+        ctx = MagicMock()
+        ctx.message.name = "biz_svc__lookup"
+        ctx.message.arguments = {"table": "rpt_demo"}
+
+        class DummyTextContent:
+            def __init__(self, text: str):
+                self.text = text
+
+        class DummyResult:
+            def __init__(self, payload: dict):
+                self.is_error = False
+                self.structured_content = payload
+                self.content = [DummyTextContent(str(payload))]
+
+        async def call_not_found(_ctx):
+            return DummyResult({
+                "ok": False,
+                "error_code": "NOT_FOUND",
+                "message": "未找到目标表",
+                "token": "secret-should-mask",
+            })
+
+        await gw.on_call_tool(ctx, call_not_found)
+
+        async def call_ok_false_no_code(_ctx):
+            return DummyResult({"ok": False, "message": "未知业务失败"})
+
+        await gw.on_call_tool(ctx, call_ok_false_no_code)
+
+        logs, total = await store.list_invocation_logs(service_id="biz_svc")
+        assert total == 2
+        statuses = {item.result_status for item in logs}
+        assert "success" not in statuses
+        assert "error: NOT_FOUND" in statuses
+        assert "tool_error" in statuses
+
+        not_found_log = next(item for item in logs if item.result_status == "error: NOT_FOUND")
+        assert "NOT_FOUND" in not_found_log.response_summary
+        assert "secret-should-mask" not in not_found_log.response_summary
+        assert "***" in not_found_log.response_summary
+
+    asyncio.run(_run())

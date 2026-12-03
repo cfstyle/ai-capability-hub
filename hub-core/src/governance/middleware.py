@@ -183,9 +183,47 @@ class GovernanceMiddleware(Middleware):
         audit_recorded = False
         credential_context: Optional[Dict[str, Any]] = None
 
-        async def _record_audit(status_str: str, dur_ms: float):
+        def _truncate_summary(text: str, max_chars: int = 2000) -> str:
+            cleaned = (text or "").strip()
+            if len(cleaned) <= max_chars:
+                return cleaned
+            return cleaned[: max_chars - 3].rstrip() + "..."
+
+        def _build_response_summary(
+            payload: Optional[Dict[str, Any]],
+            res: Any,
+        ) -> str:
+            if isinstance(payload, dict):
+                safe_obj = desensitize_params(payload)
+                return _truncate_summary(json.dumps(safe_obj, ensure_ascii=False))
+            raw_content = getattr(res, "content", None)
+            if isinstance(raw_content, (list, tuple)) and raw_content:
+                texts: List[str] = []
+                for item in raw_content:
+                    t = getattr(item, "text", None)
+                    if isinstance(t, str) and t.strip():
+                        texts.append(t.strip())
+                if texts:
+                    joined = "\n".join(texts)
+                    try:
+                        loaded = json.loads(joined)
+                        if isinstance(loaded, (dict, list)):
+                            return _truncate_summary(
+                                json.dumps(desensitize_params(loaded), ensure_ascii=False)
+                            )
+                    except Exception:
+                        pass
+                    return _truncate_summary(joined)
+            return ""
+
+        async def _record_audit(status_str: str, dur_ms: float, resp_summary: str = ""):
             nonlocal audit_recorded
             audit_recorded = True
+            final_summary = _truncate_summary(resp_summary) if resp_summary else (
+                _truncate_summary(status_str)
+                if status_str.startswith(("rejected:", "exception:"))
+                else ""
+            )
             self.audit_logger.log_tool_call(
                 user_id=user_id,
                 client_id=client_id,
@@ -203,6 +241,7 @@ class GovernanceMiddleware(Middleware):
                         "tool_name": tool_id_for_log,
                         "service_id": service_id,
                         "params_summary": clean_params,
+                        "response_summary": final_summary,
                         "result_status": status_str,
                         "duration_ms": dur_ms,
                         "client_ip": client_ip,
@@ -372,6 +411,7 @@ class GovernanceMiddleware(Middleware):
 
         # 5. 执行下游调用 (前置拦截时下游调用次数严格为零)
         result_status = "success"
+        response_summary = ""
         cred_token = None
         if credential_context:
             cred_token = current_invocation_credential_cv.set(credential_context)
@@ -393,7 +433,13 @@ class GovernanceMiddleware(Middleware):
                     except Exception:
                         parsed_payload = None
 
-            err_code = parsed_payload.get("error_code") if isinstance(parsed_payload, dict) else None
+            response_summary = _build_response_summary(parsed_payload, result)
+            err_code_raw = parsed_payload.get("error_code") if isinstance(parsed_payload, dict) else None
+            err_code = str(err_code_raw).strip() if err_code_raw is not None else ""
+            biz_failed = isinstance(parsed_payload, dict) and (
+                parsed_payload.get("ok") is False or parsed_payload.get("success") is False
+            )
+
             if err_code == "INVALID_CREDENTIALS":
                 result_status = "rejected: invalid downstream credentials"
                 if self.store and svc:
@@ -405,7 +451,9 @@ class GovernanceMiddleware(Middleware):
                 if self.store and svc:
                     err_msg = str(parsed_payload.get("message") or "Downstream system unavailable")
                     await self.store.update_downstream_status(svc.id, "unavailable", err_msg)
-            elif is_err:
+            elif err_code:
+                result_status = f"error: {err_code}"
+            elif is_err or biz_failed:
                 result_status = "tool_error"
             else:
                 if self.store and svc:
@@ -415,6 +463,7 @@ class GovernanceMiddleware(Middleware):
             return result
         except Exception as exc:
             result_status = f"exception: {exc}"
+            response_summary = _truncate_summary(str(exc))
             if self.store and svc:
                 err_lower = str(exc).lower()
                 if any(k in err_lower for k in ("connect", "timeout", "timed out", "unavailable", "refused", "unreachable", "502", "503", "504", "httpx")):
@@ -425,4 +474,4 @@ class GovernanceMiddleware(Middleware):
                 current_invocation_credential_cv.reset(cred_token)
             if not audit_recorded:
                 duration_ms = round((time.time() - start_time) * 1000, 2)
-                await _record_audit(result_status, duration_ms)
+                await _record_audit(result_status, duration_ms, response_summary)

@@ -479,6 +479,7 @@ class InvocationLogItem(BaseModel):
     service_id: str = Field(..., description="服务标识")
     tool_name: str = Field(..., description="工具名称")
     params_summary: Dict[str, Any] = Field(default_factory=dict, description="脱敏入参")
+    response_summary: str = Field(default="", description="脱敏后的响应或错误摘要")
     result_status: str = Field(..., description="执行结果状态")
     duration_ms: float = Field(..., description="调用耗时（毫秒）")
     client_ip: str = Field(default="", description="请求来源 IP")

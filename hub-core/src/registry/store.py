@@ -386,13 +386,16 @@ class RegistryStore:
                         result_status TEXT NOT NULL,
                         duration_ms REAL NOT NULL,
                         client_ip TEXT DEFAULT '',
-                        trace_id TEXT DEFAULT ''
+                        trace_id TEXT DEFAULT '',
+                        response_summary TEXT DEFAULT ''
                     );
                 """)
                 cur.execute("PRAGMA table_info(invocation_logs);")
                 log_cols = {col["name"] for col in cur.fetchall()}
                 if "client_ip" not in log_cols:
                     conn.execute("ALTER TABLE invocation_logs ADD COLUMN client_ip TEXT DEFAULT '';")
+                if "response_summary" not in log_cols:
+                    conn.execute("ALTER TABLE invocation_logs ADD COLUMN response_summary TEXT DEFAULT '';")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON invocation_logs(timestamp);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_service ON invocation_logs(service_id);")
 
@@ -1258,8 +1261,8 @@ class RegistryStore:
             with self._get_connection() as conn:
                 cur = conn.cursor()
                 cur.execute("""
-                    INSERT INTO invocation_logs (id, timestamp, user_id, client_id, service_id, tool_name, params_summary, result_status, duration_ms, client_ip, trace_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO invocation_logs (id, timestamp, user_id, client_id, service_id, tool_name, params_summary, result_status, duration_ms, client_ip, trace_id, response_summary)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     log_id,
                     ts,
@@ -1272,6 +1275,7 @@ class RegistryStore:
                     float(entry.get("duration_ms", 0.0)),
                     entry.get("client_ip", "") or "",
                     entry.get("trace_id", "") or "",
+                    str(entry.get("response_summary", "") or ""),
                 ))
                 conn.commit()
 
@@ -1327,6 +1331,7 @@ class RegistryStore:
                             service_id=r["service_id"],
                             tool_name=r["tool_name"],
                             params_summary=params_summary,
+                            response_summary=(r["response_summary"] or "") if "response_summary" in r_keys else "",
                             result_status=r["result_status"],
                             duration_ms=r["duration_ms"],
                             client_ip=(r["client_ip"] or "") if "client_ip" in r_keys else "",
