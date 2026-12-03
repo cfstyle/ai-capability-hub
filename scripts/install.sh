@@ -4,6 +4,19 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 set -euo pipefail
 
+mode="full"
+app_archive="${2:-}"
+if (( $# > 2 )) || { (( $# > 0 )) && [[ "$1" != "app" ]]; }; then
+    echo "Usage: bash install.sh [app [ach-app-ARCH.tar.gz]]" >&2
+    exit 2
+fi
+if [[ "${1:-}" == "app" ]]; then
+    mode="app"
+    if [[ -n "$app_archive" && "$app_archive" != /* ]]; then
+        app_archive="$PWD/$app_archive"
+    fi
+fi
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 if [[ -f "$SCRIPT_DIR/docker-compose.yml" ]]; then
     ROOT_DIR="$SCRIPT_DIR"
@@ -86,66 +99,251 @@ for forbidden in "hub-dev-secret-change-me" "super_secret_jwt_key_for_rgone_port
     fi
 done
 
-hub_port="${HUB_PORT:-$(read_env_var HUB_PORT)}"
+extract_compose_host_port() {
+    awk '
+        /^[[:space:]]*ports:[[:space:]]*$/ { in_ports=1; next }
+        in_ports && /^[[:space:]]*-[[:space:]]*/ {
+            line = $0
+            sub(/^[[:space:]]*-[[:space:]]*/, "", line)
+            gsub(/["\047[:space:]]/, "", line)
+            sub(/\/(tcp|udp)$/, "", line)
+            if (line ~ /:8080$/) {
+                sub(/:8080$/, "", line)
+                if (line ~ /^\$\{HUB_PORT:-[0-9]+\}$/) {
+                    sub(/^\$\{HUB_PORT:-/, "", line)
+                    sub(/\}$/, "", line)
+                } else {
+                    n = split(line, parts, ":")
+                    line = parts[n]
+                }
+                if (line ~ /^[1-9][0-9]{0,4}$/ && (line + 0) <= 65535) {
+                    print line
+                    exit
+                }
+            }
+            next
+        }
+        in_ports && !/^[[:space:]]*(#|$)/ { in_ports=0 }
+    ' docker-compose.yml
+}
+
+persist_hub_port_to_env() {
+    local target_port="$1"
+    local temp_env
+    temp_env="$(mktemp .env.XXXXXX)"
+    if [[ -e .env ]]; then
+        cp -p -- .env "$temp_env"
+    fi
+    awk -v port="$target_port" '
+        /^[[:space:]]*(export[[:space:]]+)?HUB_PORT[[:space:]]*=/ {
+            if (!written++) print "HUB_PORT=" port
+            next
+        }
+        { print }
+        END { if (!written) print "HUB_PORT=" port }
+    ' .env > "$temp_env"
+    mv -f -- "$temp_env" .env
+}
+
+env_hub_port="$(read_env_var HUB_PORT)"
+hub_port="${HUB_PORT:-$env_hub_port}"
+if [[ -z "$env_hub_port" && -f docker-compose.yml ]]; then
+    compose_host_port="$(extract_compose_host_port || true)"
+    if [[ -n "$compose_host_port" && "$compose_host_port" != "8080" ]]; then
+        persist_hub_port_to_env "$compose_host_port"
+        echo "[ACH] 检测到宿主机现有自定义端口 $compose_host_port，已自动写入 .env (HUB_PORT=$compose_host_port)"
+        if [[ -z "$hub_port" ]]; then
+            hub_port="$compose_host_port"
+        fi
+    fi
+fi
 hub_port="${hub_port:-8080}"
 if [[ ! "$hub_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( hub_port > 65535 )); then
     echo "错误: HUB_PORT 必须为 1~65535 的合法 TCP 端口，当前值: $hub_port" >&2
     exit 1
 fi
+export HUB_PORT="$hub_port"
 
 docker network inspect rgone-shared-net >/dev/null 2>&1 || docker network create rgone-shared-net
 
-if [[ -f images.tar ]]; then
-    if [[ -f SHA256SUMS ]]; then
-        echo "[ACH] 校验离线包完整性 (SHA256SUMS)..."
-        sha256sum -c SHA256SUMS
+backup_hub_db() {
+    local stamp="$1"
+    if [[ ! -f data/hub.db ]]; then
+        return 0
     fi
-    echo "[ACH] 导入离线镜像 images.tar..."
-    docker load -i images.tar
-else
-    offline_archive=""
-    for candidate in \
-        "$ROOT_DIR/ach-offline-amd64.tar.gz" \
-        "$ROOT_DIR/ach-offline-arm64.tar.gz" \
-        "$ROOT_DIR/build/ach-offline-amd64.tar.gz" \
-        "$ROOT_DIR/build/ach-offline-arm64.tar.gz"; do
-        if [[ -f "$candidate" ]]; then
-            offline_archive="$candidate"
-            break
+    local db_backup="data/hub.db.bak.${stamp}"
+    while [[ -e "$db_backup" ]]; do
+        db_backup="data/hub.db.bak.${stamp}.$$"
+    done
+    local py_bin=""
+    if python3 -c 'import sqlite3' >/dev/null 2>&1; then
+        py_bin="python3"
+    elif python -c 'import sqlite3' >/dev/null 2>&1; then
+        py_bin="python"
+    fi
+    if [[ -n "$py_bin" ]]; then
+        "$py_bin" - data/hub.db "$db_backup" <<'PY'
+import os, sqlite3, sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+tmp_path = f"{dst_path}.tmp"
+src = sqlite3.connect(src_path, timeout=10.0)
+dst = sqlite3.connect(tmp_path)
+try:
+    with dst:
+        src.backup(dst)
+finally:
+    dst.close()
+    src.close()
+os.replace(tmp_path, dst_path)
+PY
+    elif command -v sqlite3 >/dev/null 2>&1; then
+        sqlite3 data/hub.db ".backup '$db_backup'"
+    else
+        cp -p -- data/hub.db "$db_backup"
+    fi
+    echo "[ACH] 已备份数据库: data/hub.db -> $db_backup"
+}
+
+if [[ "$mode" == "app" ]]; then
+    if [[ -z "$app_archive" ]]; then
+        architecture="$(docker info --format '{{.Architecture}}')"
+        case "$architecture" in
+            x86_64|amd64) architecture=amd64 ;;
+            aarch64|arm64) architecture=arm64 ;;
+            *)
+                printf '错误: 不支持的 Docker 架构: %s\n' "$architecture" >&2
+                exit 1
+                ;;
+        esac
+        for candidate in \
+            "$ROOT_DIR/ach-app-${architecture}.tar.gz" \
+            "$ROOT_DIR/build/ach-app-${architecture}.tar.gz" \
+            "$ROOT_DIR/../ach-app-${architecture}.tar.gz"; do
+            if [[ -f "$candidate" ]]; then
+                app_archive="$candidate"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$app_archive" || ! -f "$app_archive" ]]; then
+        printf '错误: 未找到增量升级包: %s\n' "${app_archive:-ach-app-<arch>.tar.gz}" >&2
+        exit 1
+    fi
+
+    stage="$(mktemp -d "$ROOT_DIR/.ach-app.XXXXXX")"
+    trap 'if [[ "${stage%/*}" == "$ROOT_DIR" && "${stage##*/}" == .ach-app.* ]]; then rm -rf -- "$stage"; fi' EXIT
+    tar --no-same-owner -xzf "$app_archive" -C "$stage"
+    pkg_dir="$stage/ach-app"
+    if [[ ! -d "$pkg_dir" ]]; then
+        img_found="$(find "$stage" -maxdepth 2 -name image.tar -print -quit)"
+        if [[ -z "$img_found" ]]; then
+            echo "错误: 增量包 $app_archive 中未找到 image.tar" >&2
+            exit 1
+        fi
+        pkg_dir="$(dirname -- "$img_found")"
+    fi
+    if [[ -f "$pkg_dir/SHA256SUMS" ]]; then
+        echo "[ACH] 校验增量包完整性 (SHA256SUMS)..."
+        (cd -- "$pkg_dir" && sha256sum -c SHA256SUMS)
+    fi
+    if [[ ! -f "$pkg_dir/image.tar" ]]; then
+        echo "错误: 增量包中缺少 image.tar" >&2
+        exit 1
+    fi
+
+    echo "[ACH] 导入增量镜像 $pkg_dir/image.tar..."
+    docker load -i "$pkg_dir/image.tar"
+
+    upgrade_stamp="$(date +%Y%m%d_%H%M%S)"
+    for compose_file in docker-compose.yml docker-compose.prod.yml; do
+        if [[ -f "$pkg_dir/$compose_file" ]]; then
+            if [[ -f "$compose_file" ]] && ! cmp -s "$compose_file" "$pkg_dir/$compose_file"; then
+                backup_file="${compose_file}.bak.${upgrade_stamp}"
+                while [[ -e "$backup_file" ]]; do
+                    backup_file="${compose_file}.bak.${upgrade_stamp}.$$"
+                done
+                cp -p -- "$compose_file" "$backup_file"
+                echo "[ACH] 已备份旧配置: $compose_file -> $backup_file"
+            fi
+            cp -- "$pkg_dir/$compose_file" "$compose_file"
         fi
     done
 
-    if [[ -n "$offline_archive" ]]; then
-        if tar -tzf "$offline_archive" 2>/dev/null | grep -Eq '(^|/)images\.tar$'; then
-            stage="$(mktemp -d "$ROOT_DIR/.ach-load.XXXXXX")"
-            trap 'rm -rf -- "$stage"' EXIT
-            tar --no-same-owner -xzf "$offline_archive" -C "$stage"
-            img_tar="$(find "$stage" -maxdepth 2 -name images.tar -print -quit)"
-            if [[ -z "$img_tar" ]]; then
-                echo "错误: 离线包 $offline_archive 中未找到 images.tar" >&2
-                exit 1
+    mkdir -p -- data logs data/shared-packages data/wheels services
+    if [[ -d "$pkg_dir/services" ]]; then
+        echo "[ACH] 同步官方内置服务到 ./services/（保留自定义插件与 ./data/）..."
+        for item in "$pkg_dir/services"/* "$pkg_dir/services"/.[!.]* "$pkg_dir/services"/..?*; do
+            [[ -e "$item" ]] || continue
+            name="${item##*/}"
+            if [[ -d "$item" ]]; then
+                rm -rf -- "services/$name"
+                cp -a -- "$item" "services/$name"
+            else
+                cp -a -- "$item" "services/$name"
             fi
-            echo "[ACH] 从 $offline_archive 导入离线镜像..."
-            docker load -i "$img_tar"
-            rm -rf -- "$stage"
-            trap - EXIT
-        else
-            echo "[ACH] 导入离线镜像 $offline_archive..."
-            docker load -i "$offline_archive"
-        fi
-    elif ! docker image inspect ai-capability-hub-hub-core:latest >/dev/null 2>&1; then
-        echo "错误: 未找到 images.tar 或 ach-offline-*.tar.gz，且本地缺少镜像 ai-capability-hub-hub-core:latest" >&2
-        exit 1
-    else
-        echo "[ACH] 未发现离线镜像包，复用本地已加载镜像 ai-capability-hub-hub-core:latest"
+        done
     fi
+
+    echo "[ACH] 停止 hub-core 并备份 SQLite 数据库..."
+    "${compose[@]}" -f docker-compose.yml -f docker-compose.prod.yml stop hub-core || true
+    backup_hub_db "$upgrade_stamp"
+
+    echo "[ACH] 校验 Compose 配置并重建拉起 hub-core (HUB_PORT=$hub_port)..."
+    "${compose[@]}" -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+    "${compose[@]}" -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build --force-recreate hub-core
+else
+    if [[ -f images.tar ]]; then
+        if [[ -f SHA256SUMS ]]; then
+            echo "[ACH] 校验离线包完整性 (SHA256SUMS)..."
+            sha256sum -c SHA256SUMS
+        fi
+        echo "[ACH] 导入离线镜像 images.tar..."
+        docker load -i images.tar
+    else
+        offline_archive=""
+        for candidate in \
+            "$ROOT_DIR/ach-offline-amd64.tar.gz" \
+            "$ROOT_DIR/ach-offline-arm64.tar.gz" \
+            "$ROOT_DIR/build/ach-offline-amd64.tar.gz" \
+            "$ROOT_DIR/build/ach-offline-arm64.tar.gz"; do
+            if [[ -f "$candidate" ]]; then
+                offline_archive="$candidate"
+                break
+            fi
+        done
+
+        if [[ -n "$offline_archive" ]]; then
+            if tar -tzf "$offline_archive" 2>/dev/null | grep -Eq '(^|/)images\.tar$'; then
+                stage="$(mktemp -d "$ROOT_DIR/.ach-load.XXXXXX")"
+                trap 'rm -rf -- "$stage"' EXIT
+                tar --no-same-owner -xzf "$offline_archive" -C "$stage"
+                img_tar="$(find "$stage" -maxdepth 2 -name images.tar -print -quit)"
+                if [[ -z "$img_tar" ]]; then
+                    echo "错误: 离线包 $offline_archive 中未找到 images.tar" >&2
+                    exit 1
+                fi
+                echo "[ACH] 从 $offline_archive 导入离线镜像..."
+                docker load -i "$img_tar"
+                rm -rf -- "$stage"
+                trap - EXIT
+            else
+                echo "[ACH] 导入离线镜像 $offline_archive..."
+                docker load -i "$offline_archive"
+            fi
+        elif ! docker image inspect ai-capability-hub-hub-core:latest >/dev/null 2>&1; then
+            echo "错误: 未找到 images.tar 或 ach-offline-*.tar.gz，且本地缺少镜像 ai-capability-hub-hub-core:latest" >&2
+            exit 1
+        else
+            echo "[ACH] 未发现离线镜像包，复用本地已加载镜像 ai-capability-hub-hub-core:latest"
+        fi
+    fi
+
+    mkdir -p -- data logs data/shared-packages data/wheels
+
+    echo "[ACH] 校验 Compose 配置并离线拉起服务..."
+    "${compose[@]}" -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+    "${compose[@]}" -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build
 fi
-
-mkdir -p -- data logs data/shared-packages data/wheels
-
-echo "[ACH] 校验 Compose 配置并离线拉起服务..."
-"${compose[@]}" -f docker-compose.yml -f docker-compose.prod.yml config --quiet
-"${compose[@]}" -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build
 
 health_url="http://127.0.0.1:${hub_port}/healthz"
 echo "[ACH] 等待健康检查就绪: $health_url"
@@ -173,4 +371,4 @@ if [[ "$probe_ok" -ne 1 ]]; then
     exit 1
 fi
 
-echo "[ACH] 部署成功: $health_url -> HTTP 200"
+echo "[ACH] 部署成功: $health_url -> HTTP 200 (HUB_PORT=$hub_port)"

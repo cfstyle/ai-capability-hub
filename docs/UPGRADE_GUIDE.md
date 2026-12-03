@@ -1,0 +1,28 @@
+# AI Capability Hub 增量打包与内网无损更新指引
+
+> 完整的双仓联合更新顺序（先 ACH 后 RgOne）、30 秒验收清单与异常回滚方法，请参阅 RgOne 仓库的 [UPGRADE_GUIDE.md](../../RgOne/docs/UPGRADE_GUIDE.md)。
+
+## 1. 打包机生成增量包
+
+```bash
+# 仅构建并导出 ai-capability-hub-hub-core:latest（跳过 mcp-runner 底座）
+bash scripts/export-offline.sh app linux/amd64
+# 产物: build/ach-app-amd64.tar.gz (+ .sha256)
+```
+
+- 如需为 ARM64 打包，将 `linux/amd64` 替换为 `linux/arm64`。
+- 若需首次全量打包（含 `mcp-runner:latest` 底座），执行 `bash scripts/export-offline.sh all linux/amd64`（或无参执行）。
+
+## 2. 内网服务器无损升级
+
+```bash
+cd /opt/ai-capability-hub
+bash install.sh app /opt/updates/ach-app-amd64.tar.gz
+```
+
+**内置防误操作保护**：
+1. **环境变量与数据零覆盖**：严禁覆盖现有 `.env`、`./data/`（含 SQLite 与加密凭据）和 `./logs/`。
+2. **自定义端口自动保留**：若 `.env` 未显式设置 `HUB_PORT` 但旧 `docker-compose.yml` 映射了自定义端口（如 `8002:8080`），脚本自动提取并写入 `HUB_PORT=8002` 到 `.env`，并在替换旧 `docker-compose.yml` 前留存 `.bak.<timestamp>` 备份。
+3. **升级前数据库自动备份**：停止 `hub-core` 后自动将 `./data/hub.db` 备份为 `./data/hub.db.bak.<timestamp>`，再拉起新镜像完成表结构平滑迁移。
+4. **内置服务无损同步**：仅增量更新官方 `./services/` 内置服务代码，保留通过后台上传的自定义插件目录。
+5. **生效端口验收**：升级完成后自动探测 `http://127.0.0.1:${HUB_PORT}/healthz` 返回 `HTTP 200` 并打印当前生效端口。
