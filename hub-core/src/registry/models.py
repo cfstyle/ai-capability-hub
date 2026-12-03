@@ -568,6 +568,9 @@ class PortalCapabilityDetail(BaseModel):
     usage_examples: List[str] = Field(
         default_factory=list, description="适用场景与示例问法"
     )
+    quickstart_markdown: str = Field(
+        default="", description="面向业务员工的快速上手教程 Markdown"
+    )
     gateway_url: str = Field(..., description="Hub 统一对外 MCP Gateway 地址")
     protocol: str = Field(default="Streamable HTTP", description="传输协议")
     tools: List[PortalToolItem] = Field(default_factory=list, description="工具列表")

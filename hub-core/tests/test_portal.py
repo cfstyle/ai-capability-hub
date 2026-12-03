@@ -429,3 +429,45 @@ def test_portal_access_status_state_machine_and_my_mcp_count(test_client):
     assert toggle_off.json()["user_enabled"] is False
     assert toggle_off.json()["effective_enabled"] is False
     assert client.get("/api/v1/portal/overview", headers=emp_headers).json()["my_mcp_count"] == expected_count
+
+
+def test_portal_capability_detail_reads_quickstart_markdown(test_client, tmp_path, monkeypatch):
+    """测试能力详情自动读取对应服务目录下的 QUICKSTART.md"""
+    client, store = test_client
+    import asyncio
+
+    services_dir = tmp_path / "services"
+    svc_dir = services_dir / "echarts-viz"
+    svc_dir.mkdir(parents=True)
+    (svc_dir / "QUICKSTART.md").write_text("# 快速上手\n> 帮我画张柱状图\n", encoding="utf-8")
+    monkeypatch.setenv("SERVICES_DIR", str(services_dir))
+
+    async def _setup():
+        await store.register_service(
+            ServiceRegistration(
+                service_id="echarts-viz",
+                name="ECharts 数据可视化",
+                endpoint_url="http://127.0.0.1:8091/mcp",
+                description="图表服务",
+                category="数据分析",
+            )
+        )
+        await store.register_service(
+            ServiceRegistration(
+                service_id="no-doc-svc",
+                name="无文档服务",
+                endpoint_url="http://127.0.0.1:8099/mcp",
+                description="暂无文档",
+                category="通用",
+            )
+        )
+
+    asyncio.run(_setup())
+
+    resp1 = client.get("/api/v1/portal/capabilities/echarts-viz")
+    assert resp1.status_code == 200
+    assert "帮我画张柱状图" in resp1.json()["quickstart_markdown"]
+
+    resp2 = client.get("/api/v1/portal/capabilities/no-doc-svc")
+    assert resp2.status_code == 200
+    assert resp2.json()["quickstart_markdown"] == ""

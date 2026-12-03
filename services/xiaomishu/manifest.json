@@ -106,5 +106,10 @@
       "requires_credentials": false,
       "requires_confirmation": true
     }
+  ],
+  "usage_examples": [
+    "把刚才生成的今日业务异常排查摘要，通过小秘书发给我",
+    "帮我发一条企业微信小秘书提醒：下午 3 点参加二季度信贷资产质量评审会",
+    "把这份 SQL 查出来的重点支行指标整理成简报，发到我小秘书上"
   ]
 }

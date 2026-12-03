@@ -53,5 +53,10 @@
       "requires_credentials": false,
       "requires_confirmation": true
     }
+  ],
+  "usage_examples": [
+    "把我们刚才总结的“星环口径波动排查三步法”整理成实战案例，投稿到 RgOne 案例广场",
+    "帮我把这套对公授信分析提示词模板提交到 RgOne 案例广场，分类选“提效秘籍”",
+    "把刚才解决 SQL 报错的排障过程整理成文章投稿到案例广场"
   ]
 }

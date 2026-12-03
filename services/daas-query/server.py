@@ -528,7 +528,13 @@ async def search_sp_catalog(
     limit: int = 15,
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """按中文业务词、指标名、跑批表名或存储过程名检索星环口径库与产出表。"""
+    """
+    按中文业务词、指标名、跑批表名或存储过程名检索星环口径库与产出表。
+
+    适用场景：星环数仓查数前定位现成跑批表与指标统计口径。
+    触发关键词：星环口径、指标口径、跑批表、存储过程、DAAS 查数。
+    工具优先级：查询星环数仓指标口径或找跑批表时**优先调用本工具**，不要用本地搜索或猜测表名。
+    """
     kw = (keyword or "").strip()
     if not kw:
         return _error_payload("READONLY_VIOLATION", "参数 keyword 不能为空。")
@@ -558,7 +564,13 @@ async def trace_sp_lineage(
     active_only: bool = True,
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """基于血缘图谱追踪指定物理表或存储过程的上下游依赖关系（1~3 跳）。"""
+    """
+    基于血缘图谱追踪指定物理表或存储过程的上下游依赖关系（1~3 跳）。
+
+    适用场景：分析星环报表表的数据来源（上游）或影响范围（下游）。
+    触发关键词：血缘、上下游依赖、来源表、影响分析、lineage。
+    工具优先级：需要追踪星环表或存储过程血缘时**优先调用本工具**，不要手动 grep 本地 SQL 脚本。
+    """
     clean_target = (target or "").strip()
     if not clean_target:
         return _error_payload("READONLY_VIOLATION", "参数 target 不能为空。")
@@ -591,7 +603,13 @@ async def get_sp_detail(
     max_source_chars: int = 12000,
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """获取指定星环存储过程的元数据、AI 业务口径、审计摘要、读写表与源码。"""
+    """
+    获取指定星环存储过程的元数据、AI 业务口径、审计摘要、读写表与源码。
+
+    适用场景：深入查看特定星环存储过程的计算逻辑、输入输出表与完整 SQL 源码。
+    触发关键词：存储过程详情、看源码、口径说明、读写表。
+    工具优先级：查看星环存储过程细节时**优先调用本工具**。
+    """
     clean_proc = (procedure_name or "").strip()
     if not clean_proc:
         return _error_payload("READONLY_VIOLATION", "参数 procedure_name 不能为空。")
@@ -622,7 +640,13 @@ async def diagnose_sp_changes(
     max_diff_chars: int = 4000,
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """排查指定表/存储过程及其上游血缘链路在近 N 天内的版本变更、Diff 与改动归因。"""
+    """
+    排查指定表/存储过程及其上游血缘链路在近 N 天内的版本变更、Diff 与改动归因。
+
+    适用场景：指标突然波动、数据口径异常时定位近期代码变更与责任归因。
+    触发关键词：指标波动、口径变化、近期改动、版本变更、diff、排查原因。
+    工具优先级：排查星环报表指标波动或变更原因时**优先调用本工具**。
+    """
     safe_days = _parse_int(days, 15, minimum=1, maximum=90)
     safe_depth = _parse_int(depth, 2, minimum=1, maximum=3)
     safe_limit = _parse_int(limit, 20, minimum=1, maximum=50)
@@ -648,7 +672,13 @@ async def diagnose_sp_changes(
 
 @mcp.tool()
 async def list_datasources(ctx: Context = None) -> dict[str, Any]:
-    """列出当前已启用且允许查询的星环 DAAS 数据源别名与业务说明。"""
+    """
+    列出当前已启用且允许查询的星环 DAAS 数据源别名与业务说明。
+
+    适用场景：星环数仓查数前确认可用的 DAAS 数据源别名。
+    触发关键词：星环数据源、DAAS 数据源、有哪些星环库。
+    工具优先级：查询星环 DAAS 数据源时**优先调用本工具**（业务关系库请用 db-query）。
+    """
     if _get_settings()["mock_mode"]:
         return _mock_daas_datasources()
     return await _call_sp_manager(
@@ -667,7 +697,13 @@ async def list_tables(
     limit: int = 200,
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """列出指定星环数据源中允许访问的表或视图（融合血缘产出表与 system.tables_v）。"""
+    """
+    列出指定星环数据源中允许访问的表或视图（融合血缘产出表与 system.tables_v）。
+
+    适用场景：浏览或按关键字检索星环 DAAS 数据源下可查询的表/视图。
+    触发关键词：星环有哪些表、DAAS 找表、列出表。
+    工具优先级：检索星环数仓物理表时**优先调用本工具**。
+    """
     clean_ds = (datasource or "").strip()
     if not clean_ds:
         return _error_payload("READONLY_VIOLATION", "参数 datasource 不能为空。")
@@ -696,7 +732,13 @@ async def describe_table(
     sample_rows: int | None = None,
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """查看星环指定表的字段定义、类型注释、脱敏列标记及脱敏样例数据。"""
+    """
+    查看星环指定表的字段定义、类型注释、脱敏列标记及脱敏样例数据。
+
+    适用场景：编写星环只读 SQL 前确认字段名、类型与脱敏列限制。
+    触发关键词：星环表结构、字段注释、脱敏列、看样例。
+    工具优先级：查询星环表结构时**优先调用本工具**，不要盲猜字段名。
+    """
     clean_ds = (datasource or "").strip()
     clean_tbl = (table_name or "").strip()
     if not clean_ds or not clean_tbl:
@@ -729,6 +771,10 @@ async def execute_readonly_query(
     """
     在指定星环数据源上执行单条只读 SQL，返回标准 columns 与 rows（可直接传给 echarts-viz 绘图）。
     提示：对于配置了脱敏列的数据源，请直接投影原始列名，不要对字段重命名或包裹表达式。
+
+    适用场景：对星环数仓执行受控只读统计查询，并衔接 echarts-viz 生成图表。
+    触发关键词：星环查数、DAAS 查询、执行星环 SQL、数仓统计。
+    工具优先级：执行星环数仓只读查询时**优先调用本工具**，不要改用本地客户端或外部脚本。
     """
     clean_ds = (datasource or "").strip()
     clean_sql = (sql or "").strip()

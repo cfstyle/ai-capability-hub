@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -54,6 +55,28 @@ _RISK_ORDER: Dict[str, int] = {
     ToolRiskLevel.L2.value: 2,
     ToolRiskLevel.L3.value: 3,
 }
+
+
+def _read_quickstart_markdown(service_id: str) -> str:
+    """读取内置服务或已发布插件目录下的 QUICKSTART.md（不存在或非法路径返回空字符串）"""
+    if not service_id or "/" in service_id or "\\" in service_id or ".." in service_id:
+        return ""
+    env_dir = os.getenv("SERVICES_DIR")
+    if env_dir:
+        services_dir = Path(env_dir)
+    else:
+        app_services = Path("/app/services")
+        if app_services.exists():
+            services_dir = app_services
+        else:
+            services_dir = Path(__file__).resolve().parent.parent.parent.parent / "services"
+    target = services_dir / service_id / "QUICKSTART.md"
+    try:
+        if target.is_symlink() or not target.is_file():
+            return ""
+        return target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return ""
 
 
 def _highest_risk_level(risk_levels: List[str]) -> ToolRiskLevel:
@@ -1708,6 +1731,8 @@ class RegistryStore:
                         f"使用 {tools[0].name} 分析业务数据",
                     ]
 
+                quickstart_md = _read_quickstart_markdown(svc.id)
+
                 return PortalCapabilityDetail(
                     id=svc.id,
                     name=svc.name,
@@ -1722,6 +1747,7 @@ class RegistryStore:
                     auth_entry_url=svc.auth_entry_url,
                     credential_schema=svc.credential_schema,
                     usage_examples=examples,
+                    quickstart_markdown=quickstart_md,
                     gateway_url=public_gateway_url,
                     protocol="Streamable HTTP",
                     tools=tools,

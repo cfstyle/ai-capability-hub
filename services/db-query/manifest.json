@@ -94,5 +94,11 @@
       "requires_confirmation": false,
       "requires_credentials": false
     }
+  ],
+  "usage_examples": [
+    "帮我看看当前有哪些可以查询的数据库数据源和表",
+    "查询最近一个月各支行存贷款余额排名前 10 的网点，并画成柱状图",
+    "帮我查看 branch_performance 表的字段说明和几条样例数据",
+    "统计各个行业的贷款余额、户数和平均利率，按余额降序排列"
   ]
 }

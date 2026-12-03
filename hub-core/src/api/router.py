@@ -403,13 +403,25 @@ async def sync_builtin_services(store: RegistryStore, aggregator: HubAggregator,
                     raise PluginValidationError("manifest 服务 ID 与白名单不匹配")
                 manifest = info["manifest"]
                 inactive = existing is not None and existing.status == ServiceStatus.INACTIVE
+                manifest_examples = (
+                    [str(x) for x in manifest["usage_examples"] if isinstance(x, str) and x.strip()]
+                    if isinstance(manifest.get("usage_examples"), list)
+                    else []
+                )
+                existing_overrides = (
+                    existing.model_dump(include={"auth_mode", "auth_label", "auth_guide", "auth_entry_url", "usage_examples"})
+                    if existing
+                    else {}
+                )
+                if not existing_overrides.get("usage_examples") and manifest_examples:
+                    existing_overrides["usage_examples"] = manifest_examples
                 registration = ServiceRegistration(
                     service_id=service_id, name=info["name"], description=info["description"],
                     version=str(info["version"]), endpoint_url=existing.endpoint_url if existing else "http://127.0.0.1:1/mcp",
                     owner=entry.get("owner", info["author"]), category=entry.get("category", "自研业务"),
                     runtime_mode=existing.runtime_mode if inactive else "managed_process",
                     credential_schema=manifest.get("credential_schema"), env_schema=info["env_schema"],
-                    **(existing.model_dump(include={"auth_mode", "auth_label", "auth_guide", "auth_entry_url", "usage_examples"}) if existing else {}),
+                    **existing_overrides,
                 )
                 metadata = registration.model_dump(exclude={"service_id", "trusted_credential_recipient"})
                 changed = existing is None or any(getattr(existing, key) != getattr(registration, key) for key in metadata)
@@ -552,6 +564,11 @@ async def publish_plugin(
         if existing and existing.runtime_mode != "managed_process":
             raise HTTPException(status_code=409, detail="插件服务 ID 与已注册的远程服务冲突")
         try:
+            manifest_examples = (
+                [str(x) for x in manifest["usage_examples"] if isinstance(x, str) and x.strip()]
+                if isinstance(manifest.get("usage_examples"), list)
+                else []
+            )
             reg = ServiceRegistration(
                 service_id=target_service_id, name=service_name, description=service_desc,
                 endpoint_url=existing.endpoint_url if existing else "http://127.0.0.1:1/mcp",
@@ -559,6 +576,7 @@ async def publish_plugin(
                 owner=service_owner, category=category or "自研业务",
                 credential_schema=manifest.get("credential_schema"), trusted_credential_recipient=False,
                 runtime_mode="managed_process", env_schema=inspect_info["env_schema"],
+                usage_examples=manifest_examples,
             )
             fields = {field.key: field for field in reg.env_schema}
             keys = [item.key for item in initial.items] + initial.delete_keys

@@ -1030,7 +1030,13 @@ async def healthz(_request: Request) -> JSONResponse:
 
 
 async def list_datasources() -> dict[str, Any]:
-    """列出当前已启用且允许访问的数据库数据源别名、库类型及业务说明。"""
+    """
+    列出当前已启用且允许访问的数据库数据源别名、库类型及业务说明。
+
+    适用场景：首次查数前探索行内已纳管的业务库（MySQL/PostgreSQL/GoldenDB/GBase/SQLite）。
+    触发关键词：有哪些数据库、数据源列表、查哪张库、db-query。
+    工具优先级：查询行内关系型业务库时**优先调用本工具**，不要用本地 sqlite/bash 工具自行猜测或连接本地文件。
+    """
     user_id = _extract_user_id()
     try:
         res = await asyncio.to_thread(_sync_list_datasources)
@@ -1046,7 +1052,13 @@ async def list_tables(
     schema: str | None = None,
     keyword: str | None = None,
 ) -> dict[str, Any]:
-    """列出指定数据源中的表或视图（支持按关键字模糊检索）。"""
+    """
+    列出指定数据源中的表或视图（支持按关键字模糊检索）。
+
+    适用场景：定位业务表名、按关键词检索相关表或视图。
+    触发关键词：有哪些表、找表、表清单、检索表名。
+    工具优先级：检索已纳管业务库表结构时**优先调用本工具**，不要猜测表名或使用本地命令行工具。
+    """
     user_id = _extract_user_id()
     try:
         res = await asyncio.to_thread(_sync_list_tables, datasource, schema, keyword)
@@ -1072,7 +1084,13 @@ async def describe_table(
     datasource: str,
     table_name: str,
 ) -> dict[str, Any]:
-    """获取指定表的字段定义、注释及脱敏样例数据，帮助构建准确的只读 SQL。"""
+    """
+    获取指定表的字段定义、注释及脱敏样例数据，帮助构建准确的只读 SQL。
+
+    适用场景：编写 SQL 前确认字段名、类型、中文注释与样例值。
+    触发关键词：表结构、字段说明、有哪些字段、看几条样例、describe。
+    工具优先级：查看业务表字段与样例时**优先调用本工具**，严禁跳过看表直接臆造字段名。
+    """
     user_id = _extract_user_id()
     try:
         res = await asyncio.to_thread(_sync_describe_table, datasource, table_name)
@@ -1100,7 +1118,13 @@ async def execute_readonly_query(
     sql: str,
     max_rows: int | None = None,
 ) -> dict[str, Any]:
-    """执行单条只读 SQL 查询，返回 columns 与 rows（可直接传入 echarts-viz 生成分析图表）。"""
+    """
+    执行单条只读 SQL 查询，返回 columns 与 rows（可直接传入 echarts-viz 生成分析图表）。
+
+    适用场景：对行内业务库执行受控只读统计、排名、明细查询，并衔接 echarts-viz 出图。
+    触发关键词：查数、执行 SQL、统计余额、查询数据库、业绩排名、SELECT。
+    工具优先级：针对行内关系型业务库查数时**优先调用本工具**（星环数仓/口径血缘请使用 daas-query），不要改用本地命令行客户端。
+    """
     user_id = _extract_user_id()
     sql_digest = hashlib.sha256((sql or "").encode("utf-8")).hexdigest()[:12]
     try:

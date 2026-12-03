@@ -113,5 +113,11 @@
       "requires_confirmation": false,
       "requires_credentials": false
     }
+  ],
+  "usage_examples": [
+    "帮我查一下“普惠小微贷款余额”对应的星环跑批表和统计口径说明",
+    "追踪报表表 rpt_branch_kpi 的上下游血缘依赖，看看它依赖哪些底表",
+    "最近 15 天 rpt_branch_kpi 及其上游存储过程有没有代码改动？帮我分析指标波动原因",
+    "查询星环数据源里最近一天各分行重点指标汇总，并生成可视化图表"
   ]
 }

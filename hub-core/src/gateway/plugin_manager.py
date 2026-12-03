@@ -149,15 +149,25 @@ class PluginManager:
 
                 if server_file.replace("\\", "/") != f"{prefix}server.py":
                     raise PluginValidationError("manifest.json 与 server.py 必须位于同一目录")
+                normalized_files = {
+                    name.replace("\\", "/") for name in file_list if not name.endswith("/")
+                }
+                has_quickstart = f"{prefix}QUICKSTART.md" in normalized_files
                 return self._inspect_plugin_files(
                     zf.read(manifest_file), zf.read(server_file), prefix,
-                    sum(not name.endswith("/") for name in file_list),
+                    len(normalized_files),
+                    has_quickstart=has_quickstart,
                 )
         except zipfile.BadZipFile:
             raise PluginValidationError("无效的 ZIP 压缩文件格式")
 
     def _inspect_plugin_files(
-        self, manifest_bytes: bytes, server_bytes: bytes, prefix: str, file_count: int,
+        self,
+        manifest_bytes: bytes,
+        server_bytes: bytes,
+        prefix: str,
+        file_count: int,
+        has_quickstart: bool = False,
     ) -> Dict[str, Any]:
         try:
             manifest = json.loads(manifest_bytes.decode("utf-8"))
@@ -176,6 +186,9 @@ class PluginManager:
             compile(server_bytes.decode("utf-8"), "server.py", "exec")
         except (SyntaxError, UnicodeError) as exc:
             raise PluginValidationError(f"server.py 存在 Python 语法错误: {exc}") from exc
+        warnings: List[str] = []
+        if not has_quickstart:
+            warnings.append("缺少 QUICKSTART.md（面向业务员工的快速上手教程），建议补充后再发布；老包可继续发布")
         return {
             "valid": True,
             "service_id": service_id,
@@ -189,6 +202,7 @@ class PluginManager:
             "prefix": prefix,
             "manifest": manifest,
             "env_schema": [field.model_dump(mode="json") for field in env_schema],
+            "warnings": warnings,
         }
 
     def inspect_plugin_dir(self, service_dir: Path) -> Dict[str, Any]:
@@ -200,7 +214,10 @@ class PluginManager:
             if path.is_symlink() or not path.is_file():
                 raise PluginValidationError(f"插件目录缺少有效的 {path.name}")
         manifest_bytes, server_bytes = (path.read_bytes() for path in files)
-        return self._inspect_plugin_files(manifest_bytes, server_bytes, "", len(files))
+        has_quickstart = (directory / "QUICKSTART.md").is_file()
+        return self._inspect_plugin_files(
+            manifest_bytes, server_bytes, "", len(files), has_quickstart=has_quickstart
+        )
 
     def extract_plugin(self, zip_bytes: bytes, target_service_id: str) -> Tuple[Path, Dict[str, Any]]:
         """解压插件到目标目录，返回目录路径及 manifest 数据"""
