@@ -2196,18 +2196,28 @@ class RegistryStore:
                 binding_rows = cur.fetchall()
                 binding_map: Dict[str, sqlite3.Row] = {r["service_id"]: r for r in binding_rows}
 
-                # 4. 统计涉及的所有服务 ID
-                cur.execute("SELECT id, service_id, name, requires_credentials FROM tools")
-                all_tools_map = {
-                    r["id"]: (
-                        r["service_id"],
+                # 4. 统计涉及的所有服务 ID（含全员自动放行的 active L0 服务）
+                cur.execute("SELECT id, service_id, name, requires_credentials, risk_level FROM tools")
+                all_tools_map = {}
+                service_risk_lists: Dict[str, List[str]] = {}
+                for r in cur.fetchall():
+                    tid = r["id"]
+                    sid = r["service_id"]
+                    all_tools_map[tid] = (
+                        sid,
                         r["name"],
                         bool(r["requires_credentials"]) if "requires_credentials" in r.keys() else False,
                     )
+                    service_risk_lists.setdefault(sid, []).append(r["risk_level"] or "L0")
+
+                cur.execute("SELECT id FROM services WHERE status = 'active'")
+                active_l0_service_ids = {
+                    r["id"]
                     for r in cur.fetchall()
+                    if _highest_risk_level(service_risk_lists.get(r["id"], [])) == ToolRiskLevel.L0
                 }
 
-                service_ids = set(binding_map.keys()) | set(pending_tool_map.keys())
+                service_ids = set(binding_map.keys()) | set(pending_tool_map.keys()) | active_l0_service_ids
                 for gtid in granted_tool_ids:
                     if gtid in all_tools_map:
                         service_ids.add(all_tools_map[gtid][0])
@@ -2222,10 +2232,6 @@ class RegistryStore:
                 disabled_service_ids, granted_service_ids, latest_request_status = _load_user_access_context(
                     cur, user_id
                 )
-                cur.execute("SELECT service_id, risk_level FROM tools")
-                service_risk_lists: Dict[str, List[str]] = {}
-                for tr in cur.fetchall():
-                    service_risk_lists.setdefault(tr["service_id"], []).append(tr["risk_level"] or "L0")
 
                 items = []
                 for s_row in service_rows:
@@ -2239,6 +2245,10 @@ class RegistryStore:
                         for gtid in granted_tool_ids
                         if gtid in all_tools_map and all_tools_map[gtid][0] == sid
                     ]
+                    if _highest_risk_level(service_risk_lists.get(sid, [])) == ToolRiskLevel.L0:
+                        for tid, (t_sid, _t_name, _req_cred) in all_tools_map.items():
+                            if t_sid == sid and tid not in approved_ids:
+                                approved_ids.append(tid)
                     pending_ids = [
                         ptid
                         for ptid in pending_tool_map.get(sid, [])

@@ -346,6 +346,17 @@ def test_portal_access_status_state_machine_and_my_mcp_count(test_client):
     expected_count = sum(1 for item in caps.values() if item["effective_enabled"])
     assert overview_resp.json()["my_mcp_count"] == expected_count
 
+    # 1.5 新员工 /my-mcps 列表应包含自动放行的 active L0 服务，使抽屉列表与角标计数口径一致
+    my_mcps_resp = client.get("/api/v1/portal/my-mcps", headers=emp_headers)
+    assert my_mcps_resp.status_code == 200
+    my_mcps = {item["service_id"]: item for item in my_mcps_resp.json()}
+    assert svc_l0 in my_mcps
+    assert my_mcps[svc_l0]["access_status"] == "auto_granted"
+    assert my_mcps[svc_l0]["effective_enabled"] is True
+    assert "notify" in my_mcps[svc_l0]["approved_tools"]
+    assert svc_l1 not in my_mcps
+    assert sum(1 for item in my_mcps.values() if item["effective_enabled"]) == expected_count
+
     # 2. 未获批的 L1 服务禁止通过偏好接口直接开启
     forbidden_toggle = client.put(
         f"/api/v1/portal/my-mcps/{svc_l1}/toggle",
