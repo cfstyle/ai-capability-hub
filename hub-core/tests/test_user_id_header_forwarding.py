@@ -145,7 +145,7 @@ def test_xiaomishu_publish_and_self_message_in_mock_mode(isolated_hub):
     package = buffer.getvalue()
     inspected = plugin_manager.inspect_plugin_zip(package)
     assert inspected["valid"] and inspected["service_id"] == "xiaomishu"
-    assert inspected["version"] == "1.0.1"
+    assert inspected["version"] == "1.0.2"
     assert inspected["env_schema"]
     assert inspected["tools"][0]["requires_credentials"] is False
 
@@ -155,7 +155,7 @@ def test_xiaomishu_publish_and_self_message_in_mock_mode(isolated_hub):
         published = client.post(
             "/api/v1/plugins/publish",
             headers=admin,
-            files={"file": ("xiaomishu-v1.0.1.zip", package, "application/zip")},
+            files={"file": ("xiaomishu-v1.0.2.zip", package, "application/zip")},
             data={"env_config": json.dumps({"items": [
                 {"key": "MOCK_MODE", "value": "true"},
                 {"key": "XIAOMISHU_PUSH_URL", "value": "http://127.0.0.1:1/mock-unused"},

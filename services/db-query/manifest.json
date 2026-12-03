@@ -1,7 +1,7 @@
 {
   "service_id": "db-query",
   "name": "多源数据库只读查询",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "面向行内关系型数据库的统一受控只读查询服务（支持 SQLite、MySQL、PostgreSQL、GoldenDB、GBase 8a/8c）。数据源由管理员统一纳管并控制只读/表级权限，无需个人填写连接串；输出标准 rows 结构可直接衔接 echarts-viz 生成分析图表。",
   "credential_schema": {
     "enabled": false

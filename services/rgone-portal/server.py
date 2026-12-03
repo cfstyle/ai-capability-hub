@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "rgone-portal")
-SERVICE_VERSION = "1.0.0"
+SERVICE_VERSION = "1.0.1"
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8093"))
 BEIJING_TZ = timezone(timedelta(hours=8))

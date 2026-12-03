@@ -2,7 +2,7 @@
   "manifest_version": "1.0.0",
   "service_id": "xiaomishu",
   "name": "企业微信小秘书",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "通过行内企业微信“小秘书”应用向当前登录员工本人发送即时工作通知，报文格式与 RgOne 内网小秘书网关完全对齐，自动附带北京时间与来源标识（默认：RgOne）。",
   "author": "科技部",
   "entrypoint": "server.py",

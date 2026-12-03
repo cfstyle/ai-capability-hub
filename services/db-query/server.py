@@ -34,7 +34,7 @@ from sqlalchemy.exc import DatabaseError, InterfaceError, OperationalError, Prog
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-SERVICE_VERSION = "1.0.0"
+SERVICE_VERSION = "1.0.1"
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8000"))
 MCP_SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "db-query")

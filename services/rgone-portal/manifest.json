@@ -2,7 +2,7 @@
   "manifest_version": "1.0.0",
   "service_id": "rgone-portal",
   "name": "RgOne 案例投稿",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "在 DeepSeek Harness 对话中将最佳实践、工作流或排障实录一键投稿至 RgOne 案例广场，提交后进入管理员审核发布队列。",
   "author": "科技部",
   "entrypoint": "server.py",

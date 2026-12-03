@@ -18,7 +18,7 @@ from starlette.responses import JSONResponse
 # 基础运行配置（由 Hub PluginManager 环境变量注入或使用默认值）
 # =============================================================================
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "xiaomishu")
-SERVICE_VERSION = "1.0.1"
+SERVICE_VERSION = "1.0.2"
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8090"))
 
