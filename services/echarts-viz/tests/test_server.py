@@ -102,3 +102,44 @@ def test_histogram_auto_and_custom_bins() -> None:
     assert [b["count"] for b in bins] == [3, 4, 5, 2]
     assert round(sum(b["percent"] for b in bins), 1) == 100.0
     assert res["echarts_option"]["series"][0]["type"] == "bar"
+
+
+def test_layout_guardrails_and_no_toolbox() -> None:
+    rows = [{"机构": "A支行长名称测试", "存款": 100}, {"机构": "B支行", "存款": 80}]
+    res_sub = asyncio.run(
+        server.build_echarts_chart(
+            chart_type="bar",
+            title="主标题",
+            subtitle="副标题",
+            data=rows,
+            unit="亿元",
+        )
+    )
+    opt_sub = res_sub["echarts_option"]
+    assert opt_sub["grid"]["top"] >= 104
+    assert opt_sub["grid"]["containLabel"] is True
+    assert "toolbox" not in opt_sub
+    assert opt_sub["xAxis"]["axisLabel"]["overflow"] == "truncate"
+
+    res_no_sub = asyncio.run(
+        server.build_echarts_chart(
+            chart_type="bar",
+            title="主标题",
+            data=rows,
+            unit="亿元",
+        )
+    )
+    assert res_no_sub["echarts_option"]["grid"]["top"] >= 78
+
+    res_pie = asyncio.run(
+        server.build_echarts_chart(
+            chart_type="pie",
+            title="占比",
+            subtitle="口径说明",
+            data=rows,
+        )
+    )
+    opt_pie = res_pie["echarts_option"]
+    assert "toolbox" not in opt_pie
+    assert opt_pie["series"][0]["center"] == ["50%", "56%"]
+    assert "borderColor" not in opt_pie["series"][0]["itemStyle"]

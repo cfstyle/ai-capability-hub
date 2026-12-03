@@ -19,7 +19,7 @@ from starlette.responses import JSONResponse
 # 基础运行配置（由 Hub PluginManager 环境变量注入或使用默认值）
 # =============================================================================
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "echarts-viz")
-SERVICE_VERSION = "1.0.0"
+SERVICE_VERSION = "1.0.1"
 ARTIFACT_PROTOCOL = "rgone.echarts.v1"
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8091"))
@@ -323,13 +323,41 @@ def _build_base_title(title: str, subtitle: Optional[str]) -> Dict[str, Any]:
     return t
 
 
-def _build_toolbox() -> Dict[str, Any]:
+def _compute_cartesian_grid(
+    has_title: bool,
+    has_subtitle: bool,
+    has_y_name: bool,
+    has_legend: bool,
+    has_zoom: bool,
+    rotate: int = 0,
+) -> Dict[str, Any]:
+    """统一计算直角坐标系图表 grid 边距，防止标题、副标题、轴名称、图例与缩放条重叠。"""
+    top = 24
+    if has_title:
+        top += 34
+    if has_subtitle:
+        top += 24
+    if has_y_name:
+        top += 24
+    if has_subtitle and has_y_name:
+        top = max(top, 104)
+    elif has_title and has_y_name:
+        top = max(top, 78)
+
+    bottom = 18
+    if has_zoom:
+        bottom += 36
+    if has_legend:
+        bottom += 34
+    if rotate:
+        bottom += 18
+
     return {
-        "right": 12,
-        "top": 4,
-        "feature": {
-            "saveAsImage": {"title": "保存图片", "pixelRatio": 2},
-        },
+        "top": top,
+        "left": 20,
+        "right": 24,
+        "bottom": bottom,
+        "containLabel": True,
     }
 
 
@@ -466,7 +494,7 @@ async def build_echarts_chart(
 
     selected_theme, palette = _get_palette(theme)
     unit_suffix = (unit or "").strip()
-    top_offset = 66 if (subtitle and subtitle.strip()) else 52
+    has_subtitle = bool(subtitle and subtitle.strip())
 
     # 排序（以首个数值列为基准）
     working_rows = list(records)
@@ -521,15 +549,14 @@ async def build_echarts_chart(
             "title": _build_base_title(title, subtitle),
             "tooltip": {"trigger": "item", "formatter": f"{{a}}<br/>{{b}}: {{c}}{unit_suffix} ({{d}}%)"},
             "legend": {"type": "scroll", "bottom": 6, "left": "center"},
-            "toolbox": _build_toolbox(),
             "series": [
                 {
                     "name": target_y,
                     "type": "pie",
                     "radius": radius,
-                    "center": ["50%", "54%"],
+                    "center": ["50%", "56%" if has_subtitle else "52%"],
                     "avoidLabelOverlap": True,
-                    "itemStyle": {"borderRadius": 6, "borderColor": "#ffffff", "borderWidth": 2},
+                    "itemStyle": {"borderRadius": 6, "borderWidth": 2},
                     "label": {"show": show_labels, "formatter": value_fmt},
                     "data": items,
                 }
@@ -578,17 +605,25 @@ async def build_echarts_chart(
         if valid_points == 0:
             return {"success": False, "error_code": "INVALID_PARAMS", "message": "未找到有效的 (X, Y) 数值坐标点，无法绘制散点图。"}
 
+        scatter_y_name = y_label or (f"{resolved_y[0]} ({unit_suffix})" if unit_suffix else resolved_y[0])
+        scatter_grid = _compute_cartesian_grid(
+            has_title=True,
+            has_subtitle=has_subtitle,
+            has_y_name=bool(scatter_y_name),
+            has_legend=True,
+            has_zoom=False,
+        )
+        scatter_grid["right"] = 32
         option = {
             "color": palette,
             "title": _build_base_title(title, subtitle),
             "tooltip": {"trigger": "item"},
             "legend": {"type": "scroll", "bottom": 6, "left": "center"},
-            "toolbox": _build_toolbox(),
-            "grid": {"top": top_offset + 12, "left": 24, "right": 32, "bottom": 44, "containLabel": True},
+            "grid": scatter_grid,
             "xAxis": {"type": "value", "name": x_label or resolved_x, "splitLine": {"lineStyle": {"type": "dashed"}}},
             "yAxis": {
                 "type": "value",
-                "name": y_label or (f"{resolved_y[0]} ({unit_suffix})" if unit_suffix else resolved_y[0]),
+                "name": scatter_y_name,
                 "splitLine": {"lineStyle": {"type": "dashed"}},
             },
             "series": series_list,
@@ -629,8 +664,7 @@ async def build_echarts_chart(
             "title": _build_base_title(title, subtitle),
             "tooltip": {"trigger": "item"},
             "legend": {"type": "scroll", "bottom": 6, "left": "center"},
-            "toolbox": _build_toolbox(),
-            "radar": {"indicator": indicators, "center": ["50%", "54%"], "radius": "62%"},
+            "radar": {"indicator": indicators, "center": ["50%", "56%" if has_subtitle else "52%"], "radius": "62%"},
             "series": [{"name": title.strip(), "type": "radar", "data": radar_data}],
         }
         return _wrap_response(
@@ -709,10 +743,16 @@ async def build_echarts_chart(
     }
     if not is_horizontal:
         rotate = _should_rotate_labels(categories)
-        if rotate:
-            cat_axis["axisLabel"] = {"rotate": rotate, "interval": 0}
+        cat_axis["axisLabel"] = {
+            "interval": 0,
+            "width": 96,
+            "overflow": "truncate",
+            **({"rotate": rotate} if rotate else {}),
+        }
     else:
+        rotate = 0
         cat_axis["inverse"] = True
+        cat_axis["axisLabel"] = {"interval": 0, "width": 120, "overflow": "truncate"}
 
     val_axis_1: Dict[str, Any] = {
         "type": "value",
@@ -734,7 +774,16 @@ async def build_echarts_chart(
 
     x_axis_cfg: Any = val_axis_1 if is_horizontal else cat_axis
 
-    bottom_margin = 76 if auto_zoom else 42
+    has_y_name = bool(axis_name_y1) or use_dual_y or is_horizontal
+    cartesian_grid = _compute_cartesian_grid(
+        has_title=True,
+        has_subtitle=has_subtitle,
+        has_y_name=has_y_name,
+        has_legend=True,
+        has_zoom=auto_zoom,
+        rotate=rotate,
+    )
+    cartesian_grid["right"] = 28 if use_dual_y else 24
     option = {
         "color": palette,
         "title": _build_base_title(title, subtitle),
@@ -743,14 +792,7 @@ async def build_echarts_chart(
             "axisPointer": {"type": "shadow" if chart_type in {"bar", "horizontal_bar", "stacked_bar", "combo"} else "line"},
         },
         "legend": {"type": "scroll", "bottom": 34 if auto_zoom else 6, "left": "center"},
-        "toolbox": _build_toolbox(),
-        "grid": {
-            "top": top_offset + 14,
-            "left": 20,
-            "right": 28 if use_dual_y else 24,
-            "bottom": bottom_margin,
-            "containLabel": True,
-        },
+        "grid": cartesian_grid,
         "xAxis": x_axis_cfg,
         "yAxis": y_axis_cfg,
         "series": series_list,
@@ -930,6 +972,14 @@ async def build_histogram(
     val_fmt = "{c}%" if metric == "percent" else "{c}"
     rotate = _should_rotate_labels(bin_labels)
 
+    hist_grid = _compute_cartesian_grid(
+        has_title=True,
+        has_subtitle=bool(final_subtitle),
+        has_y_name=bool(y_name),
+        has_legend=False,
+        has_zoom=False,
+        rotate=rotate,
+    )
     option: Dict[str, Any] = {
         "color": palette,
         "title": _build_base_title(title, final_subtitle),
@@ -937,14 +987,18 @@ async def build_histogram(
             "trigger": "axis",
             "axisPointer": {"type": "shadow"},
         },
-        "toolbox": _build_toolbox(),
-        "grid": {"top": 74, "left": 20, "right": 24, "bottom": 42, "containLabel": True},
+        "grid": hist_grid,
         "xAxis": {
             "type": "category",
             "name": x_label or (f"{resolved_field} ({unit_suffix})" if (resolved_field and unit_suffix) else resolved_field or unit_suffix),
             "data": bin_labels,
             "axisTick": {"alignWithLabel": True},
-            "axisLabel": {"rotate": rotate, "interval": 0} if rotate else {"interval": 0},
+            "axisLabel": {
+                "interval": 0,
+                "width": 96,
+                "overflow": "truncate",
+                **({"rotate": rotate} if rotate else {}),
+            },
         },
         "yAxis": {
             "type": "value",
