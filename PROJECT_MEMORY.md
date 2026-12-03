@@ -88,3 +88,13 @@
        | gzip > ai-capability-hub-images.tar.gz
      ```
    - 拷贝到内网服务器后执行 `docker load -i ai-capability-hub-images.tar.gz` 并 `docker-compose up -d`。后续仅更新 Python 业务 MCP 代码时，只需同步宿主机 `./services/` 目录即可，无需重打或重新导出镜像。
+
+---
+
+## 4. MCP 服务改动强制升级版本号规范
+
+> **硬性约束**：凡修改 `services/<service_id>/` 下任意代码或文档（`server.py`、`manifest.json`、`QUICKSTART.md`、`requirements.txt` 等），提交前**必须**同步递增语义化版本号（如 `1.0.1 -> 1.0.2`）：
+
+1. **更新契约版本号**：修改 `services/<service_id>/manifest.json` 中的 `version` 字段；
+2. **更新运行时版本号**：同步更新 `services/<service_id>/server.py` 中的 `SERVICE_VERSION`（确保 `/healthz` 与启动日志返回最新版本号）；
+3. **补充变更日志**：在 `services/<service_id>/CHANGELOG.md` 顶部新增 `## v<新版本号> (YYYY-MM-DD)`，用 1~3 条简洁中文写明本次实际功能或修复变化（严禁使用“标准版本发布”等占位文本）。
