@@ -55,7 +55,7 @@
       "type": "boolean",
       "required": false,
       "secret": false,
-      "default": "false",
+      "default": "true",
       "placeholder": "true / false",
       "description": "返回体中同时提供 ```echarts 代码块，便于兼容围栏渲染或排查配置"
     }

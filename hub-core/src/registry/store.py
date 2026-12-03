@@ -116,7 +116,7 @@ def _load_user_access_context(
         """
         SELECT DISTINCT t.service_id
         FROM user_grants g
-        JOIN tools t ON g.tool_id = t.id
+        JOIN tools t ON (g.tool_id = t.id OR g.tool_id = (t.service_id || '__' || t.name))
         WHERE g.user_id = ? AND g.status = 'active'
         """,
         (user_id,),

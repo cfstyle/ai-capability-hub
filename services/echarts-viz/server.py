@@ -47,7 +47,7 @@ def _env_int(name: str, default: int, min_val: int = 1, max_val: int = 10000) ->
 DEFAULT_THEME = os.getenv("ECHARTS_DEFAULT_THEME", "bank_blue").strip() or "bank_blue"
 MAX_ROWS = _env_int("ECHARTS_MAX_ROWS", 500, min_val=10, max_val=5000)
 MAX_PIE_SLICES = _env_int("ECHARTS_MAX_PIE_SLICES", 10, min_val=3, max_val=30)
-INCLUDE_MARKDOWN_BLOCK = _env_bool("ECHARTS_INCLUDE_MARKDOWN_BLOCK", False)
+INCLUDE_MARKDOWN_BLOCK = _env_bool("ECHARTS_INCLUDE_MARKDOWN_BLOCK", True)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -364,7 +364,8 @@ def _wrap_response(
         "echarts_option": json.loads(option_json),
         "render_hint": (
             "标准 ECharts 纯 JSON 配置已生成。若客户端已安装 @rgone/echarts-renderer 插件，"
-            "工具卡片会自动渲染可交互图表；启用 Markdown 副本后可在正文直接引用 markdown_block。"
+            "工具卡片会自动渲染可交互图表；如需在正文中内嵌图表，请原样输出 markdown_block 中的 ```echarts 代码块，"
+            "严禁将其语言标记改写为 ```json 或擅自删改结构。"
         ),
     }
     if warnings:
