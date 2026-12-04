@@ -12,17 +12,21 @@ bash scripts/export-offline.sh app linux/amd64
 
 - 如需为 ARM64 打包，将 `linux/amd64` 替换为 `linux/arm64`。
 - 若需首次全量打包（含 `mcp-runner:latest` 底座），执行 `bash scripts/export-offline.sh all linux/amd64`（或无参执行）。
+- 上传至内网服务器 `/home/projects/` 目录（与 `/home/projects/ai-capability-hub`、`/home/projects/rgone` 同级）。
 
 ## 2. 内网服务器无损升级
 
+升级前先从增量包解压覆盖新版 `install.sh`，再执行增量升级：
+
 ```bash
-cd /opt/ai-capability-hub
-bash install.sh app /opt/updates/ach-app-amd64.tar.gz
+cd /home/projects/ai-capability-hub
+tar -xzf /home/projects/ach-app-amd64.tar.gz --strip-components=1 ach-app/install.sh
+bash install.sh app /home/projects/ach-app-amd64.tar.gz
 ```
 
 **内置防误操作保护**：
 1. **环境变量与数据零覆盖**：严禁覆盖现有 `.env`、`./data/`（含 SQLite 与加密凭据）和 `./logs/`。
 2. **自定义端口自动保留**：若 `.env` 未显式设置 `HUB_PORT` 但旧 `docker-compose.yml` 映射了自定义端口（如 `8002:8080`），脚本自动提取并写入 `HUB_PORT=8002` 到 `.env`，并在替换旧 `docker-compose.yml` 前留存 `.bak.<timestamp>` 备份。
-3. **升级前数据库自动备份**：停止 `hub-core` 后自动将 `./data/hub.db` 备份为 `./data/hub.db.bak.<timestamp>`，再拉起新镜像完成表结构平滑迁移。
+3. **升级前数据库自动备份**：停止 `hub-core` 后自动将 `./data/hub.db` 备份为 `./data/hub.db.bak.<timestamp>`，再拉起新镜像完成表结构平滑迁移（日常每日凌晨 3:00 另由宿主机 `crontab` 调用 `/home/projects/rgone/backup-sqlite.sh` 统一热备至 `/home/projects/backups/sqlite`）。
 4. **内置服务无损同步**：仅增量更新官方 `./services/` 内置服务代码，保留通过后台上传的自定义插件目录。
 5. **生效端口验收**：升级完成后自动探测 `http://127.0.0.1:${HUB_PORT}/healthz` 返回 `HTTP 200` 并打印当前生效端口。
