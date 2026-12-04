@@ -7,6 +7,9 @@ services:
   hub-core:
     image: ai-capability-hub-hub-core:latest
     pull_policy: never
+    volumes:
+      - ./hub-core/src:/app/src:ro
+      - ./docs:/app/docs:ro
     environment:
       - HUB_ENV=production
       - HUB_LOG_LEVEL=${HUB_LOG_LEVEL:-INFO}

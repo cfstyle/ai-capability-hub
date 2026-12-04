@@ -6,12 +6,12 @@ set -euo pipefail
 
 mode="full"
 app_archive="${2:-}"
-if (( $# > 2 )) || { (( $# > 0 )) && [[ "$1" != "app" ]]; }; then
-    echo "Usage: bash install.sh [app [ach-app-ARCH.tar.gz]]" >&2
+if (( $# > 2 )) || { (( $# > 0 )) && [[ "$1" != "app" && "$1" != "code" ]]; }; then
+    echo "Usage: bash install.sh [code|app [archive.tar.gz]]" >&2
     exit 2
 fi
-if [[ "${1:-}" == "app" ]]; then
-    mode="app"
+if [[ "${1:-}" == "app" || "${1:-}" == "code" ]]; then
+    mode="$1"
     if [[ -n "$app_archive" && "$app_archive" != /* ]]; then
         app_archive="$PWD/$app_archive"
     fi
@@ -204,8 +204,35 @@ PY
     echo "[ACH] 已备份数据库: data/hub.db -> $db_backup"
 }
 
-if [[ "$mode" == "app" ]]; then
-    if [[ -z "$app_archive" ]]; then
+sync_dir_clean() {
+    local src_dir="$1"
+    local dst_dir="$2"
+    if [[ ! -d "$src_dir" ]]; then
+        return 0
+    fi
+    mkdir -p -- "$dst_dir"
+    rm -rf -- "${dst_dir:?}"/* "${dst_dir:?}"/.[!.]* "${dst_dir:?}"/..?* 2>/dev/null || true
+    cp -a -- "$src_dir"/. "$dst_dir"/
+}
+
+if [[ "$mode" == "app" || "$mode" == "code" ]]; then
+    if [[ "$mode" == "code" ]]; then
+        if ! docker image inspect ai-capability-hub-hub-core:latest >/dev/null 2>&1; then
+            echo "错误: code 模式要求本地已存在基础镜像 ai-capability-hub-hub-core:latest，请先执行一次 app 或全量安装。" >&2
+            exit 1
+        fi
+        if [[ -z "$app_archive" ]]; then
+            for candidate in \
+                "$ROOT_DIR/ach-code.tar.gz" \
+                "$ROOT_DIR/build/ach-code.tar.gz" \
+                "$ROOT_DIR/../ach-code.tar.gz"; do
+                if [[ -f "$candidate" ]]; then
+                    app_archive="$candidate"
+                    break
+                fi
+            done
+        fi
+    elif [[ -z "$app_archive" ]]; then
         architecture="$(docker info --format '{{.Architecture}}')"
         case "$architecture" in
             x86_64|amd64) architecture=amd64 ;;
@@ -226,21 +253,25 @@ if [[ "$mode" == "app" ]]; then
         done
     fi
     if [[ -z "$app_archive" || ! -f "$app_archive" ]]; then
-        printf '错误: 未找到增量升级包: %s\n' "${app_archive:-ach-app-<arch>.tar.gz}" >&2
+        printf '错误: 未找到增量升级包: %s\n' "${app_archive:-ach-${mode}.tar.gz}" >&2
         exit 1
     fi
 
     stage="$(mktemp -d "$ROOT_DIR/.ach-app.XXXXXX")"
     trap 'if [[ "${stage%/*}" == "$ROOT_DIR" && "${stage##*/}" == .ach-app.* ]]; then rm -rf -- "$stage"; fi' EXIT
     tar --no-same-owner -xzf "$app_archive" -C "$stage"
-    pkg_dir="$stage/ach-app"
+    if [[ "$mode" == "code" ]]; then
+        pkg_dir="$stage/ach-code"
+    else
+        pkg_dir="$stage/ach-app"
+    fi
     if [[ ! -d "$pkg_dir" ]]; then
-        img_found="$(find "$stage" -maxdepth 2 -name image.tar -print -quit)"
-        if [[ -z "$img_found" ]]; then
-            echo "错误: 增量包 $app_archive 中未找到 image.tar" >&2
+        sums_found="$(find "$stage" -maxdepth 2 -name SHA256SUMS -print -quit)"
+        if [[ -z "$sums_found" ]]; then
+            echo "错误: 增量包 $app_archive 结构无效（缺少 SHA256SUMS）" >&2
             exit 1
         fi
-        pkg_dir="$(dirname -- "$img_found")"
+        pkg_dir="$(dirname -- "$sums_found")"
     fi
     if [[ -f "$pkg_dir/SHA256SUMS" ]]; then
         echo "[ACH] 校验增量包完整性 (SHA256SUMS)..."
@@ -253,15 +284,19 @@ if [[ "$mode" == "app" ]]; then
         chmod +x "$ROOT_DIR/install.sh"
         rm -rf -- "$stage"
         trap - EXIT
-        ACH_INSTALL_SELF_UPDATED=1 exec bash "$ROOT_DIR/install.sh" app "$app_archive"
-    fi
-    if [[ ! -f "$pkg_dir/image.tar" ]]; then
-        echo "错误: 增量包中缺少 image.tar" >&2
-        exit 1
+        ACH_INSTALL_SELF_UPDATED=1 exec bash "$ROOT_DIR/install.sh" "$mode" "$app_archive"
     fi
 
-    echo "[ACH] 导入增量镜像 $pkg_dir/image.tar..."
-    docker load -i "$pkg_dir/image.tar"
+    if [[ "$mode" == "app" ]]; then
+        if [[ ! -f "$pkg_dir/image.tar" ]]; then
+            echo "错误: 增量包中缺少 image.tar" >&2
+            exit 1
+        fi
+        echo "[ACH] 导入增量镜像 $pkg_dir/image.tar..."
+        docker load -i "$pkg_dir/image.tar"
+    else
+        echo "[ACH] 纯代码增量模式 (code)：跳过 Docker 镜像导入..."
+    fi
 
     upgrade_stamp="$(date +%Y%m%d_%H%M%S)"
     for compose_file in docker-compose.yml docker-compose.prod.yml; do
@@ -291,6 +326,20 @@ if [[ "$mode" == "app" ]]; then
                 cp -a -- "$item" "services/$name"
             fi
         done
+    fi
+
+    if [[ -d "$pkg_dir/hub-core/src" ]]; then
+        echo "[ACH] 同步核心代码到 ./hub-core/src/..."
+        sync_dir_clean "$pkg_dir/hub-core/src" "hub-core/src"
+    fi
+    if [[ -d "$pkg_dir/docs" ]]; then
+        echo "[ACH] 同步文档到 ./docs/..."
+        sync_dir_clean "$pkg_dir/docs" "docs"
+    fi
+
+    if [[ ! -f hub-core/src/main.py ]]; then
+        echo "错误: 宿主机 ./hub-core/src/main.py 不存在，中止启动以防空目录挂载覆盖容器 /app/src" >&2
+        exit 1
     fi
 
     echo "[ACH] 停止 hub-core 并备份 SQLite 数据库..."
@@ -333,6 +382,13 @@ else
                 fi
                 echo "[ACH] 从 $offline_archive 导入离线镜像..."
                 docker load -i "$img_tar"
+                pkg_root="$(dirname -- "$img_tar")"
+                if [[ -d "$pkg_root/hub-core/src" ]]; then
+                    sync_dir_clean "$pkg_root/hub-core/src" "hub-core/src"
+                fi
+                if [[ -d "$pkg_root/docs" ]]; then
+                    sync_dir_clean "$pkg_root/docs" "docs"
+                fi
                 rm -rf -- "$stage"
                 trap - EXIT
             else
@@ -348,6 +404,11 @@ else
     fi
 
     mkdir -p -- data logs data/shared-packages data/wheels
+
+    if [[ ! -f hub-core/src/main.py ]]; then
+        echo "错误: 宿主机 ./hub-core/src/main.py 不存在，中止启动以防空目录挂载覆盖容器 /app/src" >&2
+        exit 1
+    fi
 
     echo "[ACH] 校验 Compose 配置并离线拉起服务..."
     "${compose[@]}" -f docker-compose.yml -f docker-compose.prod.yml config --quiet

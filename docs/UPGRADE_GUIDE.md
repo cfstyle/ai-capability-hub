@@ -4,27 +4,34 @@
 
 ## 1. 打包机生成增量包
 
-```bash
-# 仅构建并导出 ai-capability-hub-hub-core:latest（跳过 mcp-runner 底座）
-bash scripts/export-offline.sh app linux/amd64
-# 产物: build/ach-app-amd64.tar.gz (+ .sha256)
-```
-
-- 如需为 ARM64 打包，将 `linux/amd64` 替换为 `linux/arm64`。
+- **日常只改 Python / MCP / 文档（推荐）**：使用 `code` 纯代码模式（`< 300KB`，秒级打包，与 CPU 架构无关）：
+  ```bash
+  bash scripts/export-offline.sh code
+  # 产物: build/ach-code.tar.gz (+ .sha256)
+  ```
+- **仅当新增 Python 依赖或修改 `Dockerfile` 时**：使用 `app` 镜像增量模式：
+  ```bash
+  bash scripts/export-offline.sh app linux/amd64
+  # 产物: build/ach-app-amd64.tar.gz (+ .sha256)
+  ```
 - 若需首次全量打包（含 `mcp-runner:latest` 底座），执行 `bash scripts/export-offline.sh all linux/amd64`（或无参执行）。
 - 上传至内网服务器 `/home/projects/` 目录（与 `/home/projects/ai-capability-hub`、`/home/projects/rgone` 同级）。
 
 ## 2. 内网服务器无损升级
 
-> **自动自更新**：新版 `install.sh` 已内置 `app` 模式自更新能力，直接执行下方 1 条命令即可自动替换为包内最新 `install.sh` 并接力完成升级：
+> **自动自更新**：新版 `install.sh` 已内置 `code` / `app` 模式自更新能力，直接执行下方 1 条命令即可自动替换为包内最新 `install.sh` 并接力完成升级：
 
 ```bash
-bash /home/projects/ai-capability-hub/install.sh app /home/projects/ach-app-amd64.tar.gz
+# 日常纯代码增量升级（推荐）
+bash /home/projects/ai-capability-hub/install.sh code /home/projects/ach-code.tar.gz
+
+# 若本次新增了 Python 依赖或修改了 Dockerfile，则改用镜像增量包：
+# bash /home/projects/ai-capability-hub/install.sh app /home/projects/ach-app-amd64.tar.gz
 ```
 
 *(仅当首次从尚不支持自更新的极老版本升级时，先用带 `-C` 的绝对路径命令预解压覆盖新版 `install.sh`：)*
 ```bash
-tar -xzf /home/projects/ach-app-amd64.tar.gz -C /home/projects/ai-capability-hub --strip-components=1 ach-app/install.sh
+tar -xzf /home/projects/ach-code.tar.gz -C /home/projects/ai-capability-hub --strip-components=1 ach-code/install.sh
 ```
 
 **内置防误操作保护**：
