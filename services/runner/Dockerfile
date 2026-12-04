@@ -2,8 +2,8 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-ARG APT_MIRROR=""
-ARG PIP_INDEX_URL=""
+ARG APT_MIRROR=http://mirrors.aliyun.com
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 
 # 安装基础运维与健康检查工具
 RUN if [ -n "$APT_MIRROR" ]; then \
@@ -15,7 +15,7 @@ RUN if [ -n "$APT_MIRROR" ]; then \
 
 # 复制并预装 90% 常用核心库
 COPY requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir ${PIP_INDEX_URL:+-i $PIP_INDEX_URL} -r /tmp/requirements.txt && rm /tmp/requirements.txt
+RUN pip install --no-cache-dir --default-timeout=120 ${PIP_INDEX_URL:+-i $PIP_INDEX_URL} -r /tmp/requirements.txt && rm /tmp/requirements.txt
 
 # 预创建共享依赖与离线 wheel 挂载点，设置共享 PYTHONPATH
 RUN mkdir -p /shared-packages /wheels
