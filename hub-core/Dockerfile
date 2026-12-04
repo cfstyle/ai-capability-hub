@@ -6,6 +6,7 @@ WORKDIR /app
 # 底座 mcp-runner 已预装所有 Python 依赖与 curl，此处仅叠加业务网关代码
 COPY hub-core/src/ src/
 COPY services/ /app/services/
+COPY docs/ /app/docs/
 
 RUN mkdir -p /app/data /app/logs /shared-packages /wheels
 

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -121,3 +122,16 @@ def test_builtin_does_not_restart_inactive_service(builtin_app):
         assert not plugin_manager.is_service_running("good-service")
         assert "good-service" not in client.app.state.aggregator._mounted_services
         assert client.post(SYNC, headers={"X-Admin-Key": ""}).status_code in (401, 403)
+
+
+def test_all_enabled_builtin_services_manifests_pass_validation():
+    repo_services_dir = Path(__file__).resolve().parents[2] / "services"
+    config = json.loads((repo_services_dir / "builtin-services.json").read_text(encoding="utf-8"))
+    enabled_entries = [item for item in config.get("services", []) if item.get("enabled", True)]
+    assert enabled_entries, "builtin-services.json must define at least one enabled service"
+
+    for entry in enabled_entries:
+        service_id = entry["service_id"]
+        service_dir = repo_services_dir / service_id
+        manifest = plugin_manager.inspect_plugin_dir(service_dir)
+        assert manifest["service_id"] == service_id
