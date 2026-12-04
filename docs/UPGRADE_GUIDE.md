@@ -16,12 +16,15 @@ bash scripts/export-offline.sh app linux/amd64
 
 ## 2. 内网服务器无损升级
 
-升级前先从增量包解压覆盖新版 `install.sh`，再执行增量升级：
+> **自动自更新**：新版 `install.sh` 已内置 `app` 模式自更新能力，直接执行下方 1 条命令即可自动替换为包内最新 `install.sh` 并接力完成升级：
 
 ```bash
-cd /home/projects/ai-capability-hub
-tar -xzf /home/projects/ach-app-amd64.tar.gz --strip-components=1 ach-app/install.sh
-bash install.sh app /home/projects/ach-app-amd64.tar.gz
+bash /home/projects/ai-capability-hub/install.sh app /home/projects/ach-app-amd64.tar.gz
+```
+
+*(仅当首次从尚不支持自更新的极老版本升级时，先用带 `-C` 的绝对路径命令预解压覆盖新版 `install.sh`：)*
+```bash
+tar -xzf /home/projects/ach-app-amd64.tar.gz -C /home/projects/ai-capability-hub --strip-components=1 ach-app/install.sh
 ```
 
 **内置防误操作保护**：

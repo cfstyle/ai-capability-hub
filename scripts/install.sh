@@ -246,6 +246,15 @@ if [[ "$mode" == "app" ]]; then
         echo "[ACH] 校验增量包完整性 (SHA256SUMS)..."
         (cd -- "$pkg_dir" && sha256sum -c SHA256SUMS)
     fi
+    if [[ "${ACH_INSTALL_SELF_UPDATED:-0}" != "1" && -f "$pkg_dir/install.sh" ]] &&
+        ! cmp -s "$pkg_dir/install.sh" "$ROOT_DIR/install.sh"; then
+        echo "[ACH] 检测到新版 install.sh，自动更新并接力执行升级..."
+        cp -- "$pkg_dir/install.sh" "$ROOT_DIR/install.sh"
+        chmod +x "$ROOT_DIR/install.sh"
+        rm -rf -- "$stage"
+        trap - EXIT
+        ACH_INSTALL_SELF_UPDATED=1 exec bash "$ROOT_DIR/install.sh" app "$app_archive"
+    fi
     if [[ ! -f "$pkg_dir/image.tar" ]]; then
         echo "错误: 增量包中缺少 image.tar" >&2
         exit 1
