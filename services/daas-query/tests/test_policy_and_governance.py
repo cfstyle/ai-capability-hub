@@ -1,0 +1,345 @@
+# -*- coding: utf-8 -*-
+import asyncio
+import json
+import logging
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+import httpx
+import pytest
+
+SERVICE_DIR = Path(__file__).resolve().parents[1]
+if str(SERVICE_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVICE_DIR))
+
+import engine  # noqa: E402
+import policy  # noqa: E402
+import server  # noqa: E402
+
+
+class _DummyRequest:
+    def __init__(self, headers: dict[str, str]) -> None:
+        self.headers = headers
+
+
+class _DummyReqCtx:
+    def __init__(self, headers: dict[str, str]) -> None:
+        self.request = _DummyRequest(headers)
+
+
+class _DummyContext:
+    def __init__(self, headers: dict[str, str]) -> None:
+        self.request_context = _DummyReqCtx(headers)
+
+
+def test_desensitize_rows_dual_mode_and_extra_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "tech")
+    monkeypatch.setenv("DAAS_MASK_EXTRA_COLUMNS", "home_addr,tax_code")
+    p = policy.load_policy()
+    assert p.mask_enabled is True
+
+    rows = [
+        {
+            "cust_name": "张三丰",
+            "salary": 25000.0,
+            "hotel_cnt": 12,
+            "home_addr": "江苏省南通市崇川区青年路1号",
+            "remark": "身份证32068219900101123X，手机13812345678，卡号6222021001123456789",
+        }
+    ]
+    masked, cols = policy.desensitize_rows(rows, p)
+    assert masked[0]["cust_name"] == "张**"
+    assert masked[0]["salary"] == "***"
+    assert masked[0]["hotel_cnt"] == 12  # tel 关键词不能误伤 hotel_cnt
+    assert "青年路1号" not in masked[0]["home_addr"]
+    assert "320682********123X" in masked[0]["remark"]
+    assert "138****5678" in masked[0]["remark"]
+    assert "622202*********6789" in masked[0]["remark"]
+    assert set(cols) == {"cust_name", "salary", "home_addr", "remark"}
+
+    # 关闭脱敏时原样返回
+    monkeypatch.setenv("DAAS_MASK_ENABLED", "false")
+    p_off = policy.load_policy()
+    unmasked, cols_off = policy.desensitize_rows(rows, p_off)
+    assert unmasked[0]["cust_name"] == "张三丰"
+    assert cols_off == []
+
+
+def test_deny_patterns_union_and_extract_sql_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "executive")
+    monkeypatch.setenv("DAAS_DENY_TABLE_PATTERNS", "^tmp_,_bak$")
+    p = policy.load_policy()
+
+    # 预设黑名单必须保留并与环境变量做并集
+    assert "^ods_" in p.deny_table_patterns
+    assert "^tmp_" in p.deny_table_patterns
+    assert "_bak$" in p.deny_table_patterns
+    assert not policy.is_table_allowed("ods.core_acct_bal_d", p)
+    assert not policy.is_table_allowed("dw_mart.dwd_loan_detail", p)
+    assert not policy.is_table_allowed("dw_mart.tmp_stage_01", p)
+    assert not policy.is_table_allowed("dw_mart.rpt_user_bak", p)
+    assert policy.is_table_allowed("dw_mart.rpt_branch_deposit_loan", p)
+
+    sql = """
+    -- FROM ods.comment_fake
+    SELECT
+        'FROM ods.single_quote_fake' AS s1,
+        "JOIN dwd.double_quote_fake" AS s2,
+        /* JOIN hr.block_comment_fake */
+        a.org_name
+    FROM `ods`.`core_acct_bal_d` a
+    LEFT JOIN "dw_mart"."rpt_branch_deposit_loan" b ON a.org_id = b.org_id
+    JOIN tmp_stage_01 c ON a.id = c.id
+    """
+    tables = policy.extract_sql_tables(sql)
+    assert tables == ["ods.core_acct_bal_d", "dw_mart.rpt_branch_deposit_loan", "tmp_stage_01"]
+
+
+def test_policy_refusal_and_three_layer_interception(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MOCK_MODE", "false")
+    monkeypatch.setenv("SP_MANAGER_BASE_URL", "http://sp-manager.internal:8000")
+    monkeypatch.setenv("SP_MANAGER_API_KEY", "secret-key")
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "executive")
+    monkeypatch.setenv("DAAS_ALLOWED_DATASOURCES", "daas_prod")
+
+    called_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called_paths.append(request.url.path)
+        if request.url.path == "/api/mcp/daas/datasources/":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "count": 2,
+                    "datasources": [
+                        {"datasource": "daas_prod", "description": "生产数仓"},
+                        {"datasource": "hr_secret", "description": "人事库"},
+                    ],
+                },
+            )
+        if request.url.path == "/api/mcp/daas/tables/":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "datasource": "daas_prod",
+                    "count": 3,
+                    "tables": [
+                        {"table_name": "dw_mart.rpt_branch_deposit_loan"},
+                        {"table_name": "ods.core_acct_bal_d"},
+                        {"table_name": "hr.emp_salary"},
+                    ],
+                },
+            )
+        raise AssertionError(f"受限请求不应转发至 sp-manager: {request.url.path}")
+
+    monkeypatch.setattr(server, "_CUSTOM_HTTP_TRANSPORT", httpx.MockTransport(handler))
+
+    # 1. list_datasources 过滤
+    ds_res = asyncio.run(server.list_datasources())
+    assert ds_res["ok"] is True
+    assert ds_res["count"] == 1
+    assert [d["datasource"] for d in ds_res["datasources"]] == ["daas_prod"]
+
+    # 2. list_tables 过滤 + 未授权数据源拦截
+    tbl_res = asyncio.run(server.list_tables("daas_prod"))
+    assert tbl_res["ok"] is True
+    assert tbl_res["count"] == 1
+    assert tbl_res["tables"][0]["table_name"] == "dw_mart.rpt_branch_deposit_loan"
+
+    ds_deny = asyncio.run(server.list_tables("hr_secret"))
+    assert ds_deny["ok"] is False
+    assert ds_deny["policy_blocked"] is True
+    assert ds_deny["retryable"] is False
+
+    # 3. describe_table 拦截明细表（不发 HTTP）
+    before_calls = len(called_paths)
+    desc_deny = asyncio.run(server.describe_table("daas_prod", "ods.core_acct_bal_d"))
+    assert len(called_paths) == before_calls
+    assert desc_deny["ok"] is False
+    assert desc_deny["error_code"] == "READONLY_VIOLATION"
+    assert desc_deny["policy_blocked"] is True
+    assert desc_deny["retryable"] is False
+    assert desc_deny["blocked_tables"] == ["ods.core_acct_bal_d"]
+    assert "请勿重试" in desc_deny["message"]
+
+    # 4. execute_readonly_query SQL 静态拦截（不发 HTTP）
+    q_deny = asyncio.run(
+        server.execute_readonly_query("daas_prod", "SELECT * FROM dw_mart.rpt_a JOIN ods.core_acct_bal_d ON 1=1")
+    )
+    assert len(called_paths) == before_calls
+    assert q_deny["ok"] is False
+    assert q_deny["error_code"] == "READONLY_VIOLATION"
+    assert q_deny["policy_blocked"] is True
+    assert q_deny["retryable"] is False
+    assert q_deny["blocked_tables"] == ["ods.core_acct_bal_d"]
+
+
+def test_lineage_annotation_and_presentation_modes_preserve_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MOCK_MODE", "true")
+
+    # tech 模式：不注入 _presentation_rule，不打受限表标（deny_table_patterns=[]）
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "tech")
+    r_lineage_tech = asyncio.run(server.trace_sp_lineage("dw_mart.rpt_branch_deposit_loan"))
+    assert "_presentation_rule" not in r_lineage_tech
+    assert "restricted_tables" not in r_lineage_tech
+
+    # executive 模式：保留完整源码与血缘节点，同时标注 restricted_tables 并注入 _presentation_rule
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "executive")
+    r_lineage_exec = asyncio.run(server.trace_sp_lineage("dw_mart.rpt_branch_deposit_loan"))
+    assert len(r_lineage_exec["nodes"]) == 3
+    assert "ods.core_acct_bal_d" in r_lineage_exec["restricted_tables"]
+    assert "禁止直接发起 SQL 查询" in r_lineage_exec["policy_hint"]
+    assert "T-1 日终跑批" in r_lineage_exec["_presentation_rule"]
+
+    r_detail_exec = asyncio.run(server.get_sp_detail("P_RPT_BRANCH_DEPOSIT_LOAN"))
+    assert "CREATE OR REPLACE PROCEDURE" in r_detail_exec["source_code"]
+    assert "ods.core_acct_bal_d" in r_detail_exec["restricted_tables"]
+    assert "高管业务简报规范" in r_detail_exec["_presentation_rule"]
+
+    # branch 模式：切换为支行经营看板规范
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "branch")
+    r_detail_branch = asyncio.run(server.get_sp_detail("P_RPT_BRANCH_DEPOSIT_LOAN"))
+    assert "支行经营看板规范" in r_detail_branch["_presentation_rule"]
+    assert "T-1 日终跑批" in r_detail_branch["_presentation_rule"]
+
+
+def test_max_rows_cap_key_order_header_passthrough_and_archive_log(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("MOCK_MODE", "false")
+    monkeypatch.setenv("SP_MANAGER_BASE_URL", "http://sp-manager.internal:8000")
+    monkeypatch.setenv("SP_MANAGER_API_KEY", "secret-key")
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "branch")  # max_rows_cap = 50
+    monkeypatch.setenv("DAAS_MASK_ENABLED", "true")
+
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(
+            {
+                "headers": dict(request.headers),
+                "body": json.loads(request.content.decode("utf-8")),
+            }
+        )
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "datasource": "daas_prod",
+                "columns": ["org_name", "mobile", "dep_bal_yi"],
+                "rows": [
+                    {"org_name": "营业部", "mobile": "13812345678", "dep_bal_yi": 68.5},
+                ],
+                "row_count": 1,
+                "truncated": False,
+                "max_rows_applied": 50,
+                "execution_ms": 12.3,
+            },
+        )
+
+    monkeypatch.setattr(engine, "_CUSTOM_HTTP_TRANSPORT", httpx.MockTransport(handler))
+    ctx = _DummyContext({"X-Hub-User-Id": "u_branch_01"})
+
+    with caplog.at_level(logging.INFO, logger=engine.MCP_SERVICE_NAME):
+        res = asyncio.run(
+            server.execute_readonly_query(
+                datasource="daas_prod",
+                sql="SELECT org_name, mobile, dep_bal_yi FROM dw_mart.rpt_branch_deposit_loan LIMIT 3",
+                max_rows=500,
+                user_question="帮我看看营业部最近存款情况",
+                query_stage="explore",
+                ctx=ctx,  # type: ignore[arg-type]
+            )
+        )
+
+    assert res["ok"] is True
+    # 1. max_rows 强制封顶为 branch 模式 50
+    assert captured[-1]["body"]["max_rows"] == 50  # type: ignore[index]
+    # 2. body 不含新参数，header 透传 query_stage 与 URL 编码后的 user_question
+    assert "user_question" not in captured[-1]["body"]  # type: ignore[operator]
+    assert "query_stage" not in captured[-1]["body"]  # type: ignore[operator]
+    headers = captured[-1]["headers"]  # type: ignore[assignment]
+    assert headers["x-daas-query-stage"] == "explore"
+    assert unquote(headers["x-daas-user-question"]) == "帮我看看营业部最近存款情况"
+
+    # 3. 脱敏生效
+    assert res["mask_applied"] is True
+    assert res["masked_columns"] == ["mobile"]
+    assert res["rows"][0]["mobile"] == "138****5678"
+    assert res["tables_hit"] == ["dw_mart.rpt_branch_deposit_loan"]
+    assert res["query_stage"] == "explore"
+
+    # 4. 关键概要字段排在 rows 之前
+    keys = list(res.keys())
+    rows_idx = keys.index("rows")
+    for summary_key in (
+        "ok",
+        "row_count",
+        "truncated",
+        "columns",
+        "mask_applied",
+        "masked_columns",
+        "tables_hit",
+        "query_stage",
+    ):
+        assert keys.index(summary_key) < rows_idx
+
+    # 5. [QUERY_ARCHIVE] 结构化日志验证
+    archive_lines = [rec.message for rec in caplog.records if "[QUERY_ARCHIVE]" in rec.message]
+    assert len(archive_lines) == 1
+    archive_payload = json.loads(archive_lines[0].split("[QUERY_ARCHIVE]", 1)[1].strip())
+    assert archive_payload["user_id"] == "u_branch_01"
+    assert archive_payload["user_question"] == "帮我看看营业部最近存款情况"
+    assert archive_payload["query_stage"] == "explore"
+    assert archive_payload["is_explore_heuristic"] is True
+    assert archive_payload["tables_hit"] == ["dw_mart.rpt_branch_deposit_loan"]
+    assert archive_payload["row_count"] == 1
+    assert archive_payload["status"] == "ok"
+    assert archive_payload["mask_applied"] is True
+    assert len(archive_payload["sql_sha"]) == 12
+    assert isinstance(archive_payload["duration_ms"], float)
+
+
+def test_is_explore_sql_heuristics_and_user_context_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert policy.is_explore_sql("SELECT * FROM dw_mart.rpt_a LIMIT 5") is True
+    assert policy.is_explore_sql("SELECT DISTINCT org_name FROM dw_mart.rpt_a") is True
+    assert policy.is_explore_sql("SELECT MAX(etl_dt) FROM dw_mart.rpt_a") is True
+    assert policy.is_explore_sql("SELECT org_name, SUM(bal) FROM dw_mart.rpt_a GROUP BY org_name LIMIT 5") is False
+    assert policy.is_explore_sql("SELECT * FROM dw_mart.rpt_a LIMIT 50") is False
+
+    # UserContext 未配置 URL 时直接返回默认对象
+    policy.clear_user_context_cache()
+    monkeypatch.delenv("DAAS_USER_CONTEXT_URL", raising=False)
+    default_ctx = asyncio.run(policy.resolve_user_context("emp_01"))
+    assert default_ctx.user_id == "emp_01"
+    assert default_ctx.org_code == ""
+
+    # UserContext 配置 URL 时带 5 分钟 TTL 缓存
+    calls = 0
+
+    def ctx_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"user_id": "emp_01", "name": "张敏", "org_code": "320600", "org_name": "总行营业部"},
+        )
+
+    monkeypatch.setenv("DAAS_USER_CONTEXT_URL", "http://iam.internal/ctx")
+    transport = httpx.MockTransport(ctx_handler)
+    c1 = asyncio.run(policy.resolve_user_context("emp_01", transport=transport))
+    c2 = asyncio.run(policy.resolve_user_context("emp_01", transport=transport))
+    assert calls == 1
+    assert c1.org_code == "320600" and c2.org_name == "总行营业部"
+
+    # 下游失败时优雅降级
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    degraded = asyncio.run(policy.resolve_user_context("emp_02", transport=httpx.MockTransport(fail_handler)))
+    assert degraded.user_id == "emp_02"
+    assert degraded.org_code == ""

@@ -1,7 +1,7 @@
 {
   "service_id": "daas-query",
   "name": "星环 DAAS 口径血缘与只读查询",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "面向行内星环数仓的统一智能查数与口径血缘服务（纯 Python 轻量转发至 sp-manager 内部只读桥接接口）。整合存储过程口径检索、上下游血缘追踪、版本变更归因诊断及受控星环只读 SQL 查询，输出标准 rows 可直接衔接 echarts-viz 生成分析图表。",
   "entrypoint": "server.py",
   "transport": "streamable-http",
@@ -54,6 +54,84 @@
       "secret": false,
       "default": "false",
       "description": "开启后不访问外部 sp-manager，直接返回本地模拟的口径、血缘、Diff 及数仓结果，便于快速联调图表闭环。"
+    },
+    {
+      "key": "DAAS_AUDIENCE_MODE",
+      "label": "受众治理模式",
+      "type": "select",
+      "required": false,
+      "secret": false,
+      "default": "tech",
+      "options": ["tech", "executive", "branch"],
+      "description": "按受众加载 rules/<mode>.json 预设基线：tech（科技研发默认，300行上限）、executive（高管简报，80行上限并屏蔽明细表）、branch（支行看板，50行上限并屏蔽明细表）。"
+    },
+    {
+      "key": "DAAS_MASK_ENABLED",
+      "label": "启用内存自动脱敏",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "true",
+      "description": "开启后对 describe_table 样例与 execute_readonly_query 结果集执行列名关键词与内容正则双自动脱敏。"
+    },
+    {
+      "key": "DAAS_MAX_ROWS_CAP",
+      "label": "单次查询最大行数封顶",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "300",
+      "description": "覆盖预设模式的行数上限（范围 1~500），未传 max_rows 时默认按此上限执行并强制封顶。"
+    },
+    {
+      "key": "DAAS_ALLOWED_DATASOURCES",
+      "label": "允许访问的数据源白名单",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "daas_prod,dw_mart",
+      "description": "逗号分隔的数据源别名白名单；留空表示不做额外白名单限制。"
+    },
+    {
+      "key": "DAAS_DENY_TABLE_PATTERNS",
+      "label": "追加禁查表名正则",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "^tmp_,_bak$",
+      "description": "逗号分隔的表名黑名单正则表达式，与当前受众预设基线黑名单做并集叠加，不会覆盖默认黑名单。"
+    },
+    {
+      "key": "DAAS_ALLOW_TABLE_PATTERNS",
+      "label": "允许访问的表名白名单正则",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "^dw_mart\\.,^rpt_",
+      "description": "逗号分隔的表名白名单正则表达式；留空表示除黑名单外全部放行。"
+    },
+    {
+      "key": "DAAS_MASK_EXTRA_COLUMNS",
+      "label": "追加脱敏列名关键词",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "cust_address,tax_no",
+      "description": "逗号分隔的额外敏感列名关键词，与默认敏感列名列表做并集叠加。"
+    },
+    {
+      "key": "DAAS_USER_CONTEXT_URL",
+      "label": "用户上下文解析接口地址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "http://10.0.0.20:8000/api/internal/user-context",
+      "description": "可选的用户机构/部门上下文解析 HTTP 接口（带 5 分钟内存 TTL 缓存与降级兜底）；留空则仅使用工号。"
     }
   ],
   "tools": [
@@ -108,7 +186,7 @@
     },
     {
       "name": "execute_readonly_query",
-      "description": "在指定星环数据源上执行单条受控只读 SQL（仅限 SELECT/WITH/SHOW/DESC/EXPLAIN），返回 columns 与 rows 对象数组（可直接传给 echarts-viz 画图）。注意：对配置了脱敏列的数据源，请直接投影字段名，避免对列重命名或套用表达式以免触发防绕过脱敏拦截。",
+      "description": "在指定星环数据源上执行单条受控只读 SQL（仅限 SELECT/WITH/SHOW/DESC/EXPLAIN），支持通过 user_question 与 query_stage 记录问数档案，返回脱敏后标准 columns 与 rows（可直接传给 echarts-viz 画图）。注意：对配置了脱敏列的数据源，请直接投影字段名，避免对列重命名或套用表达式以免触发防绕过脱敏拦截。",
       "risk_level": "L1",
       "requires_confirmation": false,
       "requires_credentials": false

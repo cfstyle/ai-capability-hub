@@ -1,0 +1,11 @@
+{
+  "audience_mode": "tech",
+  "mask_enabled": true,
+  "max_rows_cap": 300,
+  "deny_table_patterns": [],
+  "presentation_rule": "",
+  "row_scope_policy": {
+    "enabled": false,
+    "org_column": ""
+  }
+}

@@ -1,0 +1,14 @@
+# 变更日志 (daas-query)
+
+## v2.1.0 (2026-12-07)
+
+- **架构模块化拆分**：引入 `rules/`（`tech.json`、`executive.json`、`branch.json`）受众预设基线、`policy.py` 治理与脱敏引擎及 `engine.py` 共享引擎；`server.py` 精简为极薄入口（100% 向后兼容原有导出符号与测试注入）。
+- **受众分层与环境热覆盖**：新增 `DAAS_AUDIENCE_MODE`（`tech` / `executive` / `branch`，默认 `tech`）、`DAAS_MASK_ENABLED`、`DAAS_MAX_ROWS_CAP`（1~500）、`DAAS_ALLOWED_DATASOURCES`、`DAAS_DENY_TABLE_PATTERNS`（与预设黑名单并集叠加）、`DAAS_ALLOW_TABLE_PATTERNS`、`DAAS_MASK_EXTRA_COLUMNS`（与默认敏感列名并集叠加）及预留的 `DAAS_USER_CONTEXT_URL`（5 分钟 TTL 缓存 + 优雅降级）。
+- **三处表级/库级静态拦截与防死循环引导**：在 `list_datasources`、`list_tables`、`describe_table` 与 `execute_readonly_query` 接入数据源白名单与 SQL `FROM`/`JOIN` 表名静态拦截；命中禁查规则时返回 `policy_blocked=true`、`retryable=false` 的标准拒绝体，引导模型改查汇总表且严禁编造数据。
+- **血缘提前打标（推理层全透明）**：`search_sp_catalog`、`trace_sp_lineage`、`get_sp_detail` 与 `diagnose_sp_changes` 完整保留源码与血缘节点，同时在顶层附加 `restricted_tables` 与 `policy_hint` 提前预警底层受限表；业务模式下自动注入 `_presentation_rule`。
+- **内存双自动脱敏**：`describe_table` 样例与 `execute_readonly_query` 结果集启用列名关键词匹配（含追加列）与内容正则兜底（18 位身份证、11 位手机号、16~19 位银行卡）。
+- **审计概要前置与问数档案留痕**：`execute_readonly_query` 新增向后兼容参数 `user_question` 与 `query_stage`（`explore`/`final`），通过 `X-Daas-Query-Stage` 与 URL 编码后的 `X-Daas-User-Question` 请求头透传至 `sp-manager`；返回 JSON 将 `ok`、`row_count`、`truncated`、`columns`、`mask_applied`、`masked_columns`、`tables_hit`、`query_stage` 前置于 `rows` 之前，并输出结构化 `[QUERY_ARCHIVE]` 日志。
+
+## v2.0.0
+
+- 纯 Python 轻量代理架构，统一对接 `sp-manager-backend` 的 8 个内部只读 MCP 桥接接口，支持 `MOCK_MODE` 全链路演示。

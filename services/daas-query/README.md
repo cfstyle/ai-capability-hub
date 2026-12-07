@@ -1,6 +1,6 @@
-# daas-query v2.0.0（星环 DAAS 口径血缘与只读查询 MCP）
+# daas-query v2.1.0（星环 DAAS 口径血缘与只读查询 MCP）
 
-基于 FastMCP (`streamable-http`) 与 `httpx.AsyncClient(trust_env=False)` 构建的纯 Python 极薄代理服务，直接运行于 ACH 共享底座 `mcp-runner:latest` 托管进程中（无需独立 JRE 容器），统一对接 `sp-manager-backend` 的 8 个内部只读 MCP 桥接接口。
+基于共享引擎 (`engine.py`)、策略治理模块 (`policy.py` + `rules/*.json`) 与 FastMCP (`streamable-http`) 构建的纯 Python 代理服务，直接运行于 ACH 共享底座 `mcp-runner:latest` 托管进程中（无需独立 JRE 容器），统一对接 `sp-manager-backend` 的 8 个内部只读 MCP 桥接接口。
 
 ## 8 个 L1 受控只读工具
 
@@ -14,7 +14,7 @@
 5. `list_datasources()`：列出已授权星环数据源别名与业务说明。
 6. `list_tables(datasource, schema?, keyword?, limit?)`：列出符合表策略的星环库表（融合血缘产出表）。
 7. `describe_table(datasource, table_name, sample_rows?)`：查看字段类型、注释、脱敏列标记与脱敏样例。
-8. `execute_readonly_query(datasource, sql, max_rows?, columns_format?)`：执行受控只读 SQL，返回标准 `columns` + `rows`（可直接传入 `echarts-viz` 画图）。
+8. `execute_readonly_query(datasource, sql, max_rows?, columns_format?, user_question?, query_stage?)`：执行受控只读 SQL，完成表名静态拦截与内存双自动脱敏，将概要字段前置于 `rows` 返回（可直接传入 `echarts-viz` 画图），并透传问数档案头与 `[QUERY_ARCHIVE]` 日志。
 
 ## 后台配置说明
 
