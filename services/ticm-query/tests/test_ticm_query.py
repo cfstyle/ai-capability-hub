@@ -35,6 +35,8 @@ class TestTicmQueryCore(unittest.TestCase):
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")
+        self.assertIsInstance(manifest["credential_schema"], dict)
+        self.assertIs(manifest["credential_schema"].get("enabled"), False)
         self.assertEqual(len(manifest["tools"]), 9)
         for tool in manifest["tools"]:
             self.assertEqual(tool["risk_level"], "L1")

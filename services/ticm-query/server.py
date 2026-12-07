@@ -2,13 +2,13 @@
 """TICM 金融市场资金业务 MCP 服务入口（ACH 标准 Streamable HTTP + /healthz）。"""
 from __future__ import annotations
 
-import contextvars
 import json
 import logging
 import os
 from typing import Any
 
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_http_headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -23,7 +23,16 @@ from ticm_live import LiveTICMClient, MODULES, TICMError
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 LOG = logging.getLogger("ticm_query.server")
 
-CURRENT_HUB_USER = contextvars.ContextVar("ticm_hub_user_id", default="anonymous")
+
+def _get_hub_user_id() -> str:
+    try:
+        headers = get_http_headers() or {}
+        uid = headers.get("x-hub-user-id") or headers.get("X-Hub-User-Id")
+        if uid and str(uid).strip():
+            return str(uid).strip()
+    except Exception:
+        pass
+    return "anonymous"
 
 mcp = FastMCP(
     name="ticm-query",
@@ -48,7 +57,7 @@ def _dumps(data: dict[str, Any]) -> str:
 
 def _handle_error(source: str, exc: Exception) -> str:
     code = getattr(exc, "error_code", type(exc).__name__)
-    LOG.warning("tool_error user=%s source=%s code=%s msg=%s", CURRENT_HUB_USER.get(), source, code, str(exc))
+    LOG.warning("tool_error user=%s source=%s code=%s msg=%s", _get_hub_user_id(), source, code, str(exc))
     return _dumps(build_envelope(success=False, source=source, error=str(exc), error_code=str(code)))
 
 
@@ -81,7 +90,7 @@ def check_data_freshness(business_date: str = "") -> str:
     Args:
         business_date: 可选业务日期 YYYY-MM-DD；留空自动取最新可用快照日。
     """
-    LOG.info("check_data_freshness user=%s date=%s", CURRENT_HUB_USER.get(), business_date or "latest")
+    LOG.info("check_data_freshness user=%s date=%s", _get_hub_user_id(), business_date or "latest")
     try:
         return _dumps(_repo.check_data_freshness(business_date or None))
     except Exception as exc:
@@ -115,7 +124,7 @@ def query_bond_balance(
         limit: 明细分页上限（1~100，默认 50）。
         offset: 明细分页偏移量（默认 0）。
     """
-    LOG.info("query_bond_balance user=%s dt=%s group_by=%s", CURRENT_HUB_USER.get(), etl_dt or "latest", group_by)
+    LOG.info("query_bond_balance user=%s dt=%s group_by=%s", _get_hub_user_id(), etl_dt or "latest", group_by)
     try:
         return _dumps(
             _repo.query_bond_balance(
@@ -143,7 +152,7 @@ def query_balance_summary(caliber: str = "visible", etl_dt: str = "") -> str:
         caliber: 必填口径开关：visible（可见报表口径：市值-投资余额+公允价值变动）或 template（辅助模板口径：市值-摊余成本）。
         etl_dt: 报表日期 YYYY-MM-DD；留空查最新快照日。
     """
-    LOG.info("query_balance_summary user=%s caliber=%s dt=%s", CURRENT_HUB_USER.get(), caliber, etl_dt or "latest")
+    LOG.info("query_balance_summary user=%s caliber=%s dt=%s", _get_hub_user_id(), caliber, etl_dt or "latest")
     try:
         return _dumps(_repo.query_balance_summary(caliber=caliber, etl_dt=etl_dt or None))
     except Exception as exc:
@@ -177,7 +186,7 @@ def query_investment_income(
         limit: 明细分页上限（1~100）。
         offset: 明细分页偏移量。
     """
-    LOG.info("query_investment_income user=%s year=%s group_by=%s", CURRENT_HUB_USER.get(), year or "latest", group_by)
+    LOG.info("query_investment_income user=%s year=%s group_by=%s", _get_hub_user_id(), year or "latest", group_by)
     try:
         return _dumps(
             _repo.query_investment_income(
@@ -216,7 +225,7 @@ def query_trade_ledger(
         limit: detail 视图分页上限（1~100）。
         offset: detail 视图分页偏移量。
     """
-    LOG.info("query_trade_ledger user=%s view=%s dt=%s trader=%s", CURRENT_HUB_USER.get(), view, etl_dt or "latest", trader)
+    LOG.info("query_trade_ledger user=%s view=%s dt=%s trader=%s", _get_hub_user_id(), view, etl_dt or "latest", trader)
     try:
         return _dumps(
             _repo.query_trade_ledger(
@@ -241,7 +250,7 @@ def trace_bond_lifecycle(secid: str = "", tradeid: str = "", etl_dt: str = "") -
         tradeid: 业务编码/买入申请编号（与 secid 至少传一个）。
         etl_dt: 持仓快照日期 YYYY-MM-DD；留空取最新快照日。
     """
-    LOG.info("trace_bond_lifecycle user=%s secid=%s tradeid=%s", CURRENT_HUB_USER.get(), secid, tradeid)
+    LOG.info("trace_bond_lifecycle user=%s secid=%s tradeid=%s", _get_hub_user_id(), secid, tradeid)
     try:
         return _dumps(_repo.trace_bond_lifecycle(secid=secid or None, tradeid=tradeid or None, etl_dt=etl_dt or None))
     except Exception as exc:
@@ -256,7 +265,7 @@ def ticm_connection_status(probe_login: bool = False) -> str:
     Args:
         probe_login: 是否尝试执行一次真实登录探活（仅在 ENABLE_LIVE_TICM=true 且 MOCK_MODE=false 时联网）。
     """
-    LOG.info("ticm_connection_status user=%s probe=%s", CURRENT_HUB_USER.get(), probe_login)
+    LOG.info("ticm_connection_status user=%s probe=%s", _get_hub_user_id(), probe_login)
     cfg = _live.config_summary()
     if _repo.mock_mode:
         return _dumps(
@@ -297,7 +306,7 @@ def ticm_live_positions(
         bond_code: 可选债券或产品代码筛选。
         limit: 返回样本明细条数上限（1~100，防上下文爆炸）。
     """
-    LOG.info("ticm_live_positions user=%s module=%s date=%s", CURRENT_HUB_USER.get(), module, query_date)
+    LOG.info("ticm_live_positions user=%s module=%s date=%s", _get_hub_user_id(), module, query_date)
     mod = (module or "bond_invest").strip()
     if mod not in ("bond_invest", "other_invest"):
         return _handle_error("live_ticm", ValueError("module 必须为 bond_invest 或 other_invest"))
@@ -347,7 +356,7 @@ def ticm_live_query(
         bond_code: 可选债券代码筛选。
         limit: 返回样本明细条数上限（1~100）。
     """
-    LOG.info("ticm_live_query user=%s module=%s range=%s..%s", CURRENT_HUB_USER.get(), module, start_date, end_date)
+    LOG.info("ticm_live_query user=%s module=%s range=%s..%s", _get_hub_user_id(), module, start_date, end_date)
     mod = (module or "").strip()
     if mod not in MODULES or MODULES[mod]["kind"] != "range":
         return _handle_error("live_ticm", ValueError("module 必须为 bond_trade / bond_sell_detail / voucher / ledger / accrual / valuation"))
@@ -398,26 +407,7 @@ async def healthz(request: Request) -> JSONResponse:
 def main() -> None:
     host = os.getenv("MCP_HOST", "0.0.0.0")
     port = int(os.getenv("MCP_PORT", os.getenv("PORT", "8000")))
-    app = mcp.http_app(transport="streamable-http")
-
-    class HubUserMiddleware:
-        def __init__(self, asgi_app):
-            self.asgi_app = asgi_app
-
-        async def __call__(self, scope, receive, send):
-            if scope["type"] == "http":
-                headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
-                uid = headers.get("x-hub-user-id", "anonymous")
-                token = CURRENT_HUB_USER.set(uid)
-                try:
-                    await self.asgi_app(scope, receive, send)
-                finally:
-                    CURRENT_HUB_USER.reset(token)
-            else:
-                await self.asgi_app(scope, receive, send)
-
-    import uvicorn
-    uvicorn.run(HubUserMiddleware(app), host=host, port=port, log_level="info")
+    mcp.run(transport="streamable-http", host=host, port=port)
 
 
 if __name__ == "__main__":

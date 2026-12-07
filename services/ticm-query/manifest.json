@@ -7,7 +7,9 @@
   "entrypoint": "server.py",
   "transport": "streamable-http",
   "health_check": "/healthz",
-  "credential_schema": [],
+  "credential_schema": {
+    "enabled": false
+  },
   "env_schema": [
     {
       "key": "MOCK_MODE",
