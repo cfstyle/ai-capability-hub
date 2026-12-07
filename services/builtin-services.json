@@ -4,6 +4,7 @@
     {"service_id": "echarts-viz", "enabled": true, "category": "数据分析", "owner": "科技部"},
     {"service_id": "db-query", "enabled": true, "category": "数据分析", "owner": "科技部"},
     {"service_id": "daas-query", "enabled": true, "category": "数据分析", "owner": "科技部"},
-    {"service_id": "rgone-portal", "enabled": true, "category": "社区协作", "owner": "科技部"}
+    {"service_id": "rgone-portal", "enabled": true, "category": "社区协作", "owner": "科技部"},
+    {"service_id": "ruyicha", "enabled": true, "category": "企业尽调", "owner": "科技部"}
   ]
 }

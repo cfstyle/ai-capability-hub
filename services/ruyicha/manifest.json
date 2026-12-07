@@ -1,0 +1,147 @@
+{
+  "service_id": "ruyicha",
+  "name": "如E查企业全景查询",
+  "version": "1.0.0",
+  "description": "面向行内对公营销、授信审批与尽调场景的企业全景只读查询服务（对接 cappuccino rgapi 与 nsec 存量接口）。支持企业模糊消歧、工商基础画像、高管股东与分支机构、对外投资与法人任职、工商变更、司法执行与经营风险汇总、以及股权穿透族谱与受益所有人分析。",
+  "author": "科技部",
+  "entrypoint": "server.py",
+  "transport": "streamable-http",
+  "health_check": "/healthz",
+  "credential_schema": {
+    "enabled": false
+  },
+  "env_schema": [
+    {
+      "key": "MOCK_MODE",
+      "label": "启用模拟演示模式",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "开启后不访问内网 rgapi/nsec，返回内置模拟企业全景数据，便于外网联调与演示。"
+    },
+    {
+      "key": "RGAPI_BASE_URL",
+      "label": "cappuccino 网关地址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "http://127.0.0.1:8000",
+      "placeholder": "http://10.x.x.x:8000",
+      "description": "cappuccino 后端根地址（不含尾部斜杠），调用 /rgapi/gateway/{app_id}/{api_id}。"
+    },
+    {
+      "key": "RGAPI_APP_ID",
+      "label": "rgapi 应用标识 (app_id)",
+      "type": "password",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "placeholder": "复用 RgOne/小秘书的 rgapi app_id",
+      "description": "在 rgapi 后台授权的 Application app_id（加密落库，严禁明文外泄）。"
+    },
+    {
+      "key": "NSEC_BASE_URL",
+      "label": "nsec 存量接口地址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "留空则默认复用 RGAPI_BASE_URL",
+      "description": "可选：若 nsec 存量查询与 rgapi 地址不同时填写，留空复用 RGAPI_BASE_URL。"
+    },
+    {
+      "key": "RUYICHA_TIMEOUT_SECONDS",
+      "label": "单次上游请求超时（秒）",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "15",
+      "description": "单次调用 rgapi/nsec 的 HTTP 超时时间（建议 10~25 秒）。"
+    },
+    {
+      "key": "RUYICHA_MAX_CONCURRENCY",
+      "label": "全局最大并发数",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "4",
+      "description": "保护下游 gunicorn 8 worker 的全局并发上限（建议 2~4，如出现 622000148 可下调至 2）。"
+    },
+    {
+      "key": "RUYICHA_MASK_PERSON_NAME",
+      "label": "脱敏工商公开自然人姓名",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "默认 false 保留工商公开的法人/股东/高管姓名便于业务核对；手机号、邮箱、身份证与内网 IP 始终强制脱敏。"
+    },
+    {
+      "key": "RUYICHA_RATE_LIMIT_PER_MIN",
+      "label": "单工号每分钟调用上限",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "30",
+      "description": "防止对话死循环或脚本刷爆省联社查询配额的单人限流阈值。"
+    }
+  ],
+  "tools": [
+    {
+      "name": "search_enterprise",
+      "description": "按企业简称、全称或统一社会信用代码模糊检索企业候选清单，用于查询前确认唯一目标企业。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "get_enterprise_profile",
+      "description": "查询企业工商基础画像（法人、注册资本、成立日期、经营状态、行业、地址、经营范围等），可选补充联合征信基础信息、企业规模标签与脱敏联系方式。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "get_enterprise_governance",
+      "description": "查询企业股东出资结构、主要管理人员（高管）与分支机构列表，支持按 modules 按需筛选。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "get_enterprise_investments",
+      "description": "查询企业对外投资、法定代表人对外投资及法定代表人对外任职清单，用于排查关联方。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "get_enterprise_changes",
+      "description": "查询企业工商历史变更记录（按变更日期倒序），识别近期法人、股东、注册资本或地址变更。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "get_enterprise_risks",
+      "description": "扫描企业严重违法、经营异常及司法执行案件，自动按诉讼地位（被执行人/申请执行人）与结案状态汇总统计并裁剪最新案件明细。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "get_enterprise_graph",
+      "description": "查询企业股权穿透族谱与受益所有人，自动将复杂图谱压缩为可读的最短关联路径文本（疑似集团排查）。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    }
+  ],
+  "usage_examples": [
+    "帮我查一下“某科技有限公司”的工商基本画像、股东和高管信息",
+    "查一下目标企业的对外投资、法人关联任职，并穿透股权族谱和受益所有人，看看有没有疑似集团关联企业",
+    "扫描一下这家企业有没有经营异常、严重违法或作为被执行人的司法案件，生成一份贷前访前尽调简报",
+    "查一下这家企业最近几年的工商变更历史，重点看法人和注册资本有没有变动"
+  ]
+}

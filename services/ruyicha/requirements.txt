@@ -1,0 +1,2 @@
+# 全部核心依赖 (fastmcp, mcp, httpx, starlette, cachetools, pydantic) 均已预装于 mcp-runner:latest
+# 本服务零新增外部依赖，支持 ach-code 轻量增量热更新
