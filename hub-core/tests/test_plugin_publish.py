@@ -140,3 +140,167 @@ def test_inspect_plugin_zip_quickstart_warning(client: TestClient):
     data2 = resp2.json()
     assert data2["valid"] is True
     assert data2["warnings"] == []
+
+
+def test_extract_plugin_atomic_replace_removes_stale_files(tmp_path):
+    """同一 service_id 覆盖解压新版 ZIP 时，应彻底删除旧版残留文件且无临时/备份目录残留"""
+    from src.gateway.plugin_manager import PluginManager
+
+    pm = PluginManager(services_dir=tmp_path)
+    service_id = "atomic-demo"
+    v1_zip = _create_mock_zip(
+        {"service_id": service_id, "name": "Atomic Demo", "version": "1.0.0", "tools": []},
+        server_code="VERSION = '1.0.0'\n",
+        extra_files={
+            "legacy_helper.py": "LEGACY = True\n",
+            "old_pkg/obsolete.py": "OLD = True\n",
+        },
+    )
+    target_dir, _ = pm.extract_plugin(v1_zip, service_id)
+    assert (target_dir / "legacy_helper.py").is_file()
+    assert (target_dir / "old_pkg" / "obsolete.py").is_file()
+
+    v2_zip = _create_mock_zip(
+        {"service_id": service_id, "name": "Atomic Demo", "version": "2.0.0", "tools": []},
+        server_code="VERSION = '2.0.0'\n",
+        extra_files={"new_module.py": "NEW = True\n"},
+    )
+    target_dir_v2, manifest_v2 = pm.extract_plugin(v2_zip, service_id)
+    assert target_dir_v2 == target_dir
+    assert manifest_v2["version"] == "2.0.0"
+    assert not (target_dir / "legacy_helper.py").exists()
+    assert not (target_dir / "old_pkg").exists()
+    assert (target_dir / "new_module.py").is_file()
+    assert (target_dir / "server.py").read_text(encoding="utf-8") == "VERSION = '2.0.0'\n"
+    assert [p.name for p in tmp_path.iterdir()] == [service_id]
+
+
+def test_extract_plugin_invalid_zip_preserves_existing_directory(tmp_path, monkeypatch):
+    """覆盖发布包含保留路径/路径穿越/切换失败的包时，原服务目录必须完好且无临时目录残留"""
+    import os
+    from src.gateway.plugin_manager import PluginManager, PluginValidationError
+
+    pm = PluginManager(services_dir=tmp_path)
+    service_id = "safe-demo"
+    v1_zip = _create_mock_zip(
+        {"service_id": service_id, "name": "Safe Demo", "version": "1.0.0", "tools": []},
+        server_code="ORIGINAL = True\n",
+        extra_files={"keep_me.py": "KEEP = True\n"},
+    )
+    target_dir, _ = pm.extract_plugin(v1_zip, service_id)
+
+    # 1. 包含保留运行时文件 .pid
+    pid_zip = _create_mock_zip(
+        {"service_id": service_id, "name": "Safe Demo", "version": "2.0.0", "tools": []},
+        server_code="BROKEN = True\n",
+        extra_files={".pid": "99999"},
+    )
+    with pytest.raises(PluginValidationError):
+        pm.extract_plugin(pid_zip, service_id)
+    assert (target_dir / "keep_me.py").is_file()
+    assert (target_dir / "server.py").read_text(encoding="utf-8") == "ORIGINAL = True\n"
+    assert [p.name for p in tmp_path.iterdir()] == [service_id]
+
+    # 2. 包含路径穿越 ../escape.txt
+    traversal_zip = _create_mock_zip(
+        {"service_id": service_id, "name": "Safe Demo", "version": "2.0.0", "tools": []},
+        server_code="BROKEN = True\n",
+        extra_files={"../escape.txt": "evil"},
+    )
+    with pytest.raises(PluginValidationError):
+        pm.extract_plugin(traversal_zip, service_id)
+    assert (target_dir / "keep_me.py").is_file()
+    assert not (tmp_path / "escape.txt").exists()
+    assert [p.name for p in tmp_path.iterdir()] == [service_id]
+
+    # 3. 模拟 os.replace 第二步失败时的自动回滚
+    real_replace = os.replace
+    calls = 0
+
+    def failing_second_replace(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated atomic swap failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", failing_second_replace)
+    v2_zip = _create_mock_zip(
+        {"service_id": service_id, "name": "Safe Demo", "version": "2.0.0", "tools": []},
+        server_code="NEW = True\n",
+    )
+    with pytest.raises(OSError, match="simulated atomic swap failure"):
+        pm.extract_plugin(v2_zip, service_id)
+    assert (target_dir / "keep_me.py").is_file()
+    assert (target_dir / "server.py").read_text(encoding="utf-8") == "ORIGINAL = True\n"
+    assert [p.name for p in tmp_path.iterdir()] == [service_id]
+
+
+def test_publish_plugin_stops_existing_before_extract(tmp_path, monkeypatch):
+    """通过 /plugins/publish 覆盖发布时，应先停旧进程再原子替换目录并清理旧文件"""
+    from src.api import router as api_router
+    from src.config import settings
+    from src.gateway.plugin_manager import plugin_manager
+    from src.registry.models import ServiceRestartResponse, ServiceStatus
+
+    monkeypatch.setenv("HUB_DATABASE_URL", f"sqlite:///{(tmp_path / 'hub.db').as_posix()}")
+    monkeypatch.setenv("HUB_AUTO_SYNC_BUILTIN_SERVICES", "false")
+    monkeypatch.setattr(settings, "admin_api_key", "test-admin-secret-key")
+    services_dir = tmp_path / "services"
+    services_dir.mkdir()
+    monkeypatch.setattr(plugin_manager, "services_dir", services_dir)
+
+    events: list[str] = []
+    real_stop = plugin_manager.stop_service
+    real_extract = plugin_manager.extract_plugin
+
+    def traced_stop(sid: str):
+        events.append(f"stop:{sid}")
+        return real_stop(sid)
+
+    def traced_extract(zb: bytes, sid: str):
+        events.append(f"extract:{sid}")
+        return real_extract(zb, sid)
+
+    async def fake_restart(store, aggregator, svc):
+        events.append(f"restart:{svc.id}")
+        return ServiceRestartResponse(
+            service_id=svc.id,
+            success=True,
+            status=ServiceStatus.ACTIVE,
+            endpoint_url="http://127.0.0.1:9999/mcp",
+            applied_env_config_version=svc.env_config_version,
+            needs_restart=False,
+            message="ok",
+        )
+
+    monkeypatch.setattr(plugin_manager, "stop_service", traced_stop)
+    monkeypatch.setattr(plugin_manager, "extract_plugin", traced_extract)
+    monkeypatch.setattr(api_router, "restart_managed_service", fake_restart)
+
+    service_id = "republish-demo"
+    v1_zip = _create_mock_zip(
+        {"service_id": service_id, "name": "Republish Demo", "version": "1.0.0", "tools": []},
+        server_code="print('v1')",
+        extra_files={"legacy_helper.py": "OLD = 1"},
+    )
+    v2_zip = _create_mock_zip(
+        {"service_id": service_id, "name": "Republish Demo", "version": "2.0.0", "tools": []},
+        server_code="print('v2')",
+        extra_files={"new_module.py": "NEW = 2"},
+    )
+
+    with TestClient(build_app(), headers={"X-Admin-Key": "test-admin-secret-key"}) as c:
+        r1 = c.post("/api/v1/plugins/publish", files={"file": ("v1.zip", v1_zip, "application/zip")})
+        assert r1.status_code == 200, r1.text
+        assert (services_dir / service_id / "legacy_helper.py").is_file()
+
+        events.clear()
+        r2 = c.post("/api/v1/plugins/publish", files={"file": ("v2.zip", v2_zip, "application/zip")})
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["version"] == "2.0.0"
+
+    assert events == [f"stop:{service_id}", f"extract:{service_id}", f"restart:{service_id}"]
+    assert not (services_dir / service_id / "legacy_helper.py").exists()
+    assert (services_dir / service_id / "new_module.py").is_file()
+    assert [p.name for p in services_dir.iterdir()] == [service_id]

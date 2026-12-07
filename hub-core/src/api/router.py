@@ -589,6 +589,8 @@ async def publish_plugin(
             supplied = {item.key for item in initial.items}
             if not existing and any(field.required and not field.default and field.key not in supplied for field in reg.env_schema):
                 raise ValueError("请填写首次启动所需的环境变量")
+            if existing:
+                await asyncio.to_thread(plugin_manager.stop_service, target_service_id)
             plugin_manager.extract_plugin(content, target_service_id)
             svc = await store.register_service(reg)
             if keys:

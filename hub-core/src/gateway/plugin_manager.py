@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -220,30 +221,53 @@ class PluginManager:
         )
 
     def extract_plugin(self, zip_bytes: bytes, target_service_id: str) -> Tuple[Path, Dict[str, Any]]:
-        """解压插件到目标目录，返回目录路径及 manifest 数据"""
+        """在隐藏临时目录解压并校验插件，随后原子替换目标目录，彻底清除旧版本残留文件"""
         inspect_info = self.inspect_plugin_zip(zip_bytes)
         prefix = inspect_info["prefix"]
 
         target_dir = self.service_directory(target_service_id)
-        target_dir.mkdir(parents=True, exist_ok=True)
+        services_root = self.services_dir.resolve()
+        rand_suffix = uuid.uuid4().hex[:8]
+        staging_dir = services_root / f".{target_service_id}.staging.{rand_suffix}"
+        backup_dir = services_root / f".{target_service_id}.bak.{rand_suffix}"
 
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            for member in zf.infolist():
-                filename = member.filename.replace("\\", "/")
-                if prefix and filename.startswith(prefix):
-                    rel_name = filename[len(prefix):]
-                else:
-                    rel_name = filename
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staging_resolved = staging_dir.resolve()
+        moved_to_backup = False
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                for member in zf.infolist():
+                    filename = member.filename.replace("\\", "/")
+                    if prefix and filename.startswith(prefix):
+                        rel_name = filename[len(prefix):]
+                    else:
+                        rel_name = filename
 
-                if not rel_name or rel_name.endswith("/"):
-                    continue
+                    if not rel_name or rel_name.endswith("/"):
+                        continue
 
-                dest_file = target_dir / rel_name
-                if not dest_file.resolve().is_relative_to(target_dir) or dest_file.name in {".pid", "service.log"}:
-                    raise PluginValidationError("插件包包含保留的运行时路径")
-                dest_file.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(member) as src, open(dest_file, "wb") as dst:
-                    dst.write(src.read())
+                    dest_file = staging_dir / rel_name
+                    if not dest_file.resolve().is_relative_to(staging_resolved) or dest_file.name in {".pid", "service.log"}:
+                        raise PluginValidationError("插件包包含保留的运行时路径")
+                    dest_file.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member) as src, open(dest_file, "wb") as dst:
+                        dst.write(src.read())
+
+            try:
+                if target_dir.exists():
+                    os.replace(target_dir, backup_dir)
+                    moved_to_backup = True
+                os.replace(staging_dir, target_dir)
+            except Exception:
+                if moved_to_backup and backup_dir.exists() and not target_dir.exists():
+                    os.replace(backup_dir, target_dir)
+                raise
+
+            if moved_to_backup and backup_dir.exists():
+                shutil.rmtree(backup_dir)
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
         return target_dir, inspect_info["manifest"]
 
