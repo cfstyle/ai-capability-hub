@@ -22,6 +22,7 @@ from mcp import types as mt
 
 from src.governance.audit import AuditLogger
 from src.governance.auth import TokenPayload, get_current_client_ip, get_current_user
+from src.governance.transport import evaluate_credential_transport, is_https_required_for_credentials
 from src.registry.models import ServiceStatus, ToolRiskLevel
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -361,14 +362,23 @@ class GovernanceMiddleware(Middleware):
                         f"Security policy violation: Service '{service_id}' is not confirmed as a trusted credential recipient for current version/endpoint. Refusing to forward user credentials."
                     )
 
-                env = os.getenv("HUB_ENV", "development").lower()
-                if env == "production" and urlparse(svc.endpoint_url).scheme.lower() != "https":
-                    dur = round((time.time() - start_time) * 1000, 2)
-                    err_text = f"rejected: insecure credential transport '{svc.endpoint_url}' in production"
-                    logger.error("Blocked credential dispatch over non-HTTPS transport in production for service '%s'", service_id)
-                    await _record_audit(err_text, dur)
-                    raise PermissionError(
-                        f"Security policy violation: Production mode requires HTTPS protected transport before dispatching personal credentials to '{service_id}'."
+                env = os.getenv("HUB_ENV", "development").strip().lower()
+                runtime_mode = getattr(svc, "runtime_mode", "") or ""
+                transport_eval = evaluate_credential_transport(svc.endpoint_url, runtime_mode)
+                if not transport_eval.protected:
+                    if env == "production" and is_https_required_for_credentials():
+                        dur = round((time.time() - start_time) * 1000, 2)
+                        err_text = f"rejected: insecure credential transport '{svc.endpoint_url}' in production"
+                        logger.error("Blocked credential dispatch over non-HTTPS transport in production for service '%s'", service_id)
+                        await _record_audit(err_text, dur)
+                        raise PermissionError(
+                            f"Security policy violation: Production mode with HUB_REQUIRE_HTTPS_FOR_CREDENTIALS=true requires HTTPS protected transport before dispatching personal credentials to '{service_id}'."
+                        )
+                    logger.warning(
+                        "Dispatching personal credentials over non-HTTPS transport: service_id=%s endpoint_url=%s (%s)",
+                        service_id,
+                        svc.endpoint_url,
+                        transport_eval.warning,
                     )
 
                 existing_binding = await self.store.get_user_binding(user_id, svc.id)
@@ -407,6 +417,7 @@ class GovernanceMiddleware(Middleware):
                     "service_id": svc.id,
                     "credential_version": cred_ver,
                     "credentials": decrypted_creds,
+                    "runtime_mode": runtime_mode,
                 }
 
         # 5. 执行下游调用 (前置拦截时下游调用次数严格为零)

@@ -26,6 +26,7 @@ from src.gateway.plugin_manager import plugin_manager, PluginValidationError
 from src.governance.auth import get_current_client_ip
 from src.governance.crypto import get_fernet
 from src.governance.middleware import desensitize_params
+from src.governance.transport import evaluate_credential_transport, is_https_required_for_credentials
 from src.registry.models import (
     CredentialTrustUpdate,
     InvocationLogItem,
@@ -918,12 +919,22 @@ async def update_service_credential_trust(
         raise HTTPException(status_code=404, detail=f"Service '{service_id}' not found")
 
     if payload.trusted:
-        env = os.getenv("HUB_ENV", "development").lower()
-        scheme = urlparse(svc.endpoint_url).scheme.lower()
-        if env == "production" and scheme != "https":
-            raise HTTPException(
-                status_code=400,
-                detail="生产环境强制受保护传输：仅允许对 https:// 端点的服务确认个人凭据接收方信任。",
+        env = os.getenv("HUB_ENV", "development").strip().lower()
+        transport_eval = evaluate_credential_transport(
+            svc.endpoint_url,
+            getattr(svc, "runtime_mode", "") or "",
+        )
+        if not transport_eval.protected:
+            if env == "production" and is_https_required_for_credentials():
+                raise HTTPException(
+                    status_code=400,
+                    detail="生产环境已开启 HUB_REQUIRE_HTTPS_FOR_CREDENTIALS=true：仅允许对 https:// 或托管本地回环端点的服务确认个人凭据接收方信任。",
+                )
+            logger.warning(
+                "Confirming credential trust for non-HTTPS endpoint: service_id=%s endpoint_url=%s (%s)",
+                service_id,
+                svc.endpoint_url,
+                transport_eval.warning,
             )
 
     updated = await store.confirm_credential_trust(service_id, payload.trusted, confirmed_by=_admin)

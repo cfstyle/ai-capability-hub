@@ -22,6 +22,7 @@ from fastmcp.server.providers.proxy import FastMCPProxy
 
 from src.governance.auth import get_current_user
 from src.governance.middleware import GovernanceMiddleware, current_invocation_credential_cv
+from src.governance.transport import evaluate_credential_transport, is_https_required_for_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -74,15 +75,21 @@ class HubAggregator:
             headers: Dict[str, str] = {}
             cred_ctx = current_invocation_credential_cv.get()
             if cred_ctx and cred_ctx.get("service_id") == service_id:
-                env = os.getenv("HUB_ENV", "development").lower()
-                parsed_endpoint = urlparse(endpoint_url)
-                is_loopback_http = (
-                    parsed_endpoint.scheme.lower() == "http"
-                    and (parsed_endpoint.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+                env = os.getenv("HUB_ENV", "development").strip().lower()
+                transport_eval = evaluate_credential_transport(
+                    endpoint_url,
+                    str(cred_ctx.get("runtime_mode") or ""),
                 )
-                if env == "production" and parsed_endpoint.scheme.lower() != "https" and not is_loopback_http:
-                    raise PermissionError(
-                        f"Security policy violation: Refusing to send credentials over unprotected transport '{endpoint_url}' in production."
+                if not transport_eval.protected:
+                    if env == "production" and is_https_required_for_credentials():
+                        raise PermissionError(
+                            f"Security policy violation: Refusing to send credentials over unprotected transport '{endpoint_url}' in production."
+                        )
+                    logger.warning(
+                        "Forwarding personal credentials over non-HTTPS transport: service_id=%s endpoint_url=%s (%s)",
+                        service_id,
+                        endpoint_url,
+                        transport_eval.warning,
                     )
                 headers["X-Hub-User-Id"] = str(cred_ctx["user_id"])
                 headers["X-Hub-Credential-Version"] = str(cred_ctx["credential_version"])

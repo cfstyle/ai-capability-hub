@@ -73,8 +73,8 @@ def _load_module(name: str, file_path: Path):
 
 
 @pytest.mark.anyio
-async def test_trust_binding_version_endpoint_and_production_transport(tmp_path, monkeypatch):
-    """验收缺口 1：默认不受信任、忽略 manifest 自声明、版本/地址变更失效、生产环境强制 HTTPS"""
+async def test_trust_binding_version_endpoint_and_production_transport(tmp_path, monkeypatch, caplog):
+    """验收缺口 1：默认不受信任、忽略 manifest 自声明、版本/地址变更失效、生产环境默认放行内网 HTTP 并支持严格 HTTPS 开关"""
     admin_key = "test-admin-trust"
     monkeypatch.setenv("HUB_ADMIN_API_KEY", admin_key)
     monkeypatch.setenv("HUB_ENV", "development")
@@ -212,8 +212,21 @@ async def test_trust_binding_version_endpoint_and_production_transport(tmp_path,
             assert resp_url2.status_code == 200
             assert resp_url2.json()["trusted_credential_recipient"] is False
 
-            # 5. 生产环境强制 HTTPS 受保护传输
+            # 5. 生产环境默认（未设 HUB_REQUIRE_HTTPS_FOR_CREDENTIALS）放行内网 HTTP 确认信任并记录 warning
             monkeypatch.setenv("HUB_ENV", "production")
+            monkeypatch.delenv("HUB_REQUIRE_HTTPS_FOR_CREDENTIALS", raising=False)
+            with caplog.at_level("WARNING"):
+                default_prod_resp = await hc.put(
+                    "/api/v1/services/ticm_trust_test/credential-trust",
+                    json={"trusted": True},
+                    headers={"X-Admin-Key": admin_key},
+                )
+            assert default_prod_resp.status_code == 200
+            assert default_prod_resp.json()["trusted_credential_recipient"] is True
+            assert any("Confirming credential trust for non-HTTPS endpoint" in r.message for r in caplog.records)
+
+            # 6. 显式开启 HUB_REQUIRE_HTTPS_FOR_CREDENTIALS=true 时拒绝非 HTTPS 外接服务
+            monkeypatch.setenv("HUB_REQUIRE_HTTPS_FOR_CREDENTIALS", "true")
             prod_trust_resp = await hc.put(
                 "/api/v1/services/ticm_trust_test/credential-trust",
                 json={"trusted": True},
@@ -222,7 +235,7 @@ async def test_trust_binding_version_endpoint_and_production_transport(tmp_path,
             assert prod_trust_resp.status_code == 400
             assert "https://" in prod_trust_resp.json()["detail"]
 
-            # 即使手工置入信任状态，生产环境运行时网关中间件仍阻止通过 http:// 发送个人凭据
+            # 即使手工置入信任状态，严格模式下生产环境运行时网关中间件仍阻止通过 http:// 发送个人凭据
             await store.confirm_credential_trust("ticm_trust_test", True, confirmed_by="admin")
             async with Client(StreamableHttpTransport(f"{hub_url}/mcp", headers={"Authorization": f"Bearer {token_a}"})) as c_prod:
                 with pytest.raises(Exception) as exc_prod:
@@ -737,3 +750,138 @@ async def test_production_encryption_key_required_and_persists_across_rebuild(tm
         srv2.should_exit = True
         th2.join(timeout=5)
         reset_fernet_cache()
+
+
+@pytest.mark.anyio
+async def test_credential_transport_policy_matrix(tmp_path, monkeypatch, caplog):
+    """验证 evaluate_credential_transport 策略矩阵及生产环境默认放行/严格拦截行为。"""
+    from fastmcp import FastMCP
+    from fastmcp.server.dependencies import get_http_headers
+    from src.governance.transport import evaluate_credential_transport
+    from src.registry.models import RegisteredService, RegisteredTool, ServiceRegistration, ToolRiskLevel
+
+    # 1. 纯函数策略矩阵
+    res_https = evaluate_credential_transport("https://ticm.internal/mcp", "remote")
+    assert res_https.protected is True and res_https.warning == ""
+
+    res_managed_loopback = evaluate_credential_transport("http://127.0.0.1:8090/mcp", "managed_process")
+    assert res_managed_loopback.protected is True and res_managed_loopback.warning == ""
+
+    res_external_http = evaluate_credential_transport("http://10.10.1.20:8090/mcp", "remote")
+    assert res_external_http.protected is False and "明文 HTTP" in res_external_http.warning
+
+    # 2. 启动真实轻量下游 MCP 用于验证凭据头转发
+    from starlette.responses import JSONResponse
+
+    echo_mcp = FastMCP("echo-cred-svc")
+
+    @echo_mcp.custom_route("/healthz", methods=["GET"])
+    async def healthz(_request):
+        return JSONResponse({"status": "ok"})
+
+    @echo_mcp.tool
+    def ping_cred() -> dict:
+        hdrs = get_http_headers(include_all=True)
+        return {"has_creds": bool(hdrs.get("x-hub-user-credentials"))}
+
+    down_srv, down_th, down_port = _start_uvicorn_thread(echo_mcp.http_app(path="/mcp", stateless_http=True))
+    down_url = f"http://127.0.0.1:{down_port}/mcp"
+
+    admin_key = "test-admin-matrix"
+    monkeypatch.setenv("HUB_ADMIN_API_KEY", admin_key)
+    monkeypatch.setenv("HUB_ENV", "production")
+    monkeypatch.setenv("HUB_MCP_JWT_SECRET", "prod-test-mcp-jwt-secret-123456")
+    monkeypatch.setenv("HUB_RGONE_JWT_SECRET", "prod-test-rgone-jwt-secret-123456")
+    monkeypatch.setenv("HUB_REQUIRE_HTTPS_FOR_CREDENTIALS", "false")
+    monkeypatch.setenv("HUB_CREDENTIAL_ENCRYPTION_KEY", "u1_2bHk8Sj2O8B9p-w4Z3o7I_f5V1m8N6Y0x4R2T5Qc=")
+    monkeypatch.setenv("HUB_DATABASE_URL", f"sqlite:///{tmp_path / 'matrix.db'}")
+    monkeypatch.setenv("HUB_UPSTREAM_SERVICES", "[]")
+
+    from src.config import settings, load_config
+    load_config.cache_clear()
+    settings.admin_api_key = admin_key
+    settings.upstream_services = []
+
+    app = build_app()
+    hub_srv, hub_th, hub_port = _start_uvicorn_thread(app)
+    hub_url = f"http://127.0.0.1:{hub_port}"
+
+    try:
+        async with httpx.AsyncClient(base_url=hub_url, timeout=10.0) as hc:
+            store = app.state.store
+            # 注册托管回环服务与外接 HTTP 服务、外接 HTTPS 服务
+            for sid, rmode, ep in (
+                ("svc_managed", "managed_process", down_url),
+                ("svc_ext_http", "remote", down_url),
+                ("svc_ext_https", "remote", "https://ext.internal/mcp"),
+            ):
+                await store.register_service(
+                    ServiceRegistration(
+                        service_id=sid,
+                        name=sid,
+                        version="1.0.0",
+                        endpoint_url=ep,
+                        runtime_mode=rmode,
+                        credential_schema={"enabled": True, "fields": [{"field_name": "token", "label": "Token"}]},
+                    )
+                )
+                await store.save_tools(
+                    sid,
+                    [
+                        RegisteredTool(
+                            id=f"{sid}__ping_cred",
+                            service_id=sid,
+                            name="ping_cred",
+                            description="echo",
+                            risk_level=ToolRiskLevel.L1,
+                            requires_credentials=True,
+                        )
+                    ],
+                )
+                await store.save_user_binding("u-matrix", sid, {"token": "tok-123"})
+                await store.grant_tools("u-matrix", [f"{sid}__ping_cred"])
+                if sid != "svc_ext_https":
+                    app.state.aggregator.mount_service(sid, ep)
+
+            from src.governance.auth import create_access_token
+            token = create_access_token("u-matrix")
+
+            # 2a) 默认（HUB_REQUIRE_HTTPS_FOR_CREDENTIALS=false）：managed_process 与外接 HTTP 均允许确认并转发
+            caplog.clear()
+            with caplog.at_level("WARNING"):
+                r_m = await hc.put("/api/v1/services/svc_managed/credential-trust", json={"trusted": True}, headers={"X-Admin-Key": admin_key})
+                r_e = await hc.put("/api/v1/services/svc_ext_http/credential-trust", json={"trusted": True}, headers={"X-Admin-Key": admin_key})
+                assert r_m.status_code == 200
+                assert r_e.status_code == 200
+
+                async with Client(StreamableHttpTransport(f"{hub_url}/mcp", headers={"Authorization": f"Bearer {token}"})) as mcp_c:
+                    res_m = await mcp_c.call_tool("svc_managed_ping_cred", {})
+                    res_e = await mcp_c.call_tool("svc_ext_http_ping_cred", {})
+                    assert '"has_creds":true' in str(res_m).lower() or "true" in str(res_m).lower()
+                    assert '"has_creds":true' in str(res_e).lower() or "true" in str(res_e).lower()
+
+            warn_msgs = [r.message for r in caplog.records if r.levelname == "WARNING"]
+            assert any("svc_ext_http" in msg and "non-HTTPS" in msg for msg in warn_msgs)
+            assert not any("svc_managed" in msg and "non-HTTPS" in msg for msg in warn_msgs)
+
+            # 2b) 显式开启 HUB_REQUIRE_HTTPS_FOR_CREDENTIALS=true：
+            # managed_process 回环放行；外接 HTTP 拒绝；外接 HTTPS 放行
+            monkeypatch.setenv("HUB_REQUIRE_HTTPS_FOR_CREDENTIALS", "true")
+            r_m_strict = await hc.put("/api/v1/services/svc_managed/credential-trust", json={"trusted": True}, headers={"X-Admin-Key": admin_key})
+            r_e_strict = await hc.put("/api/v1/services/svc_ext_http/credential-trust", json={"trusted": True}, headers={"X-Admin-Key": admin_key})
+            r_s_strict = await hc.put("/api/v1/services/svc_ext_https/credential-trust", json={"trusted": True}, headers={"X-Admin-Key": admin_key})
+            assert r_m_strict.status_code == 200
+            assert r_e_strict.status_code == 400
+            assert r_s_strict.status_code == 200
+
+            async with Client(StreamableHttpTransport(f"{hub_url}/mcp", headers={"Authorization": f"Bearer {token}"})) as mcp_c2:
+                res_m2 = await mcp_c2.call_tool("svc_managed_ping_cred", {})
+                assert "true" in str(res_m2).lower()
+                with pytest.raises(Exception) as exc_strict:
+                    await mcp_c2.call_tool("svc_ext_http_ping_cred", {})
+                assert "HTTPS" in str(exc_strict.value) or "unprotected transport" in str(exc_strict.value)
+    finally:
+        hub_srv.should_exit = True
+        hub_th.join(timeout=5)
+        down_srv.should_exit = True
+        down_th.join(timeout=5)

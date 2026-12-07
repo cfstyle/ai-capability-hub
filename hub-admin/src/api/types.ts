@@ -16,6 +16,7 @@ export interface RegisteredService {
   auth_guide?: string
   auth_entry_url?: string
   usage_examples?: string[]
+  runtime_mode?: 'managed_process' | 'remote' | string
   trusted_credential_recipient?: boolean
   trusted_credential_version?: string | null
   trusted_credential_endpoint_url?: string | null

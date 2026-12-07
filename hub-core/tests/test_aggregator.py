@@ -47,8 +47,8 @@ def test_mcp_endpoint_mounted():
         assert "AI Capability Hub" in response.text
 
 
-def test_production_loopback_credential_forwarding(monkeypatch):
-    """生产模式下允许向同机环回 http 子进程透传凭据，阻断非环回明文 http"""
+def test_production_loopback_credential_forwarding(monkeypatch, caplog):
+    """生产模式下默认放行内网 HTTP 并记录 warning；开启严格开关时仅允许托管回环 HTTP，阻断外接明文 HTTP"""
     from fastmcp.server.providers.proxy import FastMCPProxy
 
     captured_factories = []
@@ -66,9 +66,12 @@ def test_production_loopback_credential_forwarding(monkeypatch):
             "user_id": "06700956",
             "credential_version": 2,
             "credentials": {"username": "u1", "password": "p1"},
+            "runtime_mode": "managed_process",
         }
     )
     try:
+        # 1. 默认 HUB_REQUIRE_HTTPS_FOR_CREDENTIALS 未设置：托管回环与外接 HTTP 均放行（外接 HTTP 触发 warning）
+        monkeypatch.delenv("HUB_REQUIRE_HTTPS_FOR_CREDENTIALS", raising=False)
         for loopback_url in (
             "http://127.0.0.1:8081/mcp",
             "http://localhost:8081/mcp",
@@ -82,6 +85,18 @@ def test_production_loopback_credential_forwarding(monkeypatch):
                 "username": "u1",
                 "password": "p1",
             }
+
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            aggregator.mount_service("ticm", "http://10.0.0.5/mcp")
+            ext_client = captured_factories[-1]()
+            assert ext_client.transport.headers["X-Hub-User-Id"] == "06700956"
+        assert any("non-HTTPS" in r.message for r in caplog.records)
+
+        # 2. 显式开启 HUB_REQUIRE_HTTPS_FOR_CREDENTIALS=true：托管回环放行，外接 HTTP 拒绝
+        monkeypatch.setenv("HUB_REQUIRE_HTTPS_FOR_CREDENTIALS", "true")
+        aggregator.mount_service("ticm", "http://127.0.0.1:8081/mcp")
+        assert captured_factories[-1]().transport.headers["X-Hub-User-Id"] == "06700956"
 
         aggregator.mount_service("ticm", "http://10.0.0.5/mcp")
         with pytest.raises(PermissionError, match="unprotected transport"):

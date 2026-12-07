@@ -171,10 +171,16 @@
               variant="tonal"
               size="sm"
               :disabled="updatingTrust"
-              @click="handleToggleTrust(!isTrustBindingValid)"
+              @click="handleTrustButtonClick"
             >
               <span>{{ isTrustBindingValid ? '撤销可信确认' : '确认接收个人凭据' }}</span>
             </MdButton>
+          </div>
+          <div
+            v-if="isUnencryptedExternalHttp"
+            class="http-credential-warning"
+          >
+            明文 HTTP 端点：个人凭据将通过非加密通道转发，请确认该地址位于受信任内网
           </div>
         </div>
       </div>
@@ -318,6 +324,25 @@
         </div>
       </template>
     </AdaptiveModal>
+
+    <!-- 明文 HTTP 凭据转发风险二次确认弹窗 -->
+    <AdaptiveModal
+      v-model="httpConfirmDialogVisible"
+      title="明文 HTTP 凭据传输风险确认"
+      max-width="480px"
+    >
+      <p style="margin: 0; line-height: 1.6; color: var(--md-sys-color-on-surface-variant);">
+        当前目标服务 <strong>{{ server?.name }}</strong> 的端点地址为明文 HTTP（<code>{{ server?.endpoint_url }}</code>），个人业务凭据将通过非加密通道转发。请确认该地址位于受信任的内网隔离环境，生产外网环境建议升级为 HTTPS。
+      </p>
+      <template #footer>
+        <div style="display: flex; justify-content: flex-end; gap: 12px;">
+          <MdButton variant="text" @click="httpConfirmDialogVisible = false">取消</MdButton>
+          <MdButton variant="filled" :disabled="updatingTrust" @click="confirmUnencryptedHttpTrust">
+            确认位于内网并放行
+          </MdButton>
+        </div>
+      </template>
+    </AdaptiveModal>
   </div>
 </template>
 
@@ -349,8 +374,15 @@ const loading = ref(false)
 const loadingTools = ref(false)
 const refreshing = ref(false)
 const updatingTrust = ref(false)
+const httpConfirmDialogVisible = ref(false)
 const server = ref<RegisteredService | null>(null)
 const tools = ref<RegisteredTool[]>([])
+
+const isUnencryptedExternalHttp = computed(() => {
+  if (!server.value) return false
+  if (server.value.runtime_mode === 'managed_process') return false
+  return (server.value.endpoint_url || '').trim().toLowerCase().startsWith('http://')
+})
 
 const isTrustBindingValid = computed(() => {
   if (!server.value) return false
@@ -360,6 +392,24 @@ const isTrustBindingValid = computed(() => {
       server.value.trusted_credential_endpoint_url === server.value.endpoint_url
   )
 })
+
+function handleTrustButtonClick() {
+  if (!server.value) return
+  if (isTrustBindingValid.value) {
+    void handleToggleTrust(false)
+    return
+  }
+  if (isUnencryptedExternalHttp.value) {
+    httpConfirmDialogVisible.value = true
+    return
+  }
+  void handleToggleTrust(true)
+}
+
+async function confirmUnencryptedHttpTrust() {
+  httpConfirmDialogVisible.value = false
+  await handleToggleTrust(true)
+}
 
 async function handleToggleTrust(trusted: boolean) {
   if (!server.value) return
@@ -820,5 +870,16 @@ onMounted(() => {
 .custom-input:focus,
 .custom-textarea:focus {
   border-color: var(--md-sys-color-primary);
+}
+
+.http-credential-warning {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: var(--md-sys-shape-corner-small, 8px);
+  background-color: #fef7e0;
+  color: #8a5300;
+  border: 1px solid #f6d58e;
+  font-size: 13px;
+  line-height: 1.5;
 }
 </style>
