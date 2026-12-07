@@ -400,3 +400,45 @@ def test_manifest_max_rows_cap_default_empty_preserves_audience_presets(monkeypa
 
     monkeypatch.setenv("DAAS_AUDIENCE_MODE", "branch")
     assert policy.load_policy().max_rows_cap == 50
+
+
+def test_customer_name_corporate_passthrough_and_personal_masking(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "tech")
+    monkeypatch.setenv("DAAS_MASK_ENABLED", "true")
+    p = policy.load_policy()
+
+    mixed_rows = [
+        {"customername": "如皋市财政局"},
+        {"customername": "南通仁城实业"},
+        {"customername": "如皋高新技术园区开发 (...0028)"},
+        {"customername": "张三"},
+        {"customername": "欧阳明"},
+        {"customername": "阿迪力·买买提"},
+    ]
+    masked_mixed, cols_mixed = policy.desensitize_rows(mixed_rows, p)
+    assert masked_mixed[0]["customername"] == "如皋市财政局"
+    assert masked_mixed[1]["customername"] == "南通仁城实业"
+    assert masked_mixed[2]["customername"] == "如皋高新技术园区开发 (...0028)"
+    assert masked_mixed[3]["customername"] == "张*"
+    assert masked_mixed[4]["customername"] == "欧**"
+    assert masked_mixed[5]["customername"] == "阿******"
+    assert cols_mixed == ["customername"]
+
+    # 对公名称若意外夹带手机号或身份证号，仍强制脱敏
+    leak_rows = [
+        {"khmc": "南通仁城实业 13812345678"},
+        {"acctname": "如皋市财政局(32068219900101123X)"},
+    ]
+    masked_leak, cols_leak = policy.desensitize_rows(leak_rows, p)
+    assert masked_leak[0]["khmc"] == "南通仁城实业 138****5678"
+    assert masked_leak[1]["acctname"] == "如皋市财政局(320682********123X)"
+    assert set(cols_leak) == {"khmc", "acctname"}
+
+    # 全对公结果集未发生替换时，masked_columns 不虚报
+    corp_only_rows = [
+        {"customername": "如皋市财政局", "acct_name": "南通仁城实业"},
+        {"customername": "如皋高新技术园区开发 (...0028)", "acct_name": "江苏如皋农村商业银行"},
+    ]
+    masked_corp, cols_corp = policy.desensitize_rows(corp_only_rows, p)
+    assert masked_corp == corp_only_rows
+    assert cols_corp == []

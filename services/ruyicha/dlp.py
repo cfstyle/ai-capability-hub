@@ -52,7 +52,7 @@ _MOBILE_RE = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
 _LANDLINE_RE = re.compile(r"(?<!\d)(0\d{2,3}-?\d{3,4})(\d{4})(?!\d)")
 _EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
 _PRIVATE_IP_RE = re.compile(
-    r"(?<!\d)(?:(?:10|32)\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}(?!\d)"
+    r"(?<![\d.])(?:(?:10|32)\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}(?![\d.])"
 )
 _CONN_LEAK_RE = re.compile(r"(?:jdbc:hive2://|redis://|guardianToken=)[^\s\"',}]+", re.IGNORECASE)
 

@@ -1,5 +1,10 @@
 # 变更日志 (daas-query)
 
+## v2.1.1 (2026-12-07)
+
+- **客户名称列对私打码、对公原样放行**：`DEFAULT_SENSITIVE_COLUMNS` 补充 `customername`、`khmc`、`acct_name`、`acctname`；在 `_mask_by_column_keyword` 中新增对公机构特征词与尾部括号尾号剥离判定，对公主体原样保留，个人姓名（含少数民族间隔点 `·`）精准打码为「姓 + `*`」。
+- **夹带敏感号段兜底与审计精准统计**：对公名称中若夹带身份证号、手机号或银行卡号仍强制脱敏；`desensitize_rows` 仅在实际发生值替换时将列名记入 `masked_columns`，避免全对公结果集虚报。
+
 ## v2.1.0 (2026-12-07)
 
 - **架构模块化拆分**：引入 `rules/`（`tech.json`、`executive.json`、`branch.json`）受众预设基线、`policy.py` 治理与脱敏引擎及 `engine.py` 共享引擎；`server.py` 精简为极薄入口（100% 向后兼容原有导出符号与测试注入）。

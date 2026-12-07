@@ -144,7 +144,7 @@ class TestRuyichaCore(unittest.TestCase):
             "fr_name": "刘刚",
             "tel": "051387616085",
             "email": "admin@bank.com",
-            "remark": "联系13812345678，证件320682199001011234，主机32.13.26.153",
+            "remark": "联系13812345678，证件320682199001011234，主机32.13.26.153，版本1.10.2.3.4",
             "channelseq": "SECRET_SEQ",
             "brno": "320682",
         }
@@ -156,6 +156,7 @@ class TestRuyichaCore(unittest.TestCase):
         self.assertIn("138****5678", cleaned["remark"])
         self.assertIn("320682********1234", cleaned["remark"])
         self.assertIn("<INTERNAL_IP>", cleaned["remark"])
+        self.assertIn("1.10.2.3.4", cleaned["remark"])
         self.assertNotIn("channelseq", cleaned)
         self.assertNotIn("brno", cleaned)
 

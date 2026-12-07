@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-daas-query 治理策略与脱敏引擎 (v2.1.0)
+daas-query 治理策略与脱敏引擎 (v2.1.1)
 纯 Python 实现（零新增第三方依赖），提供：
 - 受众规则预设加载与环境变量热覆盖 (tech / executive / branch)
 - UserContext 用户上下文预留解析钩子（5 分钟 TTL 缓存 + 优雅降级）
@@ -31,8 +31,12 @@ _USER_CONTEXT_TTL_SECONDS = 300.0
 
 DEFAULT_SENSITIVE_COLUMNS: tuple[str, ...] = (
     "cust_name",
+    "customername",
     "khxm",
+    "khmc",
     "real_name",
+    "acct_name",
+    "acctname",
     "id_no",
     "id_card",
     "sfzh",
@@ -49,6 +53,41 @@ DEFAULT_SENSITIVE_COLUMNS: tuple[str, ...] = (
 )
 
 _AMOUNT_OR_NUMERIC_SENSITIVE_HINTS = ("salary", "wage", "bonus")
+
+_NAME_LIKE_COLUMN_HINTS: tuple[str, ...] = (
+    "cust_name",
+    "customername",
+    "khxm",
+    "khmc",
+    "real_name",
+    "acct_name",
+    "acctname",
+)
+
+_NON_NAME_COLUMN_EXCLUSIONS: tuple[str, ...] = (
+    "id",
+    "cert",
+    "sfzh",
+    "card",
+    "acct_no",
+    "mobile",
+    "phone",
+    "tel",
+    "salary",
+    "wage",
+    "bonus",
+)
+
+_CORP_ENTITY_HINTS: tuple[str, ...] = (
+    "公司", "有限", "银行", "农商", "信用社", "政府", "局", "委", "办", "院", "校", "所", "站",
+    "厂", "店", "行", "中心", "集团", "实业", "担保", "贸易", "科技", "置业", "开发", "合作社",
+    "协会", "基金会", "事务所", "合伙", "投资", "控股", "物业", "工程", "建筑", "医院", "卫生",
+    "学校", "中学", "小学", "幼儿园", "村委", "社区", "财政", "税务",
+)
+
+_TRAILING_PARENS_RE = re.compile(r"\s*[（(][^()（）]*[)）]\s*$")
+_CHINESE_PERSON_NAME_RE = re.compile(r"[\u4e00-\u9fff]{2,4}")
+_CHINESE_MINORITY_NAME_RE = re.compile(r"[\u4e00-\u9fff]{1,8}(?:·[\u4e00-\u9fff]{1,8})+")
 
 # 正则兜底：18 位身份证号、16~19 位银行卡号、11 位手机号
 _ID_CARD_RE = re.compile(
@@ -651,6 +690,36 @@ def _mask_content_patterns(text: str) -> tuple[str, bool]:
     return masked, masked != text
 
 
+def _is_name_like_column(col_name: str) -> bool:
+    col_lower = (col_name or "").strip().lower()
+    if not col_lower:
+        return False
+    if not any(hint in col_lower for hint in _NAME_LIKE_COLUMN_HINTS):
+        return False
+    return not any(ex in col_lower for ex in _NON_NAME_COLUMN_EXCLUSIONS)
+
+
+def _is_corporate_entity_name(text: str) -> bool:
+    """
+    区分对公机构主体与自然人姓名：
+    - 先忽略尾部括号说明或账号尾号（如 "如皋高新技术园区开发 (...0028)"）；
+    - 含机构特征词，或主体长度 >= 5（不含少数民族间隔点姓名的纯中文场景），判定为对公主体返回 True；
+    - 仅当主体为 2~4 个纯中文汉字或含 "·" 的少数民族中文姓名且不含机构特征词时，返回 False。
+    """
+    core = _TRAILING_PARENS_RE.sub("", (text or "").strip()).strip()
+    if not core:
+        return True
+    if any(hint in core for hint in _CORP_ENTITY_HINTS):
+        return True
+    if _CHINESE_MINORITY_NAME_RE.fullmatch(core):
+        return False
+    if len(core) >= 5:
+        return True
+    if _CHINESE_PERSON_NAME_RE.fullmatch(core):
+        return False
+    return True
+
+
 def _mask_by_column_keyword(col_name: str, value: Any) -> Any:
     if value is None:
         return None
@@ -658,7 +727,7 @@ def _mask_by_column_keyword(col_name: str, value: Any) -> Any:
         stripped = value.strip()
         if not stripped:
             return value
-        # 先跑内容正则，身份证/手机号/银行卡优先保持标准前N后M格式
+        # 先跑内容正则，身份证/手机号/银行卡无论对公对私均优先脱敏
         pattern_masked, changed = _mask_content_patterns(value)
         if changed:
             return pattern_masked
@@ -667,6 +736,12 @@ def _mask_by_column_keyword(col_name: str, value: Any) -> Any:
         col_lower = col_name.lower()
         if any(hint in col_lower for hint in _AMOUNT_OR_NUMERIC_SENSITIVE_HINTS):
             return "***"
+        if _is_name_like_column(col_lower):
+            if _is_corporate_entity_name(stripped):
+                return value
+            if len(stripped) <= 1:
+                return "*"
+            return stripped[0] + "*" * (len(stripped) - 1)
         length = len(stripped)
         if length <= 1:
             return "*"
@@ -711,7 +786,7 @@ def desensitize_rows(
             is_kw_col = _is_sensitive_column_name(col_str, policy)
             if is_kw_col:
                 new_val = _mask_by_column_keyword(col_str, val)
-                if new_val != val or (val is not None and str(val).strip() != ""):
+                if new_val != val:
                     new_row[col] = new_val
                     if col_str not in masked_cols_seen:
                         masked_cols_seen.add(col_str)
