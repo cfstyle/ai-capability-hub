@@ -134,7 +134,7 @@
       <div class="audit-detail-grid" v-if="selectedLog">
         <div class="detail-row">
           <span class="type-meta text-secondary">事件时间</span>
-          <span class="type-body tabular-nums">{{ selectedLog.timestamp }}</span>
+          <span class="type-body tabular-nums">{{ formatTime(selectedLog.timestamp) }}</span>
         </div>
         <div class="detail-row">
           <span class="type-meta text-secondary">目标服务</span>

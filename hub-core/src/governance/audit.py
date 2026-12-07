@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 logger = logging.getLogger("hub.audit")
+SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 
 class AuditLogger:
@@ -62,7 +63,7 @@ class AuditLogger:
         """
         event = {
             "event_type": "tool_call",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(SHANGHAI_TZ).isoformat(),
             "user_id": user_id,
             "client_id": client_id,
             "tool_name": tool_name,

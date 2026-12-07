@@ -12,11 +12,17 @@ import logging
 import os
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.governance.crypto import decrypt_secret_value, encrypt_secret_value, mask_secret_value
+
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def _shanghai_now_iso() -> str:
+    return datetime.now(SHANGHAI_TZ).isoformat()
 from src.registry.models import (
     CredentialFieldType,
     CredentialFieldSchema,
@@ -1254,7 +1260,7 @@ class RegistryStore:
     async def save_invocation_log(self, entry: Dict[str, Any]) -> None:
         """保存工具调用审计日志"""
         log_id = entry.get("id") or str(uuid.uuid4())
-        ts = entry.get("timestamp") or _utc_now_iso()
+        ts = entry.get("timestamp") or _shanghai_now_iso()
         params_str = json.dumps(entry.get("params_summary") or {}, ensure_ascii=False)
 
         def _sync_op():
@@ -1415,16 +1421,16 @@ class RegistryStore:
                 health_rate = round((active_svcs / total_svcs * 100), 1) if total_svcs > 0 else 100.0
 
                 # 5. 近 7 日每日调用趋势 (真实数据聚合，无数据展示0)
-                now_utc = datetime.now(timezone.utc)
-                days = [(now_utc - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+                now_shanghai = datetime.now(SHANGHAI_TZ)
+                days = [(now_shanghai - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
                 start_day = days[0]
 
                 cur.execute("""
-                    SELECT substr(timestamp, 1, 10) as log_day,
+                    SELECT substr(datetime(timestamp, '+8 hours'), 1, 10) as log_day,
                            COUNT(*) as day_total,
                            COALESCE(SUM(CASE WHEN LOWER(result_status) = 'success' THEN 1 ELSE 0 END), 0) as day_succ
                     FROM invocation_logs
-                    WHERE substr(timestamp, 1, 10) >= ?
+                    WHERE substr(datetime(timestamp, '+8 hours'), 1, 10) >= ?
                     GROUP BY log_day
                 """, (start_day,))
                 trend_map = {row["log_day"]: (row["day_total"], row["day_succ"]) for row in cur.fetchall()}
@@ -1457,17 +1463,17 @@ class RegistryStore:
         def _sync_op() -> Dict[str, Any]:
             with self._get_connection() as conn:
                 cur = conn.cursor()
-                now_utc = datetime.now(timezone.utc)
-                today_str = now_utc.strftime("%Y-%m-%d")
-                month_str = now_utc.strftime("%Y-%m")
-                days = [(now_utc - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+                now_shanghai = datetime.now(SHANGHAI_TZ)
+                today_str = now_shanghai.strftime("%Y-%m-%d")
+                month_str = now_shanghai.strftime("%Y-%m")
+                days = [(now_shanghai - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
                 start_day = days[0]
 
                 cur.execute("""
                     SELECT
                         COUNT(*) as total_calls,
-                        COALESCE(SUM(CASE WHEN substr(timestamp, 1, 10) = ? THEN 1 ELSE 0 END), 0) as today_calls,
-                        COALESCE(SUM(CASE WHEN substr(timestamp, 1, 7) = ? THEN 1 ELSE 0 END), 0) as month_calls,
+                        COALESCE(SUM(CASE WHEN substr(datetime(timestamp, '+8 hours'), 1, 10) = ? THEN 1 ELSE 0 END), 0) as today_calls,
+                        COALESCE(SUM(CASE WHEN substr(datetime(timestamp, '+8 hours'), 1, 7) = ? THEN 1 ELSE 0 END), 0) as month_calls,
                         COALESCE(SUM(CASE WHEN LOWER(result_status) = 'success' THEN 1 ELSE 0 END), 0) as success_calls
                     FROM invocation_logs
                     WHERE user_id = ?
@@ -1504,11 +1510,11 @@ class RegistryStore:
 
                 cur.execute("""
                     SELECT
-                        substr(timestamp, 1, 10) as log_day,
+                        substr(datetime(timestamp, '+8 hours'), 1, 10) as log_day,
                         COUNT(*) as day_total,
                         COALESCE(SUM(CASE WHEN LOWER(result_status) = 'success' THEN 1 ELSE 0 END), 0) as day_succ
                     FROM invocation_logs
-                    WHERE user_id = ? AND substr(timestamp, 1, 10) >= ?
+                    WHERE user_id = ? AND substr(datetime(timestamp, '+8 hours'), 1, 10) >= ?
                     GROUP BY log_day
                 """, (user_id, start_day))
                 trend_map = {r["log_day"]: (r["day_total"], r["day_succ"]) for r in cur.fetchall()}
@@ -1545,8 +1551,8 @@ class RegistryStore:
         def _sync_op() -> List[PortalCapabilityCard]:
             with self._get_connection() as conn:
                 cur = conn.cursor()
-                now_utc = datetime.now(timezone.utc)
-                seven_days_ago = (now_utc - timedelta(days=7)).isoformat()
+                now_shanghai = datetime.now(SHANGHAI_TZ)
+                seven_days_ago = (now_shanghai - timedelta(days=7)).isoformat()
 
                 disabled_service_ids, granted_service_ids, latest_request_status = _load_user_access_context(
                     cur, user_id
@@ -1571,7 +1577,7 @@ class RegistryStore:
                 cur.execute("""
                     SELECT service_id,
                            COUNT(*) as total_calls,
-                           SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) as recent_calls,
+                           SUM(CASE WHEN datetime(timestamp) >= datetime(?) THEN 1 ELSE 0 END) as recent_calls,
                            MAX(timestamp) as last_active
                     FROM invocation_logs
                     GROUP BY service_id
@@ -1693,11 +1699,11 @@ class RegistryStore:
                     ))
 
                 # 真实调用统计与 7 日趋势
-                now_utc = datetime.now(timezone.utc)
-                seven_days_ago = (now_utc - timedelta(days=7)).isoformat()
+                now_shanghai = datetime.now(SHANGHAI_TZ)
+                seven_days_ago = (now_shanghai - timedelta(days=7)).isoformat()
                 cur.execute("""
                     SELECT COUNT(*) as total_calls,
-                           SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) as recent_calls,
+                           SUM(CASE WHEN datetime(timestamp) >= datetime(?) THEN 1 ELSE 0 END) as recent_calls,
                            MAX(timestamp) as last_active
                     FROM invocation_logs
                     WHERE service_id = ?
@@ -1707,14 +1713,14 @@ class RegistryStore:
                 recent_calls = (stat_row["recent_calls"] or 0) if stat_row else 0
                 last_active = stat_row["last_active"] if stat_row else None
 
-                days = [(now_utc - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+                days = [(now_shanghai - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
                 start_day = days[0]
                 cur.execute("""
-                    SELECT substr(timestamp, 1, 10) as log_day,
+                    SELECT substr(datetime(timestamp, '+8 hours'), 1, 10) as log_day,
                            COUNT(*) as day_total,
                            COALESCE(SUM(CASE WHEN LOWER(result_status) = 'success' THEN 1 ELSE 0 END), 0) as day_succ
                     FROM invocation_logs
-                    WHERE service_id = ? AND substr(timestamp, 1, 10) >= ?
+                    WHERE service_id = ? AND substr(datetime(timestamp, '+8 hours'), 1, 10) >= ?
                     GROUP BY log_day
                 """, (service_id, start_day))
                 trend_map = {r["log_day"]: (r["day_total"], r["day_succ"]) for r in cur.fetchall()}
