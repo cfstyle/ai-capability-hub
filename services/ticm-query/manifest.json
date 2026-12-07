@@ -1,0 +1,247 @@
+{
+  "service_id": "ticm-query",
+  "name": "TICM 金融市场资金业务查询",
+  "version": "1.0.0",
+  "author": "科技部",
+  "description": "面向金融市场部的省联社统一版 TICM 资金业务只读查询服务（双引擎：本行 MySQL 固化报表口径 + 原厂 TICM 实时穿透）。覆盖投资余额表、两套浮盈汇总（visible/template）、投资收益明细（含抹账过滤与人工计税）、交易台账、单券全生命周期溯源、跑批新鲜度及盘中实时查询。",
+  "entrypoint": "server.py",
+  "transport": "streamable-http",
+  "health_check": "/healthz",
+  "credential_schema": [],
+  "env_schema": [
+    {
+      "key": "MOCK_MODE",
+      "label": "启用离线演示模式",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "true",
+      "description": "true 时使用内置脱敏基线数据运行（无需内网数据库与 TICM 连通）；生产上线请设为 false。"
+    },
+    {
+      "key": "TICM_PROFILE",
+      "label": "运行模式 (rugao / generic)",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "rugao",
+      "description": "rugao=激活本行 MySQL 固化口径 + 可选原厂实时穿透；generic=跨农商行通用模式，仅调用原厂 TICM 实时接口。"
+    },
+    {
+      "key": "ENABLE_LIVE_TICM",
+      "label": "开启原厂 TICM 实时穿透",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "开启后允许通过 ticm_live_* 工具直连原厂 TICM 接口（用于 T+0 盘中实时查询或 RPA 停跑容灾）。"
+    },
+    {
+      "key": "TICM_DB_HOST",
+      "label": "MySQL 主机地址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "ticm_helper 只读库主机地址（profile=rugao 且 MOCK_MODE=false 时必填）。"
+    },
+    {
+      "key": "TICM_DB_PORT",
+      "label": "MySQL 端口",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "3306",
+      "description": "MySQL 端口号，默认 3306。"
+    },
+    {
+      "key": "TICM_DB_NAME",
+      "label": "MySQL 数据库名",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "ticm_helper",
+      "description": "数据库名（测试与生产必须物理隔离，禁止混库）。"
+    },
+    {
+      "key": "TICM_DB_USER",
+      "label": "MySQL 只读账号",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "强制使用仅具 SELECT 权限的独立只读账号，严禁复用跑批读写账号。"
+    },
+    {
+      "key": "TICM_DB_PASSWORD",
+      "label": "MySQL 只读密码",
+      "type": "string",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "MySQL 只读账号密码。"
+    },
+    {
+      "key": "NEW_TICM_BASE_URL",
+      "label": "原厂 TICM 根地址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "省联社统一版 TICM API 根地址（ENABLE_LIVE_TICM=true 时必填）。"
+    },
+    {
+      "key": "NEW_TICM_USERID",
+      "label": "原厂 TICM 登录账号",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "原厂 TICM 只读查询账号。"
+    },
+    {
+      "key": "NEW_TICM_PASSWORD",
+      "label": "原厂 TICM 登录密码",
+      "type": "string",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "原厂 TICM 登录密码（仅在服务端内存按编码规则提交，不外泄）。"
+    },
+    {
+      "key": "NEW_TICM_SIGN_KEY",
+      "label": "原厂 TICM SM3 签名密钥",
+      "type": "string",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "原厂 TICM 双层 SM3 请求签名密钥（严禁写入源码或日志）。"
+    },
+    {
+      "key": "NEW_TICM_PASSWORD_ENCODING",
+      "label": "原厂 TICM 密码编码方式",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "base64",
+      "description": "当前环境 SM4_FLAG 未启用时为 base64；其他值将拒绝联网登录。"
+    },
+    {
+      "key": "NEW_TICM_ORG_IDS",
+      "label": "授权机构号白名单（逗号分隔）",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "原厂 TICM 强制机构范围白名单（如 320682001），防止误抓全量机构数据。"
+    },
+    {
+      "key": "NEW_TICM_ENV",
+      "label": "采集批次环境标识 (prod / test)",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "prod",
+      "description": "查询 new_ticm_fetch_batch 时限定的环境枚举，默认 prod。"
+    },
+    {
+      "key": "TICM_TIMEOUT_SECONDS",
+      "label": "查询超时秒数",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "30",
+      "description": "MySQL 与原厂 HTTP 请求超时上限（秒）。"
+    },
+    {
+      "key": "TICM_MAX_LIVE_DAYS",
+      "label": "原厂实时查询最大天数跨度",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "31",
+      "description": "限制 ticm_live_query 单次日期区间最大跨度，默认 31 天。"
+    },
+    {
+      "key": "TICM_MAX_ROWS",
+      "label": "单次明细返回行数上限",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "100",
+      "description": "保护上下文长度的明细分页硬上限，默认 100。"
+    }
+  ],
+  "tools": [
+    {
+      "name": "check_data_freshness",
+      "description": "检查指定日期（或最新可用日）的 8 个 TICM 采集模块批次状态、三张快照表最新日期，并识别是否为下午临时报表（B3 边界：其他投资回退最近 7 天快照）。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "query_bond_balance",
+      "description": "查询债券与其他投资持仓余额表（report_inv_his），支持按金融资产分类、记账品种、人员、主体评级、发行人或债券代码筛选，支持服务端 group_by 聚合与分页明细。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "query_balance_summary",
+      "description": "按记账品种与金融资产分类查询持仓余额汇总表，强制区分 visible（可见报表：市值-投资余额+公允价值变动）与 template（辅助模板：市值-摊余成本）两套浮盈口径。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "query_investment_income",
+      "description": "查询年度投资收益明细与分类汇总（inv_detail，含 2026-11-08 切换前后完整口径及人工计税填报行），支持按摘要、种类、账户类型、月份、债券聚合，附带 B1/B2 边界提示。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "query_trade_ledger",
+      "description": "查询年度债券交易台账及按人员业绩汇总（买入/卖出配对流水、心得备注与新系统批次资本利得 profit_amt）。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "trace_bond_lifecycle",
+      "description": "输入债券代码或业务编码，串联持仓快照、买卖流水、卖出批次配对、科目分录（显式标出 flag=2 抹账行）与计提摊销记录，用于单券溯源与收益勾稽。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "ticm_connection_status",
+      "description": "检查原厂 TICM 实时接口配置状态并按需探活登录（绝不返回 Token、密码或签名密钥）。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "ticm_live_positions",
+      "description": "实时穿透原厂 TICM 接口拉取截至指定日期的债券投资明细或其他投资明细（强制机构白名单，支持服务端分组摘要与分页裁剪）。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "ticm_live_query",
+      "description": "实时穿透原厂 TICM 接口拉取区间类业务数据（bond_trade / bond_sell_detail / voucher / ledger / accrual / valuation），强制日期跨度上限与分页保护。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    }
+  ],
+  "usage_examples": [
+    "检查一下今天 TICM 跑批状态，看看最新投资余额表是不是正式日终数据",
+    "按金融资产分类和记账品种汇总最新投资余额表（使用可见报表口径），看看加权久期和浮盈",
+    "查一下今年按摘要汇总的投资收益情况，拆出利息收入和处置收益",
+    "查一下今年各位交易员的债券交易台账汇总和资本利得排名",
+    "溯源一下债券 240011 的持仓、买卖配对和科目分录（包含抹账记录）"
+  ]
+}

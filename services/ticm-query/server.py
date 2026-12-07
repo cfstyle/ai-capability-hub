@@ -1,0 +1,424 @@
+# -*- coding: utf-8 -*-
+"""TICM 金融市场资金业务 MCP 服务入口（ACH 标准 Streamable HTTP + /healthz）。"""
+from __future__ import annotations
+
+import contextvars
+import json
+import logging
+import os
+from typing import Any
+
+from fastmcp import FastMCP
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+from calibers import (
+    UNITS_AND_FORMULAS_MARKDOWN,
+    build_envelope,
+    validate_date,
+)
+from db import TICMRepository, _parse_bool
+from ticm_live import LiveTICMClient, MODULES, TICMError
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+LOG = logging.getLogger("ticm_query.server")
+
+CURRENT_HUB_USER = contextvars.ContextVar("ticm_hub_user_id", default="anonymous")
+
+mcp = FastMCP(
+    name="ticm-query",
+    instructions=(
+        "省联社统一版 TICM 金融市场资金业务只读查询服务。"
+        "支持本行 MySQL 固化口径（投资余额表、visible/template 两套浮盈汇总、投资收益明细、交易台账、单券溯源、批次新鲜度）"
+        "及原厂 TICM 实时穿透查询。回答金额与浮盈时务必注明单位与口径。"
+    ),
+)
+
+_repo = TICMRepository()
+_live = LiveTICMClient()
+
+
+def _live_enabled() -> bool:
+    return _parse_bool(os.getenv("ENABLE_LIVE_TICM"), False)
+
+
+def _dumps(data: dict[str, Any]) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _handle_error(source: str, exc: Exception) -> str:
+    code = getattr(exc, "error_code", type(exc).__name__)
+    LOG.warning("tool_error user=%s source=%s code=%s msg=%s", CURRENT_HUB_USER.get(), source, code, str(exc))
+    return _dumps(build_envelope(success=False, source=source, error=str(exc), error_code=str(code)))
+
+
+# ---------------------------------------------------------------- MCP Resources
+@mcp.resource("ticm://calibers/units-and-formulas")
+def resource_units_and_formulas() -> str:
+    """TICM 字段单位、两套浮盈公式与 B1–B3 边界说明。"""
+    return UNITS_AND_FORMULAS_MARKDOWN
+
+
+@mcp.resource("ticm://calibers/active-profile")
+def resource_active_profile() -> str:
+    """声明当前服务运行模式、数据源配置与实时穿透开关状态。"""
+    return _dumps({
+        "service_id": "ticm-query",
+        "version": "1.0.0",
+        "profile": _repo.profile,
+        "mock_mode": _repo.mock_mode,
+        "db_configured": _repo.db_configured,
+        "live_ticm_enabled": _live_enabled(),
+        "live_ticm_config": _live.config_summary(),
+    })
+
+
+# ---------------------------------------------------------------- 1~6: 本行固化口径工具
+@mcp.tool()
+def check_data_freshness(business_date: str = "") -> str:
+    """检查指定日期（留空查最新可用日）的 8 个 TICM 采集模块状态与三张快照表最新日期，识别是否为下午临时报表（B3 边界）。
+
+    Args:
+        business_date: 可选业务日期 YYYY-MM-DD；留空自动取最新可用快照日。
+    """
+    LOG.info("check_data_freshness user=%s date=%s", CURRENT_HUB_USER.get(), business_date or "latest")
+    try:
+        return _dumps(_repo.check_data_freshness(business_date or None))
+    except Exception as exc:
+        return _handle_error("rugao_mysql", exc)
+
+
+@mcp.tool()
+def query_bond_balance(
+    etl_dt: str = "",
+    group_by: str = "",
+    asset_class: str = "",
+    secsubtype: str = "",
+    trader: str = "",
+    rating: str = "",
+    issuer_keyword: str = "",
+    secid: str = "",
+    limit: int = 50,
+    offset: int = 0,
+) -> str:
+    """查询债券与其他投资余额表（report_inv_his）。推荐优先传 group_by 做服务端汇总，明细查询自动分页。
+
+    Args:
+        etl_dt: 报表日期 YYYY-MM-DD；留空查最新快照日。
+        group_by: 可选分组维度：金融资产分类 / 记账品种 / 人员 / 主体评级 / 发行人名称 / 资产编码。
+        asset_class: 可选筛选金融资产分类（债权投资 / 其他债权投资 / 交易性）。
+        secsubtype: 可选筛选记账品种（国家债券 / 地方政府债 / 政策性金融债券 / 金融债券 / 企业债券 / 同业存单 / 债券基金）。
+        trader: 可选筛选归属人员（如 蒋真、秦晗）。
+        rating: 可选筛选主体评级（如 AAA）。
+        issuer_keyword: 可选发行人名称模糊关键词。
+        secid: 可选债券/资产代码精确筛选。
+        limit: 明细分页上限（1~100，默认 50）。
+        offset: 明细分页偏移量（默认 0）。
+    """
+    LOG.info("query_bond_balance user=%s dt=%s group_by=%s", CURRENT_HUB_USER.get(), etl_dt or "latest", group_by)
+    try:
+        return _dumps(
+            _repo.query_bond_balance(
+                etl_dt=etl_dt or None,
+                group_by=group_by or None,
+                asset_class=asset_class or None,
+                secsubtype=secsubtype or None,
+                trader=trader or None,
+                rating=rating or None,
+                issuer_keyword=issuer_keyword or None,
+                secid=secid or None,
+                limit=limit,
+                offset=offset,
+            )
+        )
+    except Exception as exc:
+        return _handle_error("rugao_mysql", exc)
+
+
+@mcp.tool()
+def query_balance_summary(caliber: str = "visible", etl_dt: str = "") -> str:
+    """查询按记账品种与金融资产分类的余额汇总表，强制区分 visible 与 template 两套浮盈公式。
+
+    Args:
+        caliber: 必填口径开关：visible（可见报表口径：市值-投资余额+公允价值变动）或 template（辅助模板口径：市值-摊余成本）。
+        etl_dt: 报表日期 YYYY-MM-DD；留空查最新快照日。
+    """
+    LOG.info("query_balance_summary user=%s caliber=%s dt=%s", CURRENT_HUB_USER.get(), caliber, etl_dt or "latest")
+    try:
+        return _dumps(_repo.query_balance_summary(caliber=caliber, etl_dt=etl_dt or None))
+    except Exception as exc:
+        return _handle_error("rugao_mysql", exc)
+
+
+@mcp.tool()
+def query_investment_income(
+    year: str = "",
+    start_date: str = "",
+    end_date: str = "",
+    group_by: str = "",
+    secid: str = "",
+    secsubtype: str = "",
+    abstract: str = "",
+    acctype: str = "",
+    limit: int = 50,
+    offset: int = 0,
+) -> str:
+    """查询年度投资收益明细与分类汇总（inv_detail，已透明衔接 2026-11-08 切换前后数据并保留人工计税填报行）。
+
+    Args:
+        year: 4 位年份（如 2026）；留空默认取最新快照年份。
+        start_date: 可选开始日期 YYYY-MM-DD。
+        end_date: 可选截止日期 YYYY-MM-DD。
+        group_by: 可选汇总维度：摘要 / 种类 / 账户类型 / 月份 / 债券。
+        secid: 可选债券代码。
+        secsubtype: 可选种类（如 国家债券、政策性金融债券、债券基金）。
+        abstract: 可选摘要（卖出 / 付息 / 兑付 / 提前还本 / 计息 / 公允价值变动损益转入 / 计税）。
+        acctype: 可选账户类型（债权投资 / 其他债权投资 / 交易性）。
+        limit: 明细分页上限（1~100）。
+        offset: 明细分页偏移量。
+    """
+    LOG.info("query_investment_income user=%s year=%s group_by=%s", CURRENT_HUB_USER.get(), year or "latest", group_by)
+    try:
+        return _dumps(
+            _repo.query_investment_income(
+                year=year or None,
+                start_date=start_date or None,
+                end_date=end_date or None,
+                group_by=group_by or None,
+                secid=secid or None,
+                secsubtype=secsubtype or None,
+                abstract=abstract or None,
+                acctype=acctype or None,
+                limit=limit,
+                offset=offset,
+            )
+        )
+    except Exception as exc:
+        return _handle_error("rugao_mysql", exc)
+
+
+@mcp.tool()
+def query_trade_ledger(
+    view: str = "summary",
+    etl_dt: str = "",
+    trader: str = "",
+    secid: str = "",
+    limit: int = 50,
+    offset: int = 0,
+) -> str:
+    """查询年度债券交易台账（买入/卖出配对流水、心得备注与新系统批次资本利得 profit_amt）或按交易员汇总业绩。
+
+    Args:
+        view: summary（按人员业绩汇总，默认）或 detail（逐笔买卖配对流水）。
+        etl_dt: 截止日期 YYYY-MM-DD；留空取最新快照日。
+        trader: 可选交易员姓名（如 蒋真、秦晗、冯慧敏）。
+        secid: 可选债券代码（仅 detail 视图生效）。
+        limit: detail 视图分页上限（1~100）。
+        offset: detail 视图分页偏移量。
+    """
+    LOG.info("query_trade_ledger user=%s view=%s dt=%s trader=%s", CURRENT_HUB_USER.get(), view, etl_dt or "latest", trader)
+    try:
+        return _dumps(
+            _repo.query_trade_ledger(
+                view=view,
+                etl_dt=etl_dt or None,
+                trader=trader or None,
+                secid=secid or None,
+                limit=limit,
+                offset=offset,
+            )
+        )
+    except Exception as exc:
+        return _handle_error("rugao_mysql", exc)
+
+
+@mcp.tool()
+def trace_bond_lifecycle(secid: str = "", tradeid: str = "", etl_dt: str = "") -> str:
+    """按债券代码或业务编码串联持仓快照、买卖流水、卖出配对、科目分录（显式标出 flag=2 抹账行）与计提摊销记录。
+
+    Args:
+        secid: 债券代码（与 tradeid 至少传一个）。
+        tradeid: 业务编码/买入申请编号（与 secid 至少传一个）。
+        etl_dt: 持仓快照日期 YYYY-MM-DD；留空取最新快照日。
+    """
+    LOG.info("trace_bond_lifecycle user=%s secid=%s tradeid=%s", CURRENT_HUB_USER.get(), secid, tradeid)
+    try:
+        return _dumps(_repo.trace_bond_lifecycle(secid=secid or None, tradeid=tradeid or None, etl_dt=etl_dt or None))
+    except Exception as exc:
+        return _handle_error("rugao_mysql", exc)
+
+
+# ---------------------------------------------------------------- 7~9: 跨行通用 / 原厂实时穿透工具
+@mcp.tool()
+def ticm_connection_status(probe_login: bool = False) -> str:
+    """检查原厂 TICM 实时接口配置状态，并可按需探活登录（绝不返回 Token、密码或签名密钥）。
+
+    Args:
+        probe_login: 是否尝试执行一次真实登录探活（仅在 ENABLE_LIVE_TICM=true 且 MOCK_MODE=false 时联网）。
+    """
+    LOG.info("ticm_connection_status user=%s probe=%s", CURRENT_HUB_USER.get(), probe_login)
+    cfg = _live.config_summary()
+    if _repo.mock_mode:
+        return _dumps(
+            build_envelope(
+                source="mock_live_ticm",
+                summary={"mock_mode": True, "live_ticm_enabled": _live_enabled(), "login_ok": True, **cfg},
+            )
+        )
+    if not _live_enabled():
+        return _dumps(
+            build_envelope(
+                source="live_ticm",
+                summary={"live_ticm_enabled": False, "login_ok": False, **cfg},
+                warnings=["ENABLE_LIVE_TICM=false，如需盘中实时穿透请在服务环境变量中开启。"],
+            )
+        )
+    login_ok = bool(_live.token)
+    if probe_login:
+        try:
+            login_ok = _live.login()
+        except Exception as exc:
+            return _handle_error("live_ticm", exc)
+    return _dumps(build_envelope(source="live_ticm", summary={"live_ticm_enabled": True, "login_ok": login_ok, **cfg}))
+
+
+@mcp.tool()
+def ticm_live_positions(
+    module: str = "bond_invest",
+    query_date: str = "",
+    bond_code: str = "",
+    limit: int = 50,
+) -> str:
+    """实时穿透原厂 TICM 接口拉取截至 query_date 的债券投资明细（bond_invest）或其他投资明细（other_invest）。
+
+    Args:
+        module: bond_invest（默认）或 other_invest。
+        query_date: 时点日期 YYYY-MM-DD；留空取当日/最新日。
+        bond_code: 可选债券或产品代码筛选。
+        limit: 返回样本明细条数上限（1~100，防上下文爆炸）。
+    """
+    LOG.info("ticm_live_positions user=%s module=%s date=%s", CURRENT_HUB_USER.get(), module, query_date)
+    mod = (module or "bond_invest").strip()
+    if mod not in ("bond_invest", "other_invest"):
+        return _handle_error("live_ticm", ValueError("module 必须为 bond_invest 或 other_invest"))
+    safe_limit = max(1, min(_repo.max_rows, int(limit)))
+    try:
+        q_dt = validate_date(query_date, "query_date") if query_date else _repo._latest_date()
+        if _repo.mock_mode:
+            return _dumps(
+                build_envelope(
+                    source="mock_live_ticm_provisional",
+                    as_of_date=q_dt,
+                    warnings=["MOCK_MODE 已开启，返回模拟盘中原厂接口结构；生产请设 MOCK_MODE=false 且 ENABLE_LIVE_TICM=true。"],
+                    summary={"module": mod, "total": 1, "returned": 1},
+                    rows=[{"bondCode": bond_code or "240011", "bondName": "24附息国债11", "queryDate": q_dt, "note": "raw_ticm_units"}],
+                )
+            )
+        if not _live_enabled():
+            raise TICMError("原厂实时穿透未开启（ENABLE_LIVE_TICM=false），请改用本地固化口径工具或开启实时开关。", error_code="LIVE_DISABLED")
+        rows, meta = _live.fetch_module(mod, start_date=q_dt, end_date=q_dt, bond_code=bond_code)
+        return _dumps(
+            build_envelope(
+                source="live_ticm_provisional",
+                as_of_date=q_dt,
+                warnings=["实时穿透返回原厂原始字段名与原始单位（如利率可能为小数），未经过本行报表换算。"],
+                summary={**meta, "returned": min(len(rows), safe_limit)},
+                rows=rows[:safe_limit],
+            )
+        )
+    except Exception as exc:
+        return _handle_error("live_ticm_provisional", exc)
+
+
+@mcp.tool()
+def ticm_live_query(
+    module: str,
+    start_date: str,
+    end_date: str,
+    bond_code: str = "",
+    limit: int = 50,
+) -> str:
+    """实时穿透原厂 TICM 接口拉取区间类业务数据，强制限制日期跨度并执行 accrual 排序防重护栏。
+
+    Args:
+        module: bond_trade / bond_sell_detail / voucher / ledger / accrual / valuation。
+        start_date: 开始日期 YYYY-MM-DD。
+        end_date: 结束日期 YYYY-MM-DD（区间跨度不得超过 TICM_MAX_LIVE_DAYS，默认 31 天）。
+        bond_code: 可选债券代码筛选。
+        limit: 返回样本明细条数上限（1~100）。
+    """
+    LOG.info("ticm_live_query user=%s module=%s range=%s..%s", CURRENT_HUB_USER.get(), module, start_date, end_date)
+    mod = (module or "").strip()
+    if mod not in MODULES or MODULES[mod]["kind"] != "range":
+        return _handle_error("live_ticm", ValueError("module 必须为 bond_trade / bond_sell_detail / voucher / ledger / accrual / valuation"))
+    safe_limit = max(1, min(_repo.max_rows, int(limit)))
+    try:
+        s_dt = validate_date(start_date, "start_date")
+        e_dt = validate_date(end_date, "end_date")
+        if _repo.mock_mode:
+            return _dumps(
+                build_envelope(
+                    source="mock_live_ticm_provisional",
+                    as_of_date=e_dt,
+                    warnings=["MOCK_MODE 已开启，返回模拟原厂区间查询结构。"],
+                    summary={"module": mod, "range": [s_dt, e_dt], "total": 1, "returned": 1},
+                    rows=[{"module": mod, "bondCode": bond_code or "240210", "startDate": s_dt, "endDate": e_dt}],
+                )
+            )
+        if not _live_enabled():
+            raise TICMError("原厂实时穿透未开启（ENABLE_LIVE_TICM=false）。", error_code="LIVE_DISABLED")
+        rows, meta = _live.fetch_module(mod, start_date=s_dt, end_date=e_dt, bond_code=bond_code)
+        return _dumps(
+            build_envelope(
+                source="live_ticm_provisional",
+                as_of_date=e_dt,
+                warnings=["实时穿透返回原厂原始字段名与单位；bond_sell_detail 按结算日 settleDate 筛选，bond_trade 按成交日 DEAL_DATE 筛选。"],
+                summary={**meta, "range": [s_dt, e_dt], "returned": min(len(rows), safe_limit)},
+                rows=rows[:safe_limit],
+            )
+        )
+    except Exception as exc:
+        return _handle_error("live_ticm_provisional", exc)
+
+
+# ---------------------------------------------------------------- HTTP 健康检查与用户透传
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(request: Request) -> JSONResponse:
+    return JSONResponse({
+        "status": "ok",
+        "service_id": "ticm-query",
+        "version": "1.0.0",
+        "profile": _repo.profile,
+        "mock_mode": _repo.mock_mode,
+        "db_configured": _repo.db_configured,
+        "live_ticm_enabled": _live_enabled(),
+    })
+
+
+def main() -> None:
+    host = os.getenv("MCP_HOST", "0.0.0.0")
+    port = int(os.getenv("MCP_PORT", os.getenv("PORT", "8000")))
+    app = mcp.http_app(transport="streamable-http")
+
+    class HubUserMiddleware:
+        def __init__(self, asgi_app):
+            self.asgi_app = asgi_app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http":
+                headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+                uid = headers.get("x-hub-user-id", "anonymous")
+                token = CURRENT_HUB_USER.set(uid)
+                try:
+                    await self.asgi_app(scope, receive, send)
+                finally:
+                    CURRENT_HUB_USER.reset(token)
+            else:
+                await self.asgi_app(scope, receive, send)
+
+    import uvicorn
+    uvicorn.run(HubUserMiddleware(app), host=host, port=port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()
