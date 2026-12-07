@@ -80,7 +80,8 @@
       "type": "number",
       "required": false,
       "secret": false,
-      "default": "300",
+      "default": "",
+      "placeholder": "留空则按受众预设（tech=300 / executive=80 / branch=50）",
       "description": "覆盖预设模式的行数上限（范围 1~500），未传 max_rows 时默认按此上限执行并强制封顶。"
     },
     {

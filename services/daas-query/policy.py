@@ -359,7 +359,11 @@ def _strip_comments_and_strings(sql: str) -> list[tuple[str, str]]:
             continue
         if raw.startswith('"'):
             inner = raw[1:-1].replace('""', '"').strip()
-            in_table_pos = (prev_kind == "KW" and prev_val in {"FROM", "JOIN"}) or prev_kind == "DOT"
+            in_table_pos = (
+                (prev_kind == "KW" and prev_val in {"FROM", "JOIN"})
+                or prev_kind == "DOT"
+                or (prev_kind == "PUNCT" and prev_val == ",")
+            )
             if in_table_pos and inner and not any(ch.isspace() for ch in inner):
                 tokens.append(("IDENT", inner))
                 prev_kind, prev_val = "IDENT", inner
@@ -392,36 +396,111 @@ def _strip_comments_and_strings(sql: str) -> list[tuple[str, str]]:
     return tokens
 
 
+def _consume_qualified_table(
+    tokens: list[tuple[str, str]],
+    start_idx: int,
+    skip_words: set[str],
+) -> tuple[str, int] | None:
+    total = len(tokens)
+    if start_idx >= total or tokens[start_idx][0] != "IDENT":
+        return None
+    first = tokens[start_idx][1]
+    if first.upper() in skip_words:
+        return None
+    parts = [first]
+    idx = start_idx
+    while idx + 2 < total and tokens[idx + 1][0] == "DOT" and tokens[idx + 2][0] == "IDENT":
+        parts.append(tokens[idx + 2][1])
+        idx += 2
+    table_name = ".".join(part.strip("`\"") for part in parts if part.strip("`\""))
+    if not table_name:
+        return None
+    return table_name, idx + 1
+
+
 def extract_sql_tables(sql: str) -> list[str]:
     """
     先剥离 -- / /* */ 注释与单双引号字符串字面量，
-    再不区分大小写提取 FROM / JOIN 后的 schema.table 或 table（兼容反引号/双引号）。
+    再不区分大小写提取 FROM（含逗号隐式连接） / JOIN 后的 schema.table 或 table（兼容反引号/双引号）。
     """
     tokens = _strip_comments_and_strings(sql)
     tables: list[str] = []
     seen: set[str] = set()
     skip_words = {"SELECT", "WHERE", "LATERAL", "VALUES", "UNNEST"}
+    clause_stop_words = {
+        "WHERE",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "FETCH",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "NATURAL",
+        "ON",
+        "USING",
+        "SET",
+        "INTO",
+        "VALUES",
+        "WINDOW",
+        "QUALIFY",
+        "FOR",
+        "CONNECT",
+        "START",
+        "PIVOT",
+        "UNPIVOT",
+    }
+
+    def _record(table_name: str) -> None:
+        norm_key = table_name.lower()
+        if norm_key not in seen:
+            seen.add(norm_key)
+            tables.append(table_name)
 
     i = 0
     total = len(tokens)
     while i < total:
         kind, val = tokens[i]
-        if kind == "KW" and val in {"FROM", "JOIN"}:
-            if i + 1 < total and tokens[i + 1][0] == "IDENT":
-                first = tokens[i + 1][1]
-                if first.upper() not in skip_words:
-                    parts = [first]
-                    idx = i + 1
-                    while idx + 2 < total and tokens[idx + 1][0] == "DOT" and tokens[idx + 2][0] == "IDENT":
-                        parts.append(tokens[idx + 2][1])
-                        idx += 2
-                    table_name = ".".join(part.strip("`\"") for part in parts if part.strip("`\""))
-                    norm_key = table_name.lower()
-                    if table_name and norm_key not in seen:
-                        seen.add(norm_key)
-                        tables.append(table_name)
-                    i = idx + 1
+        if kind == "KW" and val == "FROM":
+            pos = i + 1
+            while pos < total:
+                parsed = _consume_qualified_table(tokens, pos, skip_words)
+                if parsed is None:
+                    break
+                table_name, pos = parsed
+                _record(table_name)
+
+                # 跳过可选表别名（如 a 或 AS a）
+                if pos < total and tokens[pos][0] == "IDENT" and tokens[pos][1].upper() == "AS":
+                    pos += 1
+                    if pos < total and tokens[pos][0] in {"IDENT", "STR"}:
+                        pos += 1
+                elif pos < total and (
+                    tokens[pos][0] == "STR"
+                    or (tokens[pos][0] == "IDENT" and tokens[pos][1].upper() not in clause_stop_words)
+                ):
+                    pos += 1
+
+                if pos < total and tokens[pos] == ("PUNCT", ","):
+                    pos += 1
                     continue
+                break
+            i = max(i + 1, pos)
+            continue
+        if kind == "KW" and val == "JOIN":
+            parsed = _consume_qualified_table(tokens, i + 1, skip_words)
+            if parsed is not None:
+                table_name, next_pos = parsed
+                _record(table_name)
+                i = next_pos
+                continue
         i += 1
     return tables
 

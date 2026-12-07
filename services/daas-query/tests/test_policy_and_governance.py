@@ -343,3 +343,60 @@ def test_is_explore_sql_heuristics_and_user_context_hook(monkeypatch: pytest.Mon
     degraded = asyncio.run(policy.resolve_user_context("emp_02", transport=httpx.MockTransport(fail_handler)))
     assert degraded.user_id == "emp_02"
     assert degraded.org_code == ""
+
+
+def test_comma_implicit_join_extract_and_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    sql_alias = (
+        "SELECT a.org_name, b.sal FROM dw_mart.rpt_branch_kpi a, ods.ods_emp_salary b "
+        "WHERE a.org_id = b.org_id"
+    )
+    assert policy.extract_sql_tables(sql_alias) == ["dw_mart.rpt_branch_kpi", "ods.ods_emp_salary"]
+
+    sql_as_and_quotes = (
+        'SELECT * FROM dw_mart.rpt_a AS t1, "ods"."ods_emp_salary" AS t2, `hr`.`hr_bonus` '
+        "GROUP BY t1.org_id"
+    )
+    assert policy.extract_sql_tables(sql_as_and_quotes) == [
+        "dw_mart.rpt_a",
+        "ods.ods_emp_salary",
+        "hr.hr_bonus",
+    ]
+
+    # 括号内 EXTRACT(YEAR FROM dt) 后的逗号不能误将 SELECT 列当作表名
+    sql_extract = "SELECT EXTRACT(YEAR FROM dt), salary FROM dw_mart.rpt_branch_kpi"
+    assert policy.extract_sql_tables(sql_extract) == ["dt", "dw_mart.rpt_branch_kpi"]
+
+    monkeypatch.setenv("MOCK_MODE", "false")
+    monkeypatch.setenv("SP_MANAGER_BASE_URL", "http://sp-manager.internal:8000")
+    monkeypatch.setenv("SP_MANAGER_API_KEY", "secret-key")
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "executive")
+
+    def fail_if_called(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("逗号隐式连接命中禁查表时不应转发至 sp-manager")
+
+    monkeypatch.setattr(server, "_CUSTOM_HTTP_TRANSPORT", httpx.MockTransport(fail_if_called))
+    res = asyncio.run(server.execute_readonly_query("daas_prod", sql_alias))
+    assert res["ok"] is False
+    assert res["error_code"] == "READONLY_VIOLATION"
+    assert res["policy_blocked"] is True
+    assert res["retryable"] is False
+    assert res["blocked_tables"] == ["ods.ods_emp_salary"]
+
+
+def test_manifest_max_rows_cap_default_empty_preserves_audience_presets(monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
+    env_map = {item["key"]: item for item in manifest["env_schema"]}
+    assert env_map["DAAS_MAX_ROWS_CAP"]["default"] == ""
+    assert "placeholder" in env_map["DAAS_MAX_ROWS_CAP"]
+
+    # 模拟后台将 manifest 默认空字符串注入进程环境变量的场景
+    monkeypatch.setenv("DAAS_MAX_ROWS_CAP", env_map["DAAS_MAX_ROWS_CAP"]["default"])
+
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "tech")
+    assert policy.load_policy().max_rows_cap == 300
+
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "executive")
+    assert policy.load_policy().max_rows_cap == 80
+
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "branch")
+    assert policy.load_policy().max_rows_cap == 50
