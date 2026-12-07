@@ -870,7 +870,7 @@ async def get_enterprise_graph(
         mock_data: dict[str, Any] = {
             "beneficial_owners": [{"name": "张伟", "syr_type": "关键管理人员", "positions": ["董事长"]}],
             "genealogy": mock_genealogy,
-            "echarts_option": build_echarts_graph_option("示例科技", mock_genealogy),
+            "echarts_option": build_echarts_graph_option("示例科技", mock_genealogy, layer=safe_layer),
             "echarts_render_hint": _ECHARTS_GRAPH_RENDER_HINT,
         }
         return _finalize(
@@ -933,7 +933,7 @@ async def get_enterprise_graph(
         and genealogy.get("total_edges", 0) > 0
         and genealogy.get("enterprise_paths")
     ):
-        graph_data["echarts_option"] = build_echarts_graph_option(ent_name, genealogy)
+        graph_data["echarts_option"] = build_echarts_graph_option(ent_name, genealogy, layer=safe_layer)
         graph_data["echarts_render_hint"] = _ECHARTS_GRAPH_RENDER_HINT
 
     return _finalize(

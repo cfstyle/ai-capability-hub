@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.1.1 (2026-12-07)
+- 优化 `build_echarts_graph_option` 副标题与排版：新增 `title.subtext`（穿透层数、节点/边数、数据来源与北京制表日期），为 `series[0]` 增加 `top: 72` 顶部留白，调优 `force`（`gravity: 0.18`、`repulsion: 180`、`edgeLength: [70, 130]`、`layoutAnimation: false`）防止节点飞出视口或与标题重叠。
+
 ## 1.1.0 (2026-12-07)
 - `graph.py` 新增 `build_echarts_graph_option(root_name, genealogy, max_nodes=40)`：基于 BFS 族谱摘要生成标准 ECharts `type="graph"`（`layout="force"`, `roam=True`, `draggable=True`）交互式关系图配置，区分 5 类节点/关系并支持按层数优先截断。
 - `get_enterprise_graph` 工具在存在有效节点与边时默认附带 `data.echarts_option` 与强约束 `data.echarts_render_hint`，无需用户额外强调“画图”即可直接出图。

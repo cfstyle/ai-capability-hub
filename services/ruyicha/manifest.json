@@ -1,7 +1,7 @@
 {
   "service_id": "ruyicha",
   "name": "如E查企业全景查询",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "面向行内对公营销、授信审批与尽调场景的企业全景只读查询服务（对接 cappuccino rgapi 与 nsec 存量接口）。支持企业模糊消歧、工商基础画像、高管股东与分支机构、对外投资与法人任职、工商变更、司法执行与经营风险汇总、以及股权穿透族谱与受益所有人分析。",
   "author": "科技部",
   "entrypoint": "server.py",

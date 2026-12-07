@@ -25,7 +25,7 @@ class TestRuyichaCore(unittest.TestCase):
     def test_manifest_valid_ach_schema(self) -> None:
         manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["service_id"], "ruyicha")
-        self.assertEqual(manifest["version"], "1.1.0")
+        self.assertEqual(manifest["version"], "1.1.1")
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")
@@ -177,11 +177,17 @@ class TestRuyichaCore(unittest.TestCase):
             ],
             "truncated": False,
         }
-        opt = graph.build_echarts_graph_option("甲公司", genealogy, max_nodes=4)
+        opt = graph.build_echarts_graph_option("甲公司", genealogy, max_nodes=4, layer=2)
         self.assertEqual(len(opt["series"]), 1)
+        self.assertIn("2层穿透 · 5节点/4条边 | 数据来源：如E查 | 制表：", opt["title"]["subtext"])
         series = opt["series"][0]
         self.assertEqual(series["type"], "graph")
         self.assertEqual(series["layout"], "force")
+        self.assertEqual(series["top"], 72)
+        self.assertFalse(series["layoutAnimation"])
+        self.assertEqual(series["force"]["gravity"], 0.18)
+        self.assertEqual(series["force"]["repulsion"], 180)
+        self.assertEqual(series["force"]["edgeLength"], [70, 130])
         self.assertTrue(series["roam"])
         self.assertTrue(series["draggable"])
 

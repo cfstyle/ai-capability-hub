@@ -8,8 +8,11 @@
 from __future__ import annotations
 
 from collections import deque
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any
+
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 EDGE_TYPE_MAP = {
     "1": "投资",
@@ -234,6 +237,7 @@ def build_echarts_graph_option(
     root_name: str,
     genealogy: dict[str, Any],
     max_nodes: int = 40,
+    layer: int = 2,
 ) -> dict[str, Any]:
     """基于 build_genealogy_summary 结果生成标准 ECharts 力导向关系图配置。"""
     safe_max = max(2, int(max_nodes))
@@ -299,21 +303,33 @@ def build_echarts_graph_option(
                     }
                 )
 
+    total_nodes = int(genealogy.get("total_nodes") or len(nodes_map))
+    total_edges = int(genealogy.get("total_edges") or len(links))
+    date_str = datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
+
     return {
-        "title": {"text": f"{root_display} 企业关系图谱", "left": "center"},
+        "title": {
+            "text": f"{root_display} 企业关系图谱",
+            "subtext": f"{layer}层穿透 · {total_nodes}节点/{total_edges}条边 | 数据来源：如E查 | 制表：{date_str}",
+            "left": "center",
+            "top": 8,
+            "itemGap": 6,
+        },
         "tooltip": {"trigger": "item"},
         "legend": [{"data": [c["name"] for c in _ECHARTS_CATEGORIES], "bottom": 0}],
         "series": [
             {
                 "type": "graph",
                 "layout": "force",
+                "top": 72,
                 "roam": True,
                 "draggable": True,
+                "layoutAnimation": False,
                 "edgeSymbol": ["circle", "arrow"],
                 "edgeSymbolSize": [4, 8],
                 "label": {"show": True, "position": "right"},
                 "edgeLabel": {"show": True, "fontSize": 11, "formatter": "{c}"},
-                "force": {"repulsion": 280, "edgeLength": [90, 160]},
+                "force": {"repulsion": 180, "gravity": 0.18, "edgeLength": [70, 130]},
                 "categories": _ECHARTS_CATEGORIES,
                 "data": list(nodes_map.values()),
                 "links": links,

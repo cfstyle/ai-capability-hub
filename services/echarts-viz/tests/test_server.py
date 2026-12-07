@@ -143,3 +143,52 @@ def test_layout_guardrails_and_no_toolbox() -> None:
     assert "toolbox" not in opt_pie
     assert opt_pie["series"][0]["center"] == ["50%", "56%"]
     assert "borderColor" not in opt_pie["series"][0]["itemStyle"]
+
+
+def test_json_string_args_coerced_without_validation_error() -> None:
+    json_data = json.dumps(
+        [
+            {"人员": "蒋真", "投资余额(亿元)": 12.5, "笔数": 4},
+            {"人员": "张伟", "投资余额(亿元)": 8.3, "笔数": 2},
+        ],
+        ensure_ascii=False,
+    )
+    json_y_fields = json.dumps(["投资余额(亿元)", "笔数"], ensure_ascii=False)
+    json_series_types = json.dumps({"投资余额(亿元)": "bar", "笔数": "line"}, ensure_ascii=False)
+
+    # 1. 直接函数调用
+    res = asyncio.run(
+        server.build_echarts_chart(
+            chart_type="combo",
+            title="JSON字符串入参测试",
+            data=json_data,  # type: ignore[arg-type]
+            y_fields=json_y_fields,  # type: ignore[arg-type]
+            series_types=json_series_types,  # type: ignore[arg-type]
+        )
+    )
+    assert res["success"] is True
+    assert res["echarts_option"]["series"][0]["type"] == "bar"
+    assert res["echarts_option"]["series"][1]["type"] == "line"
+
+    res_hist = asyncio.run(
+        server.build_histogram(
+            title="直方图JSON字符串入参",
+            values="[10, 20, 30, 40, 50]",  # type: ignore[arg-type]
+        )
+    )
+    assert res_hist["success"] is True
+
+    # 2. 经 FastMCP tool 校验器调用（验证 BeforeValidator 拦截 ValidationError）
+    mcp_res = asyncio.run(
+        server.mcp.call_tool(
+            "build_echarts_chart",
+            {
+                "chart_type": "combo",
+                "title": "MCP校验层JSON字符串测试",
+                "data": json_data,
+                "y_fields": json_y_fields,
+                "series_types": json_series_types,
+            },
+        )
+    )
+    assert "MCP校验层JSON字符串测试" in str(mcp_res)

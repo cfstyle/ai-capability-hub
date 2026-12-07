@@ -9,9 +9,10 @@ import os
 import re
 import statistics
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Annotated, Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 from fastmcp import FastMCP
+from pydantic import BeforeValidator
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -210,12 +211,43 @@ def _parse_csv_or_tsv(text: str) -> List[Dict[str, Any]]:
     return records
 
 
+def _coerce_json_value(value: Any, expected_type: type) -> Any:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return value
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, expected_type):
+                return parsed
+        except Exception:
+            return value
+    return value
+
+
+def _coerce_json_list(value: Any) -> Any:
+    return _coerce_json_value(value, list)
+
+
+def _coerce_json_dict(value: Any) -> Any:
+    return _coerce_json_value(value, dict)
+
+
 def _load_records(
-    data: Optional[List[Dict[str, Any]]],
+    data: Optional[List[Dict[str, Any]] | str],
     table_text: Optional[str],
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """统一加载结构化记录（优先 data，其次自动识别 Markdown/CSV/TSV 表格文本）。"""
     if data is not None:
+        data = _coerce_json_list(data)
+        if isinstance(data, str):
+            raw_data = data.strip()
+            md_rows = _parse_markdown_table(raw_data)
+            if md_rows:
+                return md_rows, None
+            csv_rows = _parse_csv_or_tsv(raw_data)
+            if csv_rows:
+                return csv_rows, None
         if not isinstance(data, list) or not data:
             return [], 'data 必须是非空的对象数组，例如 [{"机构": "如城", "存款": 120}]。'
         valid_rows = [r for r in data if isinstance(r, dict) and r]
@@ -435,11 +467,11 @@ async def build_echarts_chart(
         "combo",
     ],
     title: str,
-    data: Optional[List[Dict[str, Any]]] = None,
+    data: Annotated[Optional[List[Dict[str, Any]]], BeforeValidator(_coerce_json_list)] = None,
     table_text: Optional[str] = None,
     x_field: Optional[str] = None,
-    y_fields: Optional[List[str]] = None,
-    series_types: Optional[Dict[str, Literal["bar", "line"]]] = None,
+    y_fields: Annotated[Optional[List[str]], BeforeValidator(_coerce_json_list)] = None,
+    series_types: Annotated[Optional[Dict[str, Literal["bar", "line"]]], BeforeValidator(_coerce_json_dict)] = None,
     dual_y_axis: bool = False,
     subtitle: Optional[str] = None,
     x_label: Optional[str] = None,
@@ -481,6 +513,9 @@ async def build_echarts_chart(
     """
     if not title or not title.strip():
         return {"success": False, "error_code": "INVALID_PARAMS", "message": "图表标题 title 不能为空。"}
+
+    y_fields = _coerce_json_list(y_fields)
+    series_types = _coerce_json_dict(series_types)
 
     records, err = _load_records(data, table_text)
     if err:
@@ -829,8 +864,8 @@ async def build_echarts_chart(
 @mcp.tool()
 async def build_histogram(
     title: str,
-    values: Optional[List[Any]] = None,
-    data: Optional[List[Dict[str, Any]]] = None,
+    values: Annotated[Optional[List[Any]], BeforeValidator(_coerce_json_list)] = None,
+    data: Annotated[Optional[List[Dict[str, Any]]], BeforeValidator(_coerce_json_list)] = None,
     table_text: Optional[str] = None,
     value_field: Optional[str] = None,
     bins: Optional[int] = None,
@@ -872,6 +907,7 @@ async def build_histogram(
     resolved_field = (value_field or "").strip()
 
     if values is not None:
+        values = _coerce_json_list(values)
         if not isinstance(values, list) or not values:
             return {"success": False, "error_code": "INVALID_PARAMS", "message": "values 必须是非空数组。"}
         nums = [n for n in (_to_float(v) for v in values) if n is not None]
