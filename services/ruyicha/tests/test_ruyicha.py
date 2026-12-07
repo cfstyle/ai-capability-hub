@@ -25,7 +25,7 @@ class TestRuyichaCore(unittest.TestCase):
     def test_manifest_valid_ach_schema(self) -> None:
         manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["service_id"], "ruyicha")
-        self.assertEqual(manifest["version"], "1.0.0")
+        self.assertEqual(manifest["version"], "1.1.0")
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")
@@ -163,6 +163,42 @@ class TestRuyichaCore(unittest.TestCase):
         # 开启开关时脱敏自然人姓名
         cleaned_masked = dlp.sanitize_output(sample, mask_person_name=True)
         self.assertEqual(cleaned_masked["fr_name"], "刘*")
+
+    def test_build_echarts_graph_option_and_truncation(self) -> None:
+        genealogy = {
+            "total_nodes": 5,
+            "total_edges": 4,
+            "total_enterprise_paths": 4,
+            "enterprise_paths": [
+                {"target_ent": "乙公司", "hops": 1, "path": "甲公司-(投资 60%)-乙公司"},
+                {"target_ent": "丙公司", "hops": 1, "path": "甲公司-(疑似同电话)-丙公司"},
+                {"target_ent": "丁公司", "hops": 2, "path": "甲公司-(任职:董事长)-张伟-(投资 40%)-丁公司"},
+                {"target_ent": "戊公司", "hops": 2, "path": "甲公司-(疑似同地址)-戊公司"},
+            ],
+            "truncated": False,
+        }
+        opt = graph.build_echarts_graph_option("甲公司", genealogy, max_nodes=4)
+        self.assertEqual(len(opt["series"]), 1)
+        series = opt["series"][0]
+        self.assertEqual(series["type"], "graph")
+        self.assertEqual(series["layout"], "force")
+        self.assertTrue(series["roam"])
+        self.assertTrue(series["draggable"])
+
+        # 5 类节点/关系分类
+        cat_names = [c["name"] for c in series["categories"]]
+        self.assertEqual(cat_names, ["核心企业", "投资关联", "任职关联", "疑似同电话", "疑似同地址"])
+
+        # max_nodes=4 截断，优先保留核心节点与 1 跳节点
+        self.assertLessEqual(len(series["data"]), 4)
+        node_names = {n["name"] for n in series["data"]}
+        self.assertIn("甲公司", node_names)
+        self.assertIn("乙公司", node_names)
+        self.assertIn("丙公司", node_names)
+
+        # links 带上关系中文标签
+        self.assertTrue(any(lk["value"] == "投资 60%" for lk in series["links"]))
+        self.assertTrue(any(lk["value"] == "疑似同电话" for lk in series["links"]))
 
 
 if __name__ == "__main__":

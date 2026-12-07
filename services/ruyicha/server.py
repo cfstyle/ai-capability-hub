@@ -42,7 +42,7 @@ from envelope import (  # noqa: E402
     unwrap_e3_response,
     unwrap_e4_nsec,
 )
-from graph import build_genealogy_summary, extract_beneficial_owners  # noqa: E402
+from graph import build_echarts_graph_option, build_genealogy_summary, extract_beneficial_owners  # noqa: E402
 from normalizer import (  # noqa: E402
     clean_empty,
     infer_key_type,
@@ -827,6 +827,13 @@ async def get_enterprise_risks(
     )
 
 
+_ECHARTS_GRAPH_RENDER_HINT = (
+    "默认必须出图：除非用户明确要求仅输出文字或不要画图，否则必须先将 data.echarts_option "
+    "原样放入 echarts 代码块中渲染交互式关系图，再结合文字解读核心关联与受益所有人；"
+    "严禁调用 build_echarts_chart 或绘制 ASCII/纯文字图。"
+)
+
+
 @mcp.tool()
 async def get_enterprise_graph(
     enterprise_key: str,
@@ -836,7 +843,8 @@ async def get_enterprise_graph(
 ) -> dict[str, Any]:
     """
     查询企业股权穿透族谱 (002023) 与受益所有人 (002011)，替代疑似集团客户查询。
-    自动通过 BFS 将复杂节点图谱压缩为可读的最短关联路径文本，避免撑爆上下文。
+    自动通过 BFS 将复杂节点图谱压缩为可读的最短关联路径文本；当存在有效关系边时，
+    默认同时返回 data.echarts_option 交互式关系图配置，供前端直接渲染 echarts 图表。
     """
     _sync_transport()
     uid, rate_err = _check_user_quota(ctx)
@@ -850,14 +858,26 @@ async def get_enterprise_graph(
     safe_layer = _clamp_int(layer, 2, 1, 3)
     safe_top = _clamp_int(top_n, 30, 1, 50)
     if get_runtime_settings()["mock_mode"]:
+        mock_genealogy = {
+            "total_nodes": 2,
+            "total_edges": 1,
+            "total_enterprise_paths": 1,
+            "enterprise_paths": [
+                {"target_ent": "示例子公司", "hops": 1, "path": "示例科技-(投资 100.0%)-示例子公司"}
+            ],
+            "truncated": False,
+        }
+        mock_data: dict[str, Any] = {
+            "beneficial_owners": [{"name": "张伟", "syr_type": "关键管理人员", "positions": ["董事长"]}],
+            "genealogy": mock_genealogy,
+            "echarts_option": build_echarts_graph_option("示例科技", mock_genealogy),
+            "echarts_render_hint": _ECHARTS_GRAPH_RENDER_HINT,
+        }
         return _finalize(
             {
                 "ok": True,
                 "entity": {"input_key": clean_key},
-                "data": {
-                    "beneficial_owners": [{"name": "张伟", "syr_type": "关键管理人员", "positions": ["董事长"]}],
-                    "genealogy": {"total_nodes": 2, "total_edges": 1, "total_enterprise_paths": 1, "enterprise_paths": [{"target_ent": "示例子公司", "hops": 1, "path": "示例科技-(投资 100.0%)-示例子公司"}], "truncated": False},
-                },
+                "data": mock_data,
                 "meta": {"source": "mock"},
             }
         )
@@ -904,14 +924,23 @@ async def get_enterprise_graph(
         genealogy.get("total_enterprise_paths", 0),
         len(beneficial_owners),
     )
+    graph_data: dict[str, Any] = {
+        "beneficial_owners": beneficial_owners,
+        "genealogy": genealogy,
+    }
+    if (
+        genealogy.get("total_nodes", 0) > 0
+        and genealogy.get("total_edges", 0) > 0
+        and genealogy.get("enterprise_paths")
+    ):
+        graph_data["echarts_option"] = build_echarts_graph_option(ent_name, genealogy)
+        graph_data["echarts_render_hint"] = _ECHARTS_GRAPH_RENDER_HINT
+
     return _finalize(
         {
             "ok": True,
             "entity": {"ent_name": ent_name, "credit_code": credit_code or None},
-            "data": {
-                "beneficial_owners": beneficial_owners,
-                "genealogy": genealogy,
-            },
+            "data": graph_data,
             "meta": {"layer": safe_layer, "top_n": safe_top, "warnings": warnings},
         }
     )

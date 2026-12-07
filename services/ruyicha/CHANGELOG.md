@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0 (2026-12-07)
+- `graph.py` 新增 `build_echarts_graph_option(root_name, genealogy, max_nodes=40)`：基于 BFS 族谱摘要生成标准 ECharts `type="graph"`（`layout="force"`, `roam=True`, `draggable=True`）交互式关系图配置，区分 5 类节点/关系并支持按层数优先截断。
+- `get_enterprise_graph` 工具在存在有效节点与边时默认附带 `data.echarts_option` 与强约束 `data.echarts_render_hint`，无需用户额外强调“画图”即可直接出图。
+
 ## 1.0.0 (2026-12-07)
 - 首次发布如E查企业全景查询 MCP 服务（`ruyicha`），严格遵循 ACH 内置插件规范与零新增外部依赖设计。
 - 落地 7 个实测验证可用的企业只读尽调工具：`search_enterprise`、`get_enterprise_profile`、`get_enterprise_governance`、`get_enterprise_investments`、`get_enterprise_changes`、`get_enterprise_risks`、`get_enterprise_graph`。

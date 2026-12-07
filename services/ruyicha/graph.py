@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from collections import deque
+import re
 from typing import Any
 
 EDGE_TYPE_MAP = {
@@ -206,3 +207,116 @@ def extract_beneficial_owners(tdata: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return owners
+
+
+_PATH_SEGMENT_RE = re.compile(r"-\(([^()]+)\)-")
+
+_ECHARTS_CATEGORIES: list[dict[str, Any]] = [
+    {"name": "核心企业", "itemStyle": {"color": "#1d4ed8"}},
+    {"name": "投资关联", "itemStyle": {"color": "#059669"}},
+    {"name": "任职关联", "itemStyle": {"color": "#d97706"}},
+    {"name": "疑似同电话", "itemStyle": {"color": "#7c3aed"}},
+    {"name": "疑似同地址", "itemStyle": {"color": "#dc2626"}},
+]
+
+
+def _classify_relation_category(rel_label: str) -> int:
+    if "疑似同电话" in rel_label:
+        return 3
+    if "疑似同地址" in rel_label:
+        return 4
+    if "任职" in rel_label:
+        return 2
+    return 1
+
+
+def build_echarts_graph_option(
+    root_name: str,
+    genealogy: dict[str, Any],
+    max_nodes: int = 40,
+) -> dict[str, Any]:
+    """基于 build_genealogy_summary 结果生成标准 ECharts 力导向关系图配置。"""
+    safe_max = max(2, int(max_nodes))
+    root_display = (root_name or "").strip() or "核心企业"
+    paths = genealogy.get("enterprise_paths") or []
+    # 确保按层数升序，节点超限时优先保留近层节点
+    sorted_paths = sorted(paths, key=lambda p: (int(p.get("hops") or 1), str(p.get("target_ent") or "")))
+
+    nodes_map: dict[str, dict[str, Any]] = {}
+    links: list[dict[str, Any]] = []
+    seen_edges: set[tuple[str, str, str]] = set()
+
+    def _ensure_node(name: str, category_idx: int, hop_depth: int) -> bool:
+        if name in nodes_map:
+            return True
+        if len(nodes_map) >= safe_max:
+            return False
+        size = 48 if category_idx == 0 else (34 if hop_depth <= 1 else 26)
+        nodes_map[name] = {
+            "name": name,
+            "category": category_idx,
+            "symbolSize": size,
+            "draggable": True,
+        }
+        return True
+
+    _ensure_node(root_display, 0, 0)
+
+    for item in sorted_paths:
+        if len(nodes_map) >= safe_max:
+            break
+        path_str = str(item.get("path") or "").strip()
+        if not path_str:
+            continue
+        parts = _PATH_SEGMENT_RE.split(path_str)
+        if len(parts) < 3 or len(parts) % 2 == 0:
+            continue
+        start_name = parts[0].strip() or root_display
+        if start_name not in nodes_map and not _ensure_node(start_name, 0 if start_name == root_display else 1, 0):
+            continue
+
+        for idx in range(1, len(parts), 2):
+            rel_label = parts[idx].strip() or "关联"
+            src_name = parts[idx - 1].strip()
+            dst_name = parts[idx + 1].strip()
+            if not src_name or not dst_name:
+                continue
+            if src_name not in nodes_map:
+                break
+            cat_idx = _classify_relation_category(rel_label)
+            hop_depth = (idx + 1) // 2
+            if not _ensure_node(dst_name, cat_idx, hop_depth):
+                break
+            edge_key = (src_name, dst_name, rel_label)
+            if edge_key not in seen_edges:
+                seen_edges.add(edge_key)
+                links.append(
+                    {
+                        "source": src_name,
+                        "target": dst_name,
+                        "value": rel_label,
+                        "label": {"show": True, "formatter": rel_label},
+                    }
+                )
+
+    return {
+        "title": {"text": f"{root_display} 企业关系图谱", "left": "center"},
+        "tooltip": {"trigger": "item"},
+        "legend": [{"data": [c["name"] for c in _ECHARTS_CATEGORIES], "bottom": 0}],
+        "series": [
+            {
+                "type": "graph",
+                "layout": "force",
+                "roam": True,
+                "draggable": True,
+                "edgeSymbol": ["circle", "arrow"],
+                "edgeSymbolSize": [4, 8],
+                "label": {"show": True, "position": "right"},
+                "edgeLabel": {"show": True, "fontSize": 11, "formatter": "{c}"},
+                "force": {"repulsion": 280, "edgeLength": [90, 160]},
+                "categories": _ECHARTS_CATEGORIES,
+                "data": list(nodes_map.values()),
+                "links": links,
+            }
+        ],
+    }
