@@ -537,3 +537,42 @@ def test_hr_mode_presentation_rule_and_daas_hr_thin_shell() -> None:
     assert result["healthz"]["version"] == "1.0.0"
     assert result["healthz"]["audience_mode"] == "hr"
     assert result["has_rule"] is True
+
+
+def test_dynamic_audience_mode_discovery_and_path_traversal_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "tech.json").write_text(
+        json.dumps({"audience_mode": "tech", "max_rows_cap": 300}),
+        encoding="utf-8",
+    )
+    (tmp_path / "credit.json").write_text(
+        json.dumps(
+            {
+                "audience_mode": "credit",
+                "mask_enabled": True,
+                "max_rows_cap": 120,
+                "allow_table_patterns": [r"^credit\.rpt_"],
+                "deny_table_patterns": [r"^ods_"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    discovered = policy.discover_audience_modes(tmp_path)
+    assert discovered == ("credit", "tech")
+
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "credit")
+    monkeypatch.delenv("DAAS_ALLOW_TABLE_PATTERNS", raising=False)
+    p_credit = policy.load_policy(rules_dir=tmp_path)
+    assert p_credit.audience_mode == "credit"
+    assert p_credit.max_rows_cap == 120
+    assert policy.is_table_allowed("credit.rpt_loan_summary", p_credit)
+    assert not policy.is_table_allowed("ods_raw", p_credit)
+
+    # 非法路径穿越值安全回退为 tech
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "../etc")
+    p_fallback = policy.load_policy(rules_dir=tmp_path)
+    assert p_fallback.audience_mode == "tech"
+    assert p_fallback.max_rows_cap == 300

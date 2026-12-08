@@ -2,7 +2,7 @@
 
 ## v2.3.0 (2026-12-08)
 
-- **新增 HR 绩效受众模式 (`hr`)**：`VALID_AUDIENCE_MODES` 扩展为 `("tech", "executive", "branch", "hr")`，新增受众基线 `rules/hr.json`（`max_rows_cap=150`，默认白名单 `^bcas\.[cde]_`，拦截 `^bcas\.[ab]_` / `^a_` / `^b_` / `^ods_` / `^dwd_` 等底层明细表）。
+- **新增 HR 绩效受众模式 (`hr`) 与动态受众发现**：`policy.py` 新增 `discover_audience_modes()` 动态扫描 `rules/*.json`（保留 `VALID_AUDIENCE_MODES` 向后兼容），`load_policy()` 结合正则校验 `^[a-z0-9_-]{1,32}$` 与文件存在性检查防路径穿越，新增业务条线只需放置 `rules/<mode>.json` 即可生效；新增受众基线 `rules/hr.json`（`max_rows_cap=150`，默认白名单 `^bcas\.[cde]_`，拦截 `^bcas\.[ab]_` / `^a_` / `^b_` / `^ods_` / `^dwd_` 等底层明细表）。
 - **策略引擎增强 (`policy.py`)**：`DaasPolicy` 新增 `mask_exclude_columns` 字段，`effective_mask_columns` 支持从 `DEFAULT_SENSITIVE_COLUMNS` 剔除受众放行列（如 HR 模式保留 `salary`、`wage`、`bonus`、`real_name` 等），同时 `_mask_content_patterns` 内容正则兜底继续强制脱敏 18 位身份证号、11 位手机号与 16~19 位银行卡号；`load_policy()` 支持从 `rules/<mode>.json` 读取默认 `allow_table_patterns`（可被 `DAAS_ALLOW_TABLE_PATTERNS` 环境变量热覆盖）与 `mask_exclude_columns`。
 - **呈现规范与薄壳版本支持 (`engine.py`)**：`apply_presentation_policy` 与 `execute_readonly_query` 的 `_presentation_rule` 注入范围扩展至 `{"executive", "branch", "hr"}`；`SERVICE_VERSION` 升至 `2.3.0`，`/healthz` 支持通过 `MCP_SERVICE_VERSION` 环境变量覆盖返回版本号，`search_golden_sql` 自动透传 `audience_mode`。
 - **清单对齐 (`manifest.json`)**：版本升至 `2.3.0`，`DAAS_AUDIENCE_MODE` 选项补充 `"hr"`。

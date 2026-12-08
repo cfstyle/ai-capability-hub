@@ -26,7 +26,23 @@ import httpx
 logger = logging.getLogger("daas-query.policy")
 
 RULES_DIR = Path(__file__).resolve().parent / "rules"
-VALID_AUDIENCE_MODES = ("tech", "executive", "branch", "hr")
+_AUDIENCE_MODE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+
+def discover_audience_modes(rules_dir: Path | None = None) -> tuple[str, ...]:
+    """动态扫描目标目录下所有 *.json 文件名（去后缀并转小写），发现可用受众模式。"""
+    target_dir = rules_dir or RULES_DIR
+    if not target_dir.is_dir():
+        return ("tech",)
+    modes = sorted(
+        path.stem.strip().lower()
+        for path in target_dir.glob("*.json")
+        if path.is_file() and _AUDIENCE_MODE_RE.fullmatch(path.stem.strip().lower())
+    )
+    return tuple(modes) if modes else ("tech",)
+
+
+VALID_AUDIENCE_MODES = discover_audience_modes()
 _USER_CONTEXT_TTL_SECONDS = 300.0
 
 DEFAULT_SENSITIVE_COLUMNS: tuple[str, ...] = (
@@ -275,8 +291,8 @@ def load_policy(rules_dir: Path | None = None) -> DaasPolicy:
     """按 DAAS_AUDIENCE_MODE 加载预设 JSON，并叠加环境变量覆盖。"""
     target_dir = rules_dir or RULES_DIR
     raw_mode = os.getenv("DAAS_AUDIENCE_MODE", "tech").strip().lower()
-    if raw_mode not in VALID_AUDIENCE_MODES:
-        logger.warning("Invalid DAAS_AUDIENCE_MODE=%r, falling back to 'tech'", raw_mode)
+    if not _AUDIENCE_MODE_RE.fullmatch(raw_mode) or not (target_dir / f"{raw_mode}.json").is_file():
+        logger.warning("Invalid or missing DAAS_AUDIENCE_MODE=%r, falling back to 'tech'", raw_mode)
         raw_mode = "tech"
 
     preset = _load_preset_json(raw_mode, target_dir)
