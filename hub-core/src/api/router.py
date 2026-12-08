@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
@@ -1364,6 +1364,20 @@ async def list_audit_logs(
         "items": items,
         "total": total,
     }
+
+
+@api_router.get(
+    "/stats/usage",
+    summary="按服务与工具聚合的调用统计",
+)
+async def get_usage_stats(
+    request: Request,
+    days: int = Query(30, ge=0, le=3650),
+    _admin: str = Depends(verify_admin),
+) -> Dict[str, Any]:
+    """按 service_id 与 service_id:tool_name 聚合近 N 天调用次数、失败次数、成功率与平均耗时"""
+    store = get_store(request)
+    return await store.get_usage_stats(days=days)
 
 
 @api_router.get(

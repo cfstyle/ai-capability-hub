@@ -21,10 +21,80 @@ from fastmcp.server.middleware.middleware import Middleware, MiddlewareContext
 from fastmcp.server.providers.proxy import FastMCPProxy
 
 from src.governance.auth import get_current_user
-from src.governance.middleware import GovernanceMiddleware, current_invocation_credential_cv
+from src.governance.middleware import GovernanceMiddleware, current_invocation_credential_cv, resolve_tool_and_service
 from src.governance.transport import evaluate_credential_transport, is_https_required_for_credentials
 
 logger = logging.getLogger(__name__)
+
+
+def _collect_schema_types(node: Any, out: set[str]) -> None:
+    if not isinstance(node, dict):
+        return
+    schema_type = node.get("type")
+    if isinstance(schema_type, str):
+        out.add(schema_type)
+    elif isinstance(schema_type, list):
+        for item in schema_type:
+            if isinstance(item, str):
+                out.add(item)
+    for key in ("anyOf", "oneOf", "allOf"):
+        variants = node.get(key)
+        if isinstance(variants, list):
+            for variant in variants:
+                _collect_schema_types(variant, out)
+
+
+def _should_unpack_json_str(prop_schema: Any) -> bool:
+    """仅当目标参数 schema 包含 array/object 且不包含 string 时才允许自动 json.loads"""
+    types: set[str] = set()
+    _collect_schema_types(prop_schema, types)
+    return bool(types & {"array", "object"}) and "string" not in types
+
+
+def coerce_tool_arguments(arguments: Any, input_schema: Any) -> Any:
+    """将大模型误序列化为 JSON 字符串的 array/object 参数解包为 list/dict（解析失败原样放行）"""
+    if not isinstance(arguments, dict) or not isinstance(input_schema, dict):
+        return arguments
+    properties = input_schema.get("properties")
+    if not isinstance(properties, dict):
+        return arguments
+
+    for arg_name, arg_value in list(arguments.items()):
+        if not isinstance(arg_value, str):
+            continue
+        prop_schema = properties.get(arg_name)
+        if not _should_unpack_json_str(prop_schema):
+            continue
+        stripped = arg_value.strip()
+        if not stripped or stripped[0] not in ("[", "{"):
+            continue
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, (list, dict)):
+                arguments[arg_name] = parsed
+        except Exception:
+            pass
+    return arguments
+
+
+class _JsonStringArgumentCoercionMiddleware(Middleware):
+    """通用网关防呆：在转发下游 MCP 前自动解包被大模型序列化为 JSON 字符串的 array/object 入参"""
+
+    def __init__(self, store: Optional[Any] = None) -> None:
+        self.store = store
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next: Any) -> Any:
+        message = context.message
+        tool_name = getattr(message, "name", "")
+        arguments = getattr(message, "arguments", None)
+        if self.store and tool_name and isinstance(arguments, dict):
+            try:
+                tool_meta, _ = await resolve_tool_and_service(self.store, tool_name)
+                if tool_meta and isinstance(tool_meta.input_schema, dict):
+                    coerce_tool_arguments(arguments, tool_meta.input_schema)
+            except Exception as exc:
+                logger.debug("Argument JSON coercion skipped for %s: %s", tool_name, exc)
+        return await call_next(context)
 
 
 class _McpErrorBridgeMiddleware(Middleware):
@@ -51,16 +121,18 @@ class HubAggregator:
         store: Optional[Any] = None,
     ) -> None:
         self.governance_middleware = GovernanceMiddleware(store=store)
+        self._coercion_middleware = _JsonStringArgumentCoercionMiddleware(store=store)
         self.mcp = FastMCP(
             hub_name,
             version=str(hub_version),
-            middleware=[_McpErrorBridgeMiddleware(), self.governance_middleware],
+            middleware=[_McpErrorBridgeMiddleware(), self.governance_middleware, self._coercion_middleware],
         )
         self._mounted_services: Dict[str, str] = {}  # service_id -> endpoint_url
         self._mounted_providers: Dict[str, Any] = {}
 
     def set_store(self, store: Any) -> None:
         self.governance_middleware.store = store
+        self._coercion_middleware.store = store
 
     def mount_service(self, service_id: str, endpoint_url: str) -> None:
         """将一个远程 MCP Server 挂载为 Hub 的子服务

@@ -9,7 +9,7 @@ import os
 import re
 import statistics
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Annotated, Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 from fastmcp import FastMCP
 from pydantic import BeforeValidator
@@ -20,7 +20,7 @@ from starlette.responses import JSONResponse
 # 基础运行配置（由 Hub PluginManager 环境变量注入或使用默认值）
 # =============================================================================
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "echarts-viz")
-SERVICE_VERSION = "1.0.1"
+SERVICE_VERSION = "1.0.2"
 ARTIFACT_PROTOCOL = "rgone.echarts.v1"
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8091"))
@@ -467,11 +467,11 @@ async def build_echarts_chart(
         "combo",
     ],
     title: str,
-    data: Annotated[Optional[List[Dict[str, Any]]], BeforeValidator(_coerce_json_list)] = None,
+    data: Optional[Union[List[Dict[str, Any]], str]] = None,
     table_text: Optional[str] = None,
     x_field: Optional[str] = None,
-    y_fields: Annotated[Optional[List[str]], BeforeValidator(_coerce_json_list)] = None,
-    series_types: Annotated[Optional[Dict[str, Literal["bar", "line"]]], BeforeValidator(_coerce_json_dict)] = None,
+    y_fields: Optional[Union[List[str], str]] = None,
+    series_types: Optional[Union[Dict[str, Literal["bar", "line"]], str]] = None,
     dual_y_axis: bool = False,
     subtitle: Optional[str] = None,
     x_label: Optional[str] = None,
@@ -514,6 +514,7 @@ async def build_echarts_chart(
     if not title or not title.strip():
         return {"success": False, "error_code": "INVALID_PARAMS", "message": "图表标题 title 不能为空。"}
 
+    data = _coerce_json_list(data)
     y_fields = _coerce_json_list(y_fields)
     series_types = _coerce_json_dict(series_types)
 
@@ -864,8 +865,8 @@ async def build_echarts_chart(
 @mcp.tool()
 async def build_histogram(
     title: str,
-    values: Annotated[Optional[List[Any]], BeforeValidator(_coerce_json_list)] = None,
-    data: Annotated[Optional[List[Dict[str, Any]]], BeforeValidator(_coerce_json_list)] = None,
+    values: Optional[Union[List[Any], str]] = None,
+    data: Optional[Union[List[Dict[str, Any]], str]] = None,
     table_text: Optional[str] = None,
     value_field: Optional[str] = None,
     bins: Optional[int] = None,

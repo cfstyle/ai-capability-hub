@@ -404,6 +404,7 @@ class RegistryStore:
                     conn.execute("ALTER TABLE invocation_logs ADD COLUMN response_summary TEXT DEFAULT '';")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON invocation_logs(timestamp);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_service ON invocation_logs(service_id);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_service_tool_ts ON invocation_logs(service_id, tool_name, timestamp);")
 
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS user_grants (
@@ -1308,8 +1309,12 @@ class RegistryStore:
                     where_clauses.append("tool_name LIKE ?")
                     params.append(f"%{tool_name}%")
                 if status:
-                    where_clauses.append("result_status LIKE ?")
-                    params.append(f"%{status}%")
+                    if status in ("failed", "non_success"):
+                        where_clauses.append("result_status != ?")
+                        params.append("success")
+                    else:
+                        where_clauses.append("result_status = ?")
+                        params.append(status)
 
                 where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
@@ -1345,6 +1350,84 @@ class RegistryStore:
                         )
                     )
                 return items, total_cnt
+
+        return await asyncio.to_thread(_sync_op)
+
+    async def get_usage_stats(self, days: int = 30) -> Dict[str, Any]:
+        """聚合统计各服务与工具近 N 天（days=0 表示全量）的调用次数、失败次数、成功率与平均耗时"""
+        def _sync_op() -> Dict[str, Any]:
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                where_sql = ""
+                params: List[Any] = []
+                if days > 0:
+                    cutoff_iso = (datetime.now(SHANGHAI_TZ) - timedelta(days=days)).isoformat()
+                    where_sql = " WHERE timestamp >= ?"
+                    params.append(cutoff_iso)
+
+                cur.execute(
+                    f"""
+                    SELECT
+                        service_id,
+                        COUNT(*) AS total_calls,
+                        SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END) AS success_calls,
+                        SUM(CASE WHEN result_status != 'success' THEN 1 ELSE 0 END) AS failed_calls,
+                        AVG(duration_ms) AS avg_latency_ms,
+                        MAX(timestamp) AS last_called_at
+                    FROM invocation_logs{where_sql}
+                    GROUP BY service_id
+                    """,
+                    tuple(params),
+                )
+                by_service: Dict[str, Dict[str, Any]] = {}
+                for row in cur.fetchall():
+                    total = int(row["total_calls"] or 0)
+                    success = int(row["success_calls"] or 0)
+                    failed = int(row["failed_calls"] or 0)
+                    by_service[row["service_id"]] = {
+                        "total_calls": total,
+                        "success_calls": success,
+                        "failed_calls": failed,
+                        "success_rate": round(success / total * 100, 1) if total > 0 else 0.0,
+                        "avg_latency_ms": round(float(row["avg_latency_ms"] or 0.0), 1),
+                        "last_called_at": row["last_called_at"],
+                    }
+
+                cur.execute(
+                    f"""
+                    SELECT
+                        service_id,
+                        tool_name,
+                        COUNT(*) AS total_calls,
+                        SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END) AS success_calls,
+                        SUM(CASE WHEN result_status != 'success' THEN 1 ELSE 0 END) AS failed_calls,
+                        AVG(duration_ms) AS avg_latency_ms,
+                        MAX(timestamp) AS last_called_at
+                    FROM invocation_logs{where_sql}
+                    GROUP BY service_id, tool_name
+                    """,
+                    tuple(params),
+                )
+                by_tool: Dict[str, Dict[str, Any]] = {}
+                for row in cur.fetchall():
+                    total = int(row["total_calls"] or 0)
+                    success = int(row["success_calls"] or 0)
+                    failed = int(row["failed_calls"] or 0)
+                    key = f"{row['service_id']}:{row['tool_name']}"
+                    by_tool[key] = {
+                        "total_calls": total,
+                        "success_calls": success,
+                        "failed_calls": failed,
+                        "success_rate": round(success / total * 100, 1) if total > 0 else 0.0,
+                        "avg_latency_ms": round(float(row["avg_latency_ms"] or 0.0), 1),
+                        "last_called_at": row["last_called_at"],
+                    }
+
+                return {
+                    "days": days,
+                    "by_service": by_service,
+                    "by_tool": by_tool,
+                }
 
         return await asyncio.to_thread(_sync_op)
 
