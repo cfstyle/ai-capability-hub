@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.2 (2026-12-07)
+- **密钥日志脱敏（`client.py`）**：瞬态重试警告日志脱敏 `/rgapi/gateway/***/{api_id}`，严禁任何日志输出明文 `RGAPI_APP_ID`。
+- **缓存与重试精准判定（`client.py`）**：`_detect_retry_code` 改为仅检查状态码/错误码字段（`code`/`respCode`/`errorCode`/`retCode`/`status`），写入 TTL 缓存前排除命中重试码或业务失败的响应。
+- **自然人姓名脱敏修复（`dlp.py`）**：`mask_person_name=True` 时同步脱敏 `shareholders[*].name`、`managers[*].name` 与 `beneficial_owners[*].name` 中的自然人姓名，企业主体名称保持原样放行。
+- **图谱路径结构化解析（`graph.py`）**：`build_genealogy_summary` 附带结构化 `segments`，`build_echarts_graph_option` 优先读取结构化 `segments` 避免职务含括号或企业名含特殊符号时丢边。
+- **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `1.1.2`。
+
 ## 1.1.1 (2026-12-07)
 - 优化 `build_echarts_graph_option` 副标题与排版：新增 `title.subtext`（穿透层数、节点/边数、数据来源与北京制表日期），为 `series[0]` 增加 `top: 72` 顶部留白，调优 `force`（`gravity: 0.18`、`repulsion: 180`、`edgeLength: [70, 130]`、`layoutAnimation: false`）防止节点飞出视口或与标题重叠。
 

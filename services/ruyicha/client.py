@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from collections import deque
 from typing import Any
@@ -120,6 +121,32 @@ def get_runtime_settings() -> dict[str, Any]:
     }
 
 
+_RGAPI_URL_REDACT_RE = re.compile(r"(/rgapi/gateway/)[^/]+(/[^/?#]+)")
+_CODE_FIELD_NAMES = frozenset({"code", "respcode", "errorcode", "retcode", "status"})
+_STRICT_CODE_FIELDS = frozenset({"code", "respcode", "errorcode", "retcode"})
+_SUCCESS_CODE_VALUES = frozenset({"0", "000", "0000", "000000", "200", "1", "true", "ok", "success"})
+_FAIL_STATUS_VALUES = frozenset({"FAIL", "FAILED", "ERROR", "FALSE"})
+
+
+def _redact_url_for_log(url: str) -> str:
+    path_only = url.split("?", 1)[0]
+    return _RGAPI_URL_REDACT_RE.sub(r"\1***\2", path_only)
+
+
+def _iter_status_fields(node: Any):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            kl = str(k).strip().lower()
+            if kl in _CODE_FIELD_NAMES and not isinstance(v, (dict, list)):
+                yield kl, v
+            elif isinstance(v, (dict, list)):
+                yield from _iter_status_fields(v)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                yield from _iter_status_fields(item)
+
+
 class RateLimitExceeded(Exception):
     """单工号触发每分钟调用配额限制。"""
 
@@ -165,11 +192,31 @@ class RuyichaClient:
     def _detect_retry_code(parsed: Any) -> str | None:
         if not isinstance(parsed, dict):
             return None
-        text = json.dumps(parsed, ensure_ascii=False)
-        for code in _RETRY_DELAY_BY_CODE:
-            if code in text:
-                return code
+        for _key, val in _iter_status_fields(parsed):
+            if val is None:
+                continue
+            code_str = str(val).strip()
+            if code_str in _RETRY_DELAY_BY_CODE:
+                return code_str
         return None
+
+    @classmethod
+    def _is_cacheable_response(cls, parsed: Any) -> bool:
+        if not isinstance(parsed, dict) or parsed.get("flag") is False:
+            return False
+        if cls._detect_retry_code(parsed) is not None:
+            return False
+        for key_lower, val in _iter_status_fields(parsed):
+            if val is None:
+                continue
+            val_str = str(val).strip()
+            if not val_str:
+                continue
+            if key_lower in _STRICT_CODE_FIELDS and val_str.lower() not in _SUCCESS_CODE_VALUES:
+                return False
+            if key_lower == "status" and val_str.upper() in _FAIL_STATUS_VALUES:
+                return False
+        return True
 
     async def _request_json(
         self,
@@ -228,11 +275,16 @@ class RuyichaClient:
             retry_code = self._detect_retry_code(parsed)
             if retry_code and attempts < 2:
                 delay = _RETRY_DELAY_BY_CODE[retry_code]
-                logger.warning("transient error code=%s url=%s retrying after %ss", retry_code, url, delay)
+                logger.warning(
+                    "transient error code=%s endpoint=%s retrying after %ss",
+                    retry_code,
+                    _redact_url_for_log(url),
+                    delay,
+                )
                 await asyncio.sleep(delay)
                 continue
 
-            if cache_tier and cache_key and isinstance(parsed, dict) and parsed.get("flag") is not False:
+            if cache_tier and cache_key and self._is_cacheable_response(parsed):
                 self._caches[cache_tier][cache_key] = parsed
             return True, parsed, False, None
 

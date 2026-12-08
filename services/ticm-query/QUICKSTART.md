@@ -1,19 +1,24 @@
-# 快速接入指南（ACH 合并与上线）
+# TICM 金融市场资金业务查询（ticm-query）快速上手
 
-## 1. 合并到 `ai-capability-hub`
-1. 解压压缩包至 `ai-capability-hub/services/ticm-query/`。
-2. 在 `ai-capability-hub/services/builtin-services.json` 追加登记：
-   ```json
-   {"service_id": "ticm-query", "enabled": true, "category": "金融市场", "owner": "科技部"}
-   ```
-3. 运行离线单元测试：
-   ```bash
-   python3 -m unittest discover -s services/ticm-query/tests -v
-   ```
-4. 通过 `scripts/export-offline.sh code` 增量打包同步至内网（无需重编 `mcp-runner` 镜像）。
+## 1. 一句话能做什么
+面向金融市场部资金业务条线，一句话只读查询本行每日投资余额表、两套浮盈口径汇总、年度投资收益明细、债券交易台账与单券全生命周期溯源，并支持按需穿透原厂 TICM 盘中实时持仓与流水。
 
-## 2. 内网环境配置
-- 在 RgOne / ACH 后台进入 `ticm-query` 配置页：
-  - 将 `MOCK_MODE` 设为 `false`；
-  - 填写独立 **MySQL 只读账号**（仅授予 `ticm_helper` `SELECT` 权限，严禁使用跑批读写账号）；
-  - 如需盘中 T+0 实时查询，再将 `ENABLE_LIVE_TICM` 设为 `true` 并填入 `NEW_TICM_BASE_URL`、`NEW_TICM_USERID`、`NEW_TICM_PASSWORD`、`NEW_TICM_SIGN_KEY` 与机构白名单 `NEW_TICM_ORG_IDS`。
+## 2. 使用前准备
+- 本能力为 **L1 受控权限**，首次使用请在能力门户或工作台点击「申请启用」，审批通过后即可使用。
+- 底层只读数据库连接与原厂 TICM 接口凭据均由平台统一托管，个人无需配置任何账号密码。
+
+## 3. 这样问 AI 就能用
+> 检查一下今天 TICM 跑批状态，看看最新投资余额表是不是正式日终数据
+
+> 按金融资产分类和记账品种汇总最新投资余额表（使用可见报表口径），看看加权久期和浮盈
+
+> 查一下今年按摘要汇总的投资收益情况，拆出利息收入和处置收益
+
+> 查一下今年各位交易员的债券交易台账汇总和资本利得排名
+
+> 溯源一下债券 240011 的持仓、买卖配对和科目分录（包含抹账记录）
+
+## 4. 注意事项
+- **两套浮盈口径不可混用**：查询持仓余额汇总时，请明确区分 **可见报表口径（`visible`：`市值 - 投资余额 + 公允价值变动`）** 与 **辅助模板口径（`template`：`市值 - 摊余成本`）**，避免与对账报表产生偏差。
+- **下午临时报表边界（B3）**：若当日下午刚生成临时余额快照，其他投资模块可能自动回退至最近 7 天可用快照，AI 会主动附带边界提示，请以提示中的实际快照日期为准。
+- **纯只读查询**：所有工具仅执行只读查询与口径汇总，不会修改任何业务账务或跑批状态。

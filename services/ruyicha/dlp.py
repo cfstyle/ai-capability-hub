@@ -97,14 +97,29 @@ def dlp_scrub_string(text: str) -> str:
     return s
 
 
-def sanitize_output(obj: Any, *, mask_person_name: bool = False) -> Any:
+_PERSON_COLLECTION_KEYS = frozenset({"shareholders", "managers", "beneficial_owners"})
+
+
+def sanitize_output(
+    obj: Any,
+    *,
+    mask_person_name: bool = False,
+    _in_person_collection: bool = False,
+) -> Any:
     """递归出口 DLP 清洗：剔除内部字段、脱敏 PII/内网 IP，可选脱敏自然人姓名。"""
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if isinstance(obj, str):
         return dlp_scrub_string(obj)
     if isinstance(obj, list):
-        return [sanitize_output(item, mask_person_name=mask_person_name) for item in obj]
+        return [
+            sanitize_output(
+                item,
+                mask_person_name=mask_person_name,
+                _in_person_collection=_in_person_collection,
+            )
+            for item in obj
+        ]
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
@@ -115,9 +130,15 @@ def sanitize_output(obj: Any, *, mask_person_name: bool = False) -> Any:
                 cleaned[k] = mask_phone_or_tel(v)
             elif kl in {"email", "e_mail"}:
                 cleaned[k] = mask_email(v)
-            elif mask_person_name and kl in _PERSON_NAME_KEYS and isinstance(v, str):
+            elif mask_person_name and isinstance(v, str) and (
+                kl in _PERSON_NAME_KEYS or (_in_person_collection and kl == "name")
+            ):
                 cleaned[k] = mask_person_name_value(v)
             else:
-                cleaned[k] = sanitize_output(v, mask_person_name=mask_person_name)
+                cleaned[k] = sanitize_output(
+                    v,
+                    mask_person_name=mask_person_name,
+                    _in_person_collection=(_in_person_collection or kl in _PERSON_COLLECTION_KEYS),
+                )
         return cleaned
     return dlp_scrub_string(str(obj))

@@ -7,10 +7,21 @@ import logging
 import os
 from typing import Any
 
-from fastmcp import FastMCP
-from fastmcp.server.dependencies import get_http_headers
+try:
+    from mcp.server.mcpserver import Context, MCPServer
+except ModuleNotFoundError as exc:
+    if exc.name != "mcp.server.mcpserver":
+        raise
+    MCPServer = None
+    try:
+        from mcp.server.fastmcp import Context, FastMCP
+    except ModuleNotFoundError:
+        from fastmcp import Context, FastMCP
+
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+
+SERVICE_VERSION = "1.1.0"
 
 from calibers import (
     UNITS_AND_FORMULAS_MARKDOWN,
@@ -26,6 +37,8 @@ LOG = logging.getLogger("ticm_query.server")
 
 def _get_hub_user_id() -> str:
     try:
+        from fastmcp.server.dependencies import get_http_headers
+
         headers = get_http_headers() or {}
         uid = headers.get("x-hub-user-id") or headers.get("X-Hub-User-Id")
         if uid and str(uid).strip():
@@ -34,14 +47,18 @@ def _get_hub_user_id() -> str:
         pass
     return "anonymous"
 
-mcp = FastMCP(
-    name="ticm-query",
-    instructions=(
-        "省联社统一版 TICM 金融市场资金业务只读查询服务。"
-        "支持本行 MySQL 固化口径（投资余额表、visible/template 两套浮盈汇总、投资收益明细、交易台账、单券溯源、批次新鲜度）"
-        "及原厂 TICM 实时穿透查询。回答金额与浮盈时务必注明单位与口径。"
-    ),
-)
+
+if MCPServer is not None:
+    mcp = MCPServer("ticm-query")
+else:
+    mcp = FastMCP(
+        name="ticm-query",
+        instructions=(
+            "省联社统一版 TICM 金融市场资金业务只读查询服务。"
+            "支持本行 MySQL 固化口径（投资余额表、visible/template 两套浮盈汇总、投资收益明细、交易台账、单券溯源、批次新鲜度）"
+            "及原厂 TICM 实时穿透查询。回答金额与浮盈时务必注明单位与口径。"
+        ),
+    )
 
 _repo = TICMRepository()
 _live = LiveTICMClient()
@@ -73,7 +90,7 @@ def resource_active_profile() -> str:
     """声明当前服务运行模式、数据源配置与实时穿透开关状态。"""
     return _dumps({
         "service_id": "ticm-query",
-        "version": "1.0.0",
+        "version": SERVICE_VERSION,
         "profile": _repo.profile,
         "mock_mode": _repo.mock_mode,
         "db_configured": _repo.db_configured,
@@ -117,7 +134,7 @@ def query_bond_balance(
         group_by: 可选分组维度：金融资产分类 / 记账品种 / 人员 / 主体评级 / 发行人名称 / 资产编码。
         asset_class: 可选筛选金融资产分类（债权投资 / 其他债权投资 / 交易性）。
         secsubtype: 可选筛选记账品种（国家债券 / 地方政府债 / 政策性金融债券 / 金融债券 / 企业债券 / 同业存单 / 债券基金）。
-        trader: 可选筛选归属人员（如 蒋真、秦晗）。
+        trader: 可选筛选归属人员（如 交易员甲、交易员乙）。
         rating: 可选筛选主体评级（如 AAA）。
         issuer_keyword: 可选发行人名称模糊关键词。
         secid: 可选债券/资产代码精确筛选。
@@ -220,7 +237,7 @@ def query_trade_ledger(
     Args:
         view: summary（按人员业绩汇总，默认）或 detail（逐笔买卖配对流水）。
         etl_dt: 截止日期 YYYY-MM-DD；留空取最新快照日。
-        trader: 可选交易员姓名（如 蒋真、秦晗、冯慧敏）。
+        trader: 可选交易员姓名（如 交易员甲、交易员乙、交易员丙）。
         secid: 可选债券代码（仅 detail 视图生效）。
         limit: detail 视图分页上限（1~100）。
         offset: detail 视图分页偏移量。
@@ -325,7 +342,7 @@ def ticm_live_positions(
             )
         if not _live_enabled():
             raise TICMError("原厂实时穿透未开启（ENABLE_LIVE_TICM=false），请改用本地固化口径工具或开启实时开关。", error_code="LIVE_DISABLED")
-        rows, meta = _live.fetch_module(mod, start_date=q_dt, end_date=q_dt, bond_code=bond_code)
+        rows, meta = _live.fetch_module(mod, start_date=q_dt, end_date=q_dt, bond_code=bond_code, max_rows=safe_limit)
         return _dumps(
             build_envelope(
                 source="live_ticm_provisional",
@@ -376,7 +393,7 @@ def ticm_live_query(
             )
         if not _live_enabled():
             raise TICMError("原厂实时穿透未开启（ENABLE_LIVE_TICM=false）。", error_code="LIVE_DISABLED")
-        rows, meta = _live.fetch_module(mod, start_date=s_dt, end_date=e_dt, bond_code=bond_code)
+        rows, meta = _live.fetch_module(mod, start_date=s_dt, end_date=e_dt, bond_code=bond_code, max_rows=safe_limit)
         return _dumps(
             build_envelope(
                 source="live_ticm_provisional",
@@ -396,7 +413,7 @@ async def healthz(request: Request) -> JSONResponse:
     return JSONResponse({
         "status": "ok",
         "service_id": "ticm-query",
-        "version": "1.0.0",
+        "version": SERVICE_VERSION,
         "profile": _repo.profile,
         "mock_mode": _repo.mock_mode,
         "db_configured": _repo.db_configured,

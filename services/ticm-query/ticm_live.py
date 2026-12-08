@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import date, timedelta
@@ -391,20 +392,59 @@ def build_payload(
 
 # ---------------------------------------------------------------- 实时客户端
 class LiveTICMClient:
-    """原厂 TICM 实时客户端（线程安全懒登录 + 自动重登一次 + 严格分页护栏）。"""
+    """原厂 TICM 实时客户端（动态配置读取 + 线程安全懒登录 + 自动重登一次 + 严格分页护栏）。"""
 
     def __init__(self) -> None:
-        self.base_url = (os.getenv("NEW_TICM_BASE_URL") or "").strip().rstrip("/")
-        self.userid = (os.getenv("NEW_TICM_USERID") or "").strip()
-        self.password = os.getenv("NEW_TICM_PASSWORD") or ""
-        self.sign_key = os.getenv("NEW_TICM_SIGN_KEY") or ""
-        self.password_encoding = (os.getenv("NEW_TICM_PASSWORD_ENCODING") or "base64").strip().lower()
-        raw_orgs = (os.getenv("NEW_TICM_ORG_IDS") or "").strip()
-        self.org_ids = [x.strip() for x in raw_orgs.split(",") if x.strip()]
-        self.timeout = float(os.getenv("TICM_TIMEOUT_SECONDS") or "30")
-        self.max_live_days = max(1, int(os.getenv("TICM_MAX_LIVE_DAYS") or "31"))
         self.token: str = ""
         self._client: Any = None
+        self._client_sig: tuple[Any, ...] | None = None
+        self._lock = threading.RLock()
+
+    @property
+    def base_url(self) -> str:
+        return (os.getenv("NEW_TICM_BASE_URL") or "").strip().rstrip("/")
+
+    @property
+    def userid(self) -> str:
+        return (os.getenv("NEW_TICM_USERID") or "").strip()
+
+    @property
+    def password(self) -> str:
+        return os.getenv("NEW_TICM_PASSWORD") or ""
+
+    @property
+    def sign_key(self) -> str:
+        return os.getenv("NEW_TICM_SIGN_KEY") or ""
+
+    @property
+    def password_encoding(self) -> str:
+        return (os.getenv("NEW_TICM_PASSWORD_ENCODING") or "base64").strip().lower()
+
+    @property
+    def org_ids(self) -> list[str]:
+        raw_orgs = (os.getenv("NEW_TICM_ORG_IDS") or "").strip()
+        return [x.strip() for x in raw_orgs.split(",") if x.strip()]
+
+    @property
+    def timeout(self) -> float:
+        try:
+            return float(os.getenv("TICM_TIMEOUT_SECONDS") or "30")
+        except ValueError:
+            return 30.0
+
+    @property
+    def max_live_days(self) -> int:
+        try:
+            return max(1, int(os.getenv("TICM_MAX_LIVE_DAYS") or "31"))
+        except ValueError:
+            return 31
+
+    @property
+    def verify_ssl(self) -> bool:
+        raw = os.getenv("NEW_TICM_VERIFY_SSL")
+        if raw is None or not raw.strip():
+            return True
+        return raw.strip().lower() in ("1", "true", "yes", "on")
 
     def config_summary(self) -> dict[str, Any]:
         missing = []
@@ -420,20 +460,32 @@ class LiveTICMClient:
             missing.append("NEW_TICM_ORG_IDS")
         if self.password_encoding != "base64":
             missing.append("NEW_TICM_PASSWORD_ENCODING(仅支持base64)")
+        with self._lock:
+            has_tok = bool(self.token)
         return {
             "configured": len(missing) == 0,
             "missing_fields": missing,
             "org_id_count": len(self.org_ids),
             "password_encoding": self.password_encoding,
-            "has_cached_token": bool(self.token),
+            "verify_ssl": self.verify_ssl,
+            "has_cached_token": has_tok,
         }
 
     def _http(self):
         if httpx is None:
             raise TICMAuthError("缺少 httpx 依赖，无法访问原厂 TICM 接口")
-        if self._client is None:
-            self._client = httpx.Client(timeout=self.timeout, verify=True)
-        return self._client
+        sig = (self.timeout, self.verify_ssl)
+        with self._lock:
+            if self._client is not None and self._client_sig == sig:
+                return self._client
+            if self._client is not None:
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+            self._client = httpx.Client(timeout=sig[0], verify=sig[1], trust_env=False)
+            self._client_sig = sig
+            return self._client
 
     def _send(
         self,
@@ -461,7 +513,9 @@ class LiveTICMClient:
         if method_u != "GET" and not body:
             timestamp = str(now_ms())
         signing_body = compact_dumps({"_t": timestamp}).encode("utf-8") if (method_u != "GET" and not body) else body
-        signature = compute_ticm_sign(self.sign_key, method_u, path_with_query, signing_body, self.token if send_auth else "", timestamp)
+        with self._lock:
+            tok = self.token if send_auth else ""
+        signature = compute_ticm_sign(self.sign_key, method_u, path_with_query, signing_body, tok, timestamp)
         headers = {
             "Accept": "application/json",
             "X-Trace-Id": trace_id,
@@ -469,8 +523,8 @@ class LiveTICMClient:
         }
         if system_type:
             headers["X-System-Type"] = system_type
-        if self.token and send_auth:
-            headers["Authorization"] = self.token
+        if tok and send_auth:
+            headers["Authorization"] = tok
         if method_u != "GET" and timestamp is not None:
             headers["_t"] = timestamp
         if payload is not None:
@@ -495,40 +549,42 @@ class LiveTICMClient:
         return data
 
     def login(self) -> bool:
-        if not self.userid or not self.password:
-            raise TICMAuthError("缺少原厂 TICM 账号或密码（NEW_TICM_USERID / NEW_TICM_PASSWORD）")
-        if self.password_encoding != "base64":
-            raise TICMAuthError("当前仅支持 NEW_TICM_PASSWORD_ENCODING=base64，启用 SM4 前拒绝登录")
-        encoded_pwd = base64.b64encode(self.password.encode("utf-8")).decode("ascii")
-        payload = {
-            "userid": self.userid,
-            "password": encoded_pwd,
-            "deviceId": now_ms(),
-            "code": "",
-        }
-        try:
-            result = self._send("POST", "/ticm/cloudSystem/system/user/login", payload=payload, send_auth=False)
-        except TICMError as exc:
-            if "验证码" in str(exc):
-                raise TICMAuthError("原厂登录要求图形/短信验证码，MCP 不支持自动绕过") from None
-            raise
-        data = result.get("data") if isinstance(result, dict) else None
-        if not isinstance(data, dict) or not data.get("token"):
-            raise TICMError("登录响应缺少 token", error_code="INVALID_RESPONSE")
-        self.token = str(data["token"])
-        return True
+        with self._lock:
+            if not self.userid or not self.password:
+                raise TICMAuthError("缺少原厂 TICM 账号或密码（NEW_TICM_USERID / NEW_TICM_PASSWORD）")
+            if self.password_encoding != "base64":
+                raise TICMAuthError("当前仅支持 NEW_TICM_PASSWORD_ENCODING=base64，启用 SM4 前拒绝登录")
+            encoded_pwd = base64.b64encode(self.password.encode("utf-8")).decode("ascii")
+            payload = {
+                "userid": self.userid,
+                "password": encoded_pwd,
+                "deviceId": now_ms(),
+                "code": "",
+            }
+            try:
+                result = self._send("POST", "/ticm/cloudSystem/system/user/login", payload=payload, send_auth=False)
+            except TICMError as exc:
+                if "验证码" in str(exc):
+                    raise TICMAuthError("原厂登录要求图形/短信验证码，MCP 不支持自动绕过") from None
+                raise
+            data = result.get("data") if isinstance(result, dict) else None
+            if not isinstance(data, dict) or not data.get("token"):
+                raise TICMError("登录响应缺少 token", error_code="INVALID_RESPONSE")
+            self.token = str(data["token"])
+            return True
 
     def _send_with_reauth(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        if not self.token:
-            self.login()
-        try:
-            return self._send(method, path, **kwargs)
-        except TICMError as exc:
-            if not any(k in str(exc) for k in ("登录状态已过期", "重新登录", "未登录")):
-                raise
-            LOG.warning("TICM 登录态过期，自动重新登录重试")
-            self.login()
-            return self._send(method, path, **kwargs)
+        with self._lock:
+            if not self.token:
+                self.login()
+            try:
+                return self._send(method, path, **kwargs)
+            except TICMError as exc:
+                if not any(k in str(exc) for k in ("登录状态已过期", "重新登录", "未登录")):
+                    raise
+                LOG.warning("TICM 登录态过期，自动重新登录重试")
+                self.login()
+                return self._send(method, path, **kwargs)
 
     def fetch_module(
         self,
@@ -538,6 +594,7 @@ class LiveTICMClient:
         end_date: str,
         bond_code: str = "",
         max_pages: int = 50,
+        max_rows: int | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if module not in MODULES:
             raise TICMError(f"不支持的模块: {module}", error_code="INVALID_REQUEST")
@@ -619,18 +676,22 @@ class LiveTICMClient:
                     seen_accrual_ids.add(sid)
 
             all_rows.extend(rows)
+            if max_rows is not None and len(all_rows) >= max_rows:
+                all_rows = all_rows[:max_rows]
+                break
             if len(all_rows) >= total:
                 break
             page_no += 1
         else:
             truncated_by_max_pages = True
 
+        total_count = expected or len(all_rows)
         return all_rows, {
             "module": module,
             "module_label": MODULE_LABELS.get(module, module),
-            "total": expected or len(all_rows),
+            "total": total_count,
             "fetched_rows": len(all_rows),
             "pages_fetched": min(page_no, max_pages),
             "empty_data_adopted": False,
-            "truncated": truncated_by_max_pages,
+            "truncated": truncated_by_max_pages or len(all_rows) < total_count,
         }

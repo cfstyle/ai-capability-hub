@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from collections import defaultdict
 from typing import Any
 from urllib.parse import quote_plus
@@ -72,7 +73,7 @@ _MOCK_BALANCE_ROWS: list[dict[str, Any]] = [
         "行权方式": "", "发行价总额（万元）": 30000.00, "名义利率(%)": 2.2700,
         "实际利率(%)": 2.2150, "下一收息日": "2026-11-25", "计息方式": "按半年付息",
         "估值净价": 103.85, "市值": 311550000.00, "久期": 6.8420,
-        "公允价值变动": 0.00, "浮动盈亏": 7350000.00, "主体评级": "", "PVBP": 2.0840, "人员": "蒋真",
+        "公允价值变动": 0.00, "浮动盈亏": 7350000.00, "主体评级": "", "PVBP": 2.0840, "人员": "交易员甲",
     },
     {
         "etl_dt": _MOCK_DATE, "序号": 2, "金融资产分类": "其他债权投资", "受托单位": "中债登",
@@ -83,7 +84,7 @@ _MOCK_BALANCE_ROWS: list[dict[str, Any]] = [
         "行权方式": "", "发行价总额（万元）": 20000.00, "名义利率(%)": 2.3500,
         "实际利率(%)": 2.2900, "下一收息日": "2027-06-20", "计息方式": "按年付息",
         "估值净价": 104.20, "市值": 208400000.00, "久期": 6.6120,
-        "公允价值变动": 3300000.00, "浮动盈亏": 6600000.00, "主体评级": "", "PVBP": 1.3520, "人员": "秦晗",
+        "公允价值变动": 3300000.00, "浮动盈亏": 6600000.00, "主体评级": "", "PVBP": 1.3520, "人员": "交易员乙",
     },
     {
         "etl_dt": _MOCK_DATE, "序号": 3, "金融资产分类": "债权投资", "受托单位": "中债登",
@@ -94,7 +95,7 @@ _MOCK_BALANCE_ROWS: list[dict[str, Any]] = [
         "行权方式": "", "发行价总额（万元）": 50000.00, "名义利率(%)": 2.7200,
         "实际利率(%)": 2.6800, "下一收息日": "2027-03-12", "计息方式": "按半年付息",
         "估值净价": 103.65, "市值": 518250000.00, "久期": 3.5800,
-        "公允价值变动": 0.00, "浮动盈亏": 15750000.00, "主体评级": "AAA", "PVBP": 1.8110, "人员": "冯慧敏",
+        "公允价值变动": 0.00, "浮动盈亏": 15750000.00, "主体评级": "AAA", "PVBP": 1.8110, "人员": "交易员丙",
     },
     {
         "etl_dt": _MOCK_DATE, "序号": 4, "金融资产分类": "交易性", "受托单位": "",
@@ -105,7 +106,7 @@ _MOCK_BALANCE_ROWS: list[dict[str, Any]] = [
         "行权方式": "", "发行价总额（万元）": None, "名义利率(%)": None,
         "实际利率(%)": None, "下一收息日": "", "计息方式": "",
         "估值净价": None, "市值": None, "久期": None,
-        "公允价值变动": 2400000.00, "浮动盈亏": 0.00, "主体评级": "", "PVBP": None, "人员": "王沐均",
+        "公允价值变动": 2400000.00, "浮动盈亏": 0.00, "主体评级": "", "PVBP": None, "人员": "交易员丁",
     },
 ]
 
@@ -126,9 +127,9 @@ _MOCK_INCOME_ROWS: list[dict[str, Any]] = [
 ]
 
 _MOCK_TRADE_SUMMARY: list[dict[str, Any]] = [
-    {"人员": "蒋  真", "姓名": "蒋真", "买入笔数": 14, "买入金额_万元": 82000.0, "卖出笔数": 9, "卖出金额_万元": 52000.0, "资本利得_元": 4250000.0, "浮盈_元": 7350000.0, "持仓_万元": 30000.0, "合计_元": 11600000.0},
-    {"人员": "秦  晗", "姓名": "秦晗", "买入笔数": 11, "买入金额_万元": 65000.0, "卖出笔数": 7, "卖出金额_万元": 45000.0, "资本利得_元": 3180000.0, "浮盈_元": 6600000.0, "持仓_万元": 20000.0, "合计_元": 9780000.0},
-    {"人员": "冯慧敏", "姓名": "冯慧敏", "买入笔数": 8, "买入金额_万元": 70000.0, "卖出笔数": 3, "卖出金额_万元": 20000.0, "资本利得_元": 1120000.0, "浮盈_元": 15750000.0, "持仓_万元": 50000.0, "合计_元": 16870000.0},
+    {"人员": "交易员甲", "姓名": "交易员甲", "买入笔数": 14, "买入金额_万元": 82000.0, "卖出笔数": 9, "卖出金额_万元": 52000.0, "资本利得_元": 4250000.0, "浮盈_元": 7350000.0, "持仓_万元": 30000.0, "合计_元": 11600000.0},
+    {"人员": "交易员乙", "姓名": "交易员乙", "买入笔数": 11, "买入金额_万元": 65000.0, "卖出笔数": 7, "卖出金额_万元": 45000.0, "资本利得_元": 3180000.0, "浮盈_元": 6600000.0, "持仓_万元": 20000.0, "合计_元": 9780000.0},
+    {"人员": "交易员丙", "姓名": "交易员丙", "买入笔数": 8, "买入金额_万元": 70000.0, "卖出笔数": 3, "卖出金额_万元": 20000.0, "资本利得_元": 1120000.0, "浮盈_元": 15750000.0, "持仓_万元": 50000.0, "合计_元": 16870000.0},
 ]
 
 _MOCK_TRADE_DETAILS: list[dict[str, Any]] = [
@@ -137,28 +138,75 @@ _MOCK_TRADE_DETAILS: list[dict[str, Any]] = [
         "b_secid": "240210", "b_secname": "24国开10", "b_myield": 2.2900, "b_cprice": 100.85,
         "b_remark_sub": "配置长端政金债", "s_sq": "SQ320682202611100003", "s_dealdate": "2026-11-10",
         "s_prinamt": 10000.0, "s_myield": 2.1100, "s_cprice": 102.70, "s_remark_sub": "止盈兑现",
-        "trader": "秦晗", "capital_gain": 1850000.0,
+        "trader": "交易员乙", "capital_gain": 1850000.0,
     },
 ]
 
 
 class TICMRepository:
-    """只读 MySQL 仓库（支持 MOCK_MODE 离线演示）。"""
+    """只读 MySQL 仓库（支持按需动态读取环境变量与 MOCK_MODE 离线演示）。"""
 
     def __init__(self) -> None:
-        self.mock_mode = _parse_bool(os.getenv("MOCK_MODE"), True)
-        self.profile = (os.getenv("TICM_PROFILE") or "rugao").strip().lower()
-        self.env_name = (os.getenv("NEW_TICM_ENV") or "prod").strip().lower()
-        if self.env_name not in ("prod", "test"):
-            self.env_name = "prod"
-        self.max_rows = max(1, min(500, int(os.getenv("TICM_MAX_ROWS") or "100")))
-        self.timeout = max(5, int(os.getenv("TICM_TIMEOUT_SECONDS") or "30"))
-        self.host = (os.getenv("TICM_DB_HOST") or "").strip()
-        self.port = int(os.getenv("TICM_DB_PORT") or "3306")
-        self.db_name = (os.getenv("TICM_DB_NAME") or "ticm_helper").strip()
-        self.user = (os.getenv("TICM_DB_USER") or "").strip()
-        self.password = os.getenv("TICM_DB_PASSWORD") or ""
         self._engine: Any = None
+        self._engine_sig: tuple[Any, ...] | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def mock_mode(self) -> bool:
+        return _parse_bool(os.getenv("MOCK_MODE"), False)
+
+    @property
+    def profile(self) -> str:
+        return (os.getenv("TICM_PROFILE") or "rugao").strip().lower()
+
+    @property
+    def env_name(self) -> str:
+        val = (os.getenv("NEW_TICM_ENV") or "prod").strip().lower()
+        return val if val in ("prod", "test") else "prod"
+
+    @property
+    def max_rows(self) -> int:
+        try:
+            return max(1, min(500, int(os.getenv("TICM_MAX_ROWS") or "100")))
+        except ValueError:
+            return 100
+
+    @property
+    def timeout(self) -> int:
+        try:
+            return max(5, int(os.getenv("TICM_TIMEOUT_SECONDS") or "30"))
+        except ValueError:
+            return 30
+
+    @property
+    def host(self) -> str:
+        return (os.getenv("TICM_DB_HOST") or "").strip()
+
+    @property
+    def port(self) -> int:
+        try:
+            return int(os.getenv("TICM_DB_PORT") or "3306")
+        except ValueError:
+            return 3306
+
+    @property
+    def db_name(self) -> str:
+        return (os.getenv("TICM_DB_NAME") or "ticm_helper").strip()
+
+    @property
+    def user(self) -> str:
+        return (os.getenv("TICM_DB_USER") or "").strip()
+
+    @property
+    def password(self) -> str:
+        return os.getenv("TICM_DB_PASSWORD") or ""
+
+    @property
+    def trader_list(self) -> list[str]:
+        raw = (os.getenv("TICM_TRADER_LIST") or "").strip()
+        if not raw:
+            return []
+        return [x.strip() for x in raw.split(",") if x.strip()]
 
     @property
     def db_configured(self) -> bool:
@@ -169,23 +217,34 @@ class TICMRepository:
             raise PermissionError("当前 TICM_PROFILE=generic（跨行通用模式），已禁用本行 MySQL 固化口径工具，请改用 ticm_live_* 工具。")
 
     def _get_engine(self):
-        if self._engine is not None:
-            return self._engine
         if not HAS_SA:
             raise RuntimeError("运行环境缺少 sqlalchemy 依赖，无法连接 MySQL")
-        if not self.db_configured:
-            raise RuntimeError("缺少 MySQL 只读配置（TICM_DB_HOST / TICM_DB_USER / TICM_DB_NAME）")
-        user_enc = quote_plus(self.user)
-        pwd_enc = quote_plus(self.password)
-        url = f"mysql+pymysql://{user_enc}:{pwd_enc}@{self.host}:{self.port}/{self.db_name}?charset=utf8mb4"
-        self._engine = create_engine(
-            url,
-            pool_pre_ping=True,
-            pool_size=3,
-            max_overflow=2,
-            connect_args={"connect_timeout": self.timeout, "read_timeout": self.timeout},
+        host, port, db_name, user, password, timeout = (
+            self.host, self.port, self.db_name, self.user, self.password, self.timeout
         )
-        return self._engine
+        if not (host and user and db_name):
+            raise RuntimeError("缺少 MySQL 只读配置（TICM_DB_HOST / TICM_DB_USER / TICM_DB_NAME）")
+        sig = (host, port, db_name, user, password, timeout)
+        with self._lock:
+            if self._engine is not None and self._engine_sig == sig:
+                return self._engine
+            if self._engine is not None:
+                try:
+                    self._engine.dispose()
+                except Exception:
+                    pass
+            user_enc = quote_plus(user)
+            pwd_enc = quote_plus(password)
+            url = f"mysql+pymysql://{user_enc}:{pwd_enc}@{host}:{port}/{db_name}?charset=utf8mb4"
+            self._engine = create_engine(
+                url,
+                pool_pre_ping=True,
+                pool_size=3,
+                max_overflow=2,
+                connect_args={"connect_timeout": timeout, "read_timeout": timeout},
+            )
+            self._engine_sig = sig
+            return self._engine
 
     def _fetchall(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         engine = self._get_engine()
@@ -774,6 +833,11 @@ class TICMRepository:
 
         if view_l == "summary":
             rows = self._fetchall(SQL_TRADE_LEDGER_SUMMARY, {"year_start": year_start, "etl_dt": target_dt})
+            configured_traders = self.trader_list
+            if configured_traders:
+                order_idx = {name.replace(" ", ""): idx for idx, name in enumerate(configured_traders)}
+                rows = [r for r in rows if str(r.get("姓名") or "").replace(" ", "") in order_idx]
+                rows.sort(key=lambda r: order_idx.get(str(r.get("姓名") or "").replace(" ", ""), 999))
             if trader:
                 t_clean = trader.replace(" ", "").strip()
                 rows = [r for r in rows if str(r.get("姓名") or "").replace(" ", "") == t_clean]

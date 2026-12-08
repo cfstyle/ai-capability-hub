@@ -25,7 +25,7 @@ class TestRuyichaCore(unittest.TestCase):
     def test_manifest_valid_ach_schema(self) -> None:
         manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["service_id"], "ruyicha")
-        self.assertEqual(manifest["version"], "1.1.1")
+        self.assertEqual(manifest["version"], "1.1.2")
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")
@@ -205,6 +205,57 @@ class TestRuyichaCore(unittest.TestCase):
         # links 带上关系中文标签
         self.assertTrue(any(lk["value"] == "投资 60%" for lk in series["links"]))
         self.assertTrue(any(lk["value"] == "疑似同电话" for lk in series["links"]))
+
+    def test_v112_security_and_edge_hardening(self) -> None:
+        import client as ruyicha_client
+
+        # 1. URL 日志脱敏，不泄露 RGAPI_APP_ID
+        redacted = ruyicha_client._redact_url_for_log("http://10.0.0.1:8000/rgapi/gateway/secret_app_123/002001?foo=bar")
+        self.assertNotIn("secret_app_123", redacted)
+        self.assertEqual(redacted, "http://10.0.0.1:8000/rgapi/gateway/***/002001")
+
+        # 2. _detect_retry_code 仅匹配状态码字段，不误匹配普通业务文本；失败响应不入缓存
+        self.assertIsNone(ruyicha_client.RuyichaClient._detect_retry_code({"flag": True, "remark": "工单号622000140"}))
+        self.assertEqual(
+            ruyicha_client.RuyichaClient._detect_retry_code({"Service": {"Service_Header": {"service_response": {"code": "622000140"}}}}),
+            "622000140",
+        )
+        self.assertFalse(ruyicha_client.RuyichaClient._is_cacheable_response({"flag": True, "code": "500"}))
+        self.assertFalse(ruyicha_client.RuyichaClient._is_cacheable_response({"flag": True, "code": "622000140"}))
+        self.assertTrue(ruyicha_client.RuyichaClient._is_cacheable_response({"flag": True, "code": "0000", "status": "存续"}))
+
+        # 3. mask_person_name=True 时脱敏 shareholders/managers/beneficial_owners 中的自然人姓名，放行企业名
+        cleaned = dlp.sanitize_output(
+            {
+                "shareholders": [{"name": "张三"}, {"name": "南通投资有限公司"}],
+                "managers": [{"name": "欧阳明"}],
+                "beneficial_owners": [{"name": "李四"}],
+            },
+            mask_person_name=True,
+        )
+        self.assertEqual(cleaned["shareholders"][0]["name"], "张*")
+        self.assertEqual(cleaned["shareholders"][1]["name"], "南通投资有限公司")
+        self.assertEqual(cleaned["managers"][0]["name"], "欧**")
+        self.assertEqual(cleaned["beneficial_owners"][0]["name"], "李*")
+
+        # 4. 结构化 segments 支持职务含括号而不丢边
+        tdata = {
+            "nodes": [
+                {"id": "1", "type": "1", "innode": "true", "properties": {"name": "甲公司", "creditcode": "91320000A"}},
+                {"id": "2", "type": "2", "properties": {"name": "张伟"}},
+                {"id": "3", "type": "1", "properties": {"name": "乙(集团)公司", "creditcode": "91320000B"}},
+            ],
+            "edges": [
+                {"source": "1", "target": "2", "type": "2", "properties": {"position_desc": "董事(兼总经理)"}},
+                {"source": "2", "target": "3", "type": "1", "properties": {"conprop": "0.8"}},
+            ],
+        }
+        summary = graph.build_genealogy_summary("甲公司", tdata, root_credit_code="91320000A")
+        self.assertTrue(summary["enterprise_paths"][0]["segments"])
+        opt = graph.build_echarts_graph_option("甲公司", summary, layer=2)
+        link_vals = {lk["value"] for lk in opt["series"][0]["links"]}
+        self.assertIn("任职:董事(兼总经理)", link_vals)
+        self.assertIn("投资 80.0%", link_vals)
 
 
 if __name__ == "__main__":

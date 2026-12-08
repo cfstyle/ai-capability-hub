@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-星环 DAAS 口径血缘与只读查询共享引擎 (daas-query v2.1.0)
+星环 DAAS 口径血缘与只读查询共享引擎 (daas-query v2.1.1)
 架构模式：共享引擎 (engine.py) + 策略规则 (policy.py + rules/*.json) + 极薄入口 (server.py)；
 通过 httpx.AsyncClient(trust_env=False) 转发至 sp-manager-backend 的 8 个内部只读 MCP 桥接接口。
 协议: FastMCP + streamable-http, GET /healthz
@@ -43,7 +43,7 @@ from policy import (
     resolve_user_context,
 )
 
-SERVICE_VERSION = "2.1.0"
+SERVICE_VERSION = "2.1.1"
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8000"))
 MCP_SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "daas-query")

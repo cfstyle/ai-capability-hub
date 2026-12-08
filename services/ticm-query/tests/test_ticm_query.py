@@ -31,7 +31,7 @@ class TestTicmQueryCore(unittest.TestCase):
     def test_manifest_ach_schema_and_secrets(self) -> None:
         manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["service_id"], "ticm-query")
-        self.assertEqual(manifest["version"], "1.0.0")
+        self.assertEqual(manifest["version"], "1.1.0")
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")
@@ -43,7 +43,17 @@ class TestTicmQueryCore(unittest.TestCase):
             self.assertFalse(tool["requires_confirmation"])
 
         env_by_key = {item["key"]: item for item in manifest["env_schema"]}
+        self.assertEqual(env_by_key["MOCK_MODE"]["default"], "false")
+        self.assertEqual(env_by_key["TICM_PROFILE"]["type"], "select")
+        self.assertEqual(env_by_key["TICM_PROFILE"]["options"], ["rugao", "generic"])
+        self.assertEqual(env_by_key["NEW_TICM_ENV"]["type"], "select")
+        self.assertEqual(env_by_key["NEW_TICM_ENV"]["options"], ["prod", "test"])
+        self.assertEqual(env_by_key["NEW_TICM_VERIFY_SSL"]["type"], "boolean")
+        self.assertEqual(env_by_key["NEW_TICM_VERIFY_SSL"]["default"], "true")
+        for num_key in ("TICM_DB_PORT", "TICM_TIMEOUT_SECONDS", "TICM_MAX_LIVE_DAYS", "TICM_MAX_ROWS"):
+            self.assertEqual(env_by_key[num_key]["type"], "number")
         for secret_key in ("TICM_DB_PASSWORD", "NEW_TICM_PASSWORD", "NEW_TICM_SIGN_KEY"):
+            self.assertEqual(env_by_key[secret_key]["type"], "password")
             self.assertTrue(env_by_key[secret_key]["secret"], f"{secret_key} must be secret=true")
 
     def test_sm3_standard_vector_and_dual_layer_sign(self) -> None:
@@ -159,6 +169,52 @@ class TestTicmQueryCore(unittest.TestCase):
         self.assertEqual(payload["page"]["pageSize"], 25)
         self.assertEqual(payload["page"]["sort"], "ID")
         self.assertEqual(payload["page"]["direction"], "asc")
+
+    def test_dynamic_env_and_fetch_max_rows_early_stop(self) -> None:
+        # 1. MOCK_MODE 默认回退 False 且支持运行期动态切换
+        os.environ.pop("MOCK_MODE", None)
+        repo = db.TICMRepository()
+        self.assertFalse(repo.mock_mode)
+        os.environ["MOCK_MODE"] = "true"
+        self.assertTrue(repo.mock_mode)
+
+        # 2. build_envelope 同时包含 ok 与 success
+        env_ok = calibers.build_envelope(source="test_src", rows=[{"a": 1}])
+        self.assertTrue(env_ok["ok"])
+        self.assertTrue(env_ok["success"])
+
+        # 3. SQL_TRADE_LEDGER_SUMMARY 不再硬编码真实员工姓名
+        self.assertNotIn("蒋真", calibers.SQL_TRADE_LEDGER_SUMMARY)
+        self.assertNotIn("秦晗", calibers.SQL_TRADE_LEDGER_SUMMARY)
+
+        # 4. fetch_module 传入 max_rows 时拉满足够页数即提前停止，不拉满剩余页
+        os.environ["NEW_TICM_ORG_IDS"] = "320682001"
+        os.environ["NEW_TICM_VERIFY_SSL"] = "false"
+        client = ticm_live.LiveTICMClient()
+        self.assertFalse(client.verify_ssl)
+        calls: list[int] = []
+
+        def fake_send(_method: str, _path: str, **kwargs):
+            pno = kwargs["payload"]["page"]["pageNo"]
+            calls.append(pno)
+            return {
+                "code": "000",
+                "data": {
+                    "total": 10,
+                    "list": [{"bondCode": f"B{pno}_{i}"} for i in range(3)],
+                },
+            }
+
+        client._send_with_reauth = fake_send  # type: ignore[method-assign]
+        rows, meta = client.fetch_module(
+            "bond_invest",
+            start_date="2026-11-12",
+            end_date="2026-11-12",
+            max_rows=5,
+        )
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(calls, [1, 2])
+        self.assertTrue(meta["truncated"])
 
 
 if __name__ == "__main__":

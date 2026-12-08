@@ -152,8 +152,17 @@ def build_genealogy_summary(
                 cursor = prev_id
         chain.reverse()
         seg = [chain[0][0]]
-        for node_name, rel in chain[1:]:
-            seg.append(f"-({rel})-{node_name}")
+        segments: list[dict[str, str]] = []
+        for idx_node, (node_name, rel) in enumerate(chain[1:], start=1):
+            rel_text = rel or "关联"
+            seg.append(f"-({rel_text})-{node_name}")
+            segments.append(
+                {
+                    "source": chain[idx_node - 1][0],
+                    "relation": rel_text,
+                    "target": node_name,
+                }
+            )
 
         props = meta.get("properties") if isinstance(meta.get("properties"), dict) else {}
         paths.append(
@@ -163,6 +172,7 @@ def build_genealogy_summary(
                 "ent_status": props.get("entstatus") or meta.get("entstatus"),
                 "hops": depth_map[nid],
                 "path": "".join(seg),
+                "segments": segments,
             }
         )
 
@@ -269,26 +279,39 @@ def build_echarts_graph_option(
     for item in sorted_paths:
         if len(nodes_map) >= safe_max:
             break
-        path_str = str(item.get("path") or "").strip()
-        if not path_str:
+        raw_segments = item.get("segments")
+        triples: list[tuple[str, str, str]] = []
+        if isinstance(raw_segments, list) and raw_segments:
+            for seg_item in raw_segments:
+                if not isinstance(seg_item, dict):
+                    continue
+                s_name = str(seg_item.get("source") or "").strip()
+                r_label = str(seg_item.get("relation") or "关联").strip() or "关联"
+                t_name = str(seg_item.get("target") or "").strip()
+                if s_name and t_name:
+                    triples.append((s_name, r_label, t_name))
+        else:
+            path_str = str(item.get("path") or "").strip()
+            if path_str:
+                parts = _PATH_SEGMENT_RE.split(path_str)
+                if len(parts) >= 3 and len(parts) % 2 == 1:
+                    for idx in range(1, len(parts), 2):
+                        s_name = parts[idx - 1].strip()
+                        r_label = parts[idx].strip() or "关联"
+                        t_name = parts[idx + 1].strip()
+                        if s_name and t_name:
+                            triples.append((s_name, r_label, t_name))
+
+        if not triples:
             continue
-        parts = _PATH_SEGMENT_RE.split(path_str)
-        if len(parts) < 3 or len(parts) % 2 == 0:
-            continue
-        start_name = parts[0].strip() or root_display
+        start_name = triples[0][0] or root_display
         if start_name not in nodes_map and not _ensure_node(start_name, 0 if start_name == root_display else 1, 0):
             continue
 
-        for idx in range(1, len(parts), 2):
-            rel_label = parts[idx].strip() or "关联"
-            src_name = parts[idx - 1].strip()
-            dst_name = parts[idx + 1].strip()
-            if not src_name or not dst_name:
-                continue
+        for hop_depth, (src_name, rel_label, dst_name) in enumerate(triples, start=1):
             if src_name not in nodes_map:
                 break
             cat_idx = _classify_relation_category(rel_label)
-            hop_depth = (idx + 1) // 2
             if not _ensure_node(dst_name, cat_idx, hop_depth):
                 break
             edge_key = (src_name, dst_name, rel_label)

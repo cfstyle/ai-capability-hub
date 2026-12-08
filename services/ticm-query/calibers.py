@@ -171,7 +171,7 @@ WITH querysets AS (
 
 SQL_TRADE_LEDGER_SUMMARY = SQL_TRADE_LEDGER_CTE + """
 SELECT
-    uu.display_name AS 人员,
+    uu.username AS 人员,
     uu.username AS 姓名,
     COALESCE(aa.buy_count, 0) AS 买入笔数,
     COALESCE(aa.buy_amt, 0) AS 买入金额_万元,
@@ -182,12 +182,13 @@ SELECT
     COALESCE(cc.position_wan, 0) AS 持仓_万元,
     (COALESCE(bb.capital_gain, 0) + COALESCE(cc.floating_profit, 0)) AS 合计_元
 FROM (
-    SELECT 1 AS id, '蒋真' AS username, '蒋  真' AS display_name
-    UNION ALL SELECT 2, '冯慧敏', '冯慧敏'
-    UNION ALL SELECT 3, '王沐均', '王沐均'
-    UNION ALL SELECT 4, '秦晗', '秦  晗'
-    UNION ALL SELECT 5, '陈萌萌', '陈萌萌'
-    UNION ALL SELECT 6, '王灵云', '王灵云'
+    SELECT DISTINCT trader AS username
+    FROM querysets
+    WHERE trader IS NOT NULL AND trader <> ''
+    UNION
+    SELECT DISTINCT `人员` AS username
+    FROM report_inv_his
+    WHERE etl_dt = :etl_dt AND `人员` IS NOT NULL AND `人员` <> ''
 ) uu
 LEFT JOIN (
     SELECT trader, COUNT(1) AS buy_count, SUM(b_prinamt) AS buy_amt
@@ -211,7 +212,7 @@ LEFT JOIN (
     WHERE etl_dt = :etl_dt
     GROUP BY `人员`
 ) cc ON uu.username = cc.trader
-ORDER BY uu.id
+ORDER BY 合计_元 DESC, uu.username ASC
 """
 
 
@@ -256,6 +257,7 @@ def build_envelope(
 ) -> dict[str, Any]:
     """统一响应信封：元信息与汇总永远置于 rows 明细之前，防上下文截断丢结论。"""
     payload: dict[str, Any] = {
+        "ok": success,
         "success": success,
         "source": source,
     }
