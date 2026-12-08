@@ -1,9 +1,9 @@
 {
   "service_id": "policy-query",
   "name": "全行制度与职责查询",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "信息科技部",
-  "description": "面向合规管理部及全行各部门/支行的内部制度、岗位职责、红线禁止事项与外规引用只读查询服务。支持数据库（MySQL/GoldenDB/SQLite）与批量 JSON/ZIP 归档双引擎直读，内置全行 59 组标准部门别名归一化，提供制度检索、部门职责清单、定期交付物督办、跨部门定责溯源与外规影响面评估。",
+  "description": "面向合规管理部及全行各部门/支行的内部制度、岗位职责、红线禁止事项、外规引用与制度原文条款只读查询服务（极薄 HTTP 代理对接 smart-extraction 只读桥接接口）。",
   "entrypoint": "server.py",
   "transport": "streamable-http",
   "health_check": "/healthz",
@@ -12,108 +12,110 @@
   },
   "env_schema": [
     {
-      "key": "MOCK_MODE",
-      "label": "启用离线演示模式",
-      "type": "boolean",
-      "required": false,
-      "secret": false,
-      "default": "true",
-      "description": "true 时使用内置脱敏制度样例运行；生产上线请设为 false 并配置 POLICY_DATA_DIR 或 POLICY_DATABASE_URL。"
-    },
-    {
-      "key": "POLICY_SOURCE_MODE",
-      "label": "数据源模式 (auto / files / db)",
+      "key": "SMART_EXTRACTION_BASE_URL",
+      "label": "smart-extraction 后端地址",
       "type": "string",
       "required": false,
       "secret": false,
-      "default": "auto",
-      "description": "files=直接读取 POLICY_DATA_DIR 下的制度 ZIP/JSON 产物（零入库门槛）；db=直连只读数据库；auto=优先读库、无库或空库自动回退 files。"
+      "default": "http://127.0.0.1:8000",
+      "placeholder": "http://10.x.x.x:8000",
+      "description": "smart-extraction 后端根地址（不含尾部斜杠），请求时自动拼接接口前缀。"
     },
     {
-      "key": "POLICY_DATA_DIR",
-      "label": "制度 ZIP/JSON 数据目录",
+      "key": "SMART_EXTRACTION_API_PREFIX",
+      "label": "MCP 桥接路径前缀",
       "type": "string",
       "required": false,
       "secret": false,
-      "default": "/app/data/policy-data",
-      "description": "存放批量导出 ZIP 包（如 共307份...zip）或原始提取 .json 的只读目录路径（自动跳过 *-import.json）。"
+      "default": "/api/mcp/policy",
+      "placeholder": "/api/mcp/policy",
+      "description": "smart-extraction 挂载制度只读桥接路由的前缀路径，默认 /api/mcp/policy。"
     },
     {
-      "key": "POLICY_DATABASE_URL",
-      "label": "只读数据库连接串（可选）",
-      "type": "string",
+      "key": "SMART_EXTRACTION_API_KEY",
+      "label": "内部桥接通信密钥",
+      "type": "password",
       "required": false,
       "secret": true,
       "default": "",
-      "description": "可选 SQLAlchemy 只读连接串（如 mysql+pymysql://ro_user:pwd@host:3306/smart_extraction?charset=utf8mb4 或 sqlite:///path/smart_extraction.db）。"
+      "placeholder": "须与 smart-extraction 内部接口密钥保持一致",
+      "description": "调用 smart-extraction /api/mcp/policy/* 的 X-Internal-Api-Key 密钥。"
     },
     {
-      "key": "POLICY_MAX_ROWS",
-      "label": "单次明细返回条数上限",
-      "type": "string",
+      "key": "SMART_EXTRACTION_TIMEOUT_SECONDS",
+      "label": "请求超时时间（秒）",
+      "type": "number",
       "required": false,
       "secret": false,
-      "default": "50",
-      "description": "保护上下文长度的单次返回条数硬上限（1~100，默认 50）。"
+      "default": "25",
+      "description": "单次调用 smart-extraction 桥接接口的 HTTP 超时上限（秒）。"
     },
     {
-      "key": "POLICY_CACHE_TTL_SECONDS",
-      "label": "索引缓存刷新周期（秒）",
-      "type": "string",
+      "key": "MOCK_MODE",
+      "label": "启用模拟演示模式",
+      "type": "boolean",
       "required": false,
       "secret": false,
-      "default": "600",
-      "description": "内存倒排索引自动刷新间隔（默认 600 秒）；替换 ZIP/更新库后到期自动生效。"
+      "default": "false",
+      "description": "开启后返回内置脱敏制度样例，便于离线联调；生产环境请保持 false。"
     }
   ],
   "tools": [
     {
       "name": "search_policies",
-      "description": "按关键词、发文文号、归属/涉及部门检索全行制度清单，返回制度名称、文号、发布日期及职责/禁止/外规条数统计。",
+      "description": "按关键词、发文文号或归属/涉及部门检索全行制度清单，返回制度名称、文号、发布日期与条款条数统计。",
       "risk_level": "L1",
       "requires_confirmation": false,
       "requires_credentials": false
     },
     {
       "name": "get_policy_detail",
-      "description": "查看单份制度的元数据、涉及部门汇总及明细条款（支持按职责/禁止/外规与高/中/低风险级别筛选，含条款位置与原文证据）。",
+      "description": "查看单份制度的元数据、涉及部门分布及明细条款（含条款位置与原文核心证据）。",
       "risk_level": "L1",
       "requires_confirmation": false,
       "requires_credentials": false
     },
     {
       "name": "query_department_duties",
-      "description": "按部门名称（自动走全行 59 组标准部门别名归一化）查询该部门的合规职责与红线禁止清单，支持牵头/配合/独立与风险级别筛选及共性主体展开。",
+      "description": "按部门名称（自动走全行标准部门别名归一化）查询合规职责与红线禁止清单。",
       "risk_level": "L1",
       "requires_confirmation": false,
       "requires_credentials": false
     },
     {
       "name": "query_periodic_deliverables",
-      "description": "按周期（月度/季度/半年度/年度/定期）与部门检索制度中规定的定期动作与报送/评估/检查/演练交付物清单（基于原文正则召回并附出处）。",
+      "description": "按周期（月度/季度/半年度/年度/定期）与部门检索制度中规定的定期动作与交付物督办清单。",
       "risk_level": "L1",
       "requires_confirmation": false,
       "requires_credentials": false
     },
     {
       "name": "find_duty_owner",
-      "description": "输入具体业务或合规工作事项关键词，跨全行制度反查牵头部门、配合部门、独立履职主体、禁止红线及依据条款原文，用于跨部门定责。",
+      "description": "输入具体业务或合规工作事项关键词，跨全行制度语义反查牵头部门、配合部门、独立履职主体、禁止红线及依据条款原文。",
       "risk_level": "L1",
       "requires_confirmation": false,
       "requires_credentials": false
     },
     {
       "name": "query_external_regulations",
-      "description": "输入外部监管规则、上级制度或本行内规名称关键词，反查本行哪些内部制度引用了该规则及具体条款，用于监管新规落地影响面评估。",
+      "description": "输入外部监管规则、上级制度或本行内规名称关键词，反查本行受影响的内部制度清单与具体引用条款。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "read_policy_fulltext",
+      "description": "查阅制度 Word 完整章节原文、审批额度表与实施细则，支持按关键词或条款位置定位裁剪返回。",
       "risk_level": "L1",
       "requires_confirmation": false,
       "requires_credentials": false
     }
   ],
   "usage_examples": [
-    "查一下信息科技部在全行制度里有哪些高风险红线禁止事项和牵头职责",
-    "把运营管理部每季度、每年必须完成的定期报送和检查动作列个督办清单",
-    "反宣币收缴和上缴分别由哪些岗位负责？依据哪份制度的哪一条？",
-    "《商业银行信息科技风险管理指引》被本行哪些内部制度引用了？"
+    "查一下信息科技部在全行制度中承担哪些核心职责和红线禁止事项",
+    "查一下全行有哪些季度或年度定期报送和评估督办要求",
+    "帮我反查一下“信息科技外包风险评估”这件事由哪个部门牵头、哪些部门配合",
+    "《商业银行信息科技风险管理指引》这部外规被本行哪些内部制度引用了",
+    "帮我调出《信息科技风险管理办法》中关于应急演练或审批额度的完整原文细则"
   ]
 }

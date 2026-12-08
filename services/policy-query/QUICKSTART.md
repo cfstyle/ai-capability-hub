@@ -1,24 +1,24 @@
-# 快速接入指南（ACH 合并与上线）
+# 全行制度与职责查询（policy-query）快速上手
 
-## 1. 合并到 `ai-capability-hub`
-1. 解压压缩包至 `ai-capability-hub/services/policy-query/`。
-2. 在 `ai-capability-hub/services/builtin-services.json` 追加登记：
-   ```json
-   {"service_id": "policy-query", "enabled": true, "category": "合规制度", "owner": "信息科技部"}
-   ```
-3. 运行离线单元测试：
-   ```bash
-   python3 -m unittest discover -s services/policy-query/tests -v
-   ```
-4. 执行 `bash scripts/export-offline.sh code` 同步上内网（零新增 Docker 镜像依赖）。
+## 1. 一句话能做什么
+面向合规管理与全行各条线日常办公，一句话检索全行内部制度、查询部门合规职责与红线禁止事项、梳理定期交付物督办清单、跨部门语义反查牵头定责、评估外规引用影响面，并直接调阅制度原文条款与审批额度细则。
 
-## 2. 内网最快上线步骤（无需先灌库）
-1. 在内网 ACH 宿主机创建目录并放入制度结果 ZIP 包（支持多份 ZIP 或散落 `.json`）：
-   ```bash
-   mkdir -p /home/projects/ai-capability-hub/data/policy-data
-   cp 你的制度结果包.zip /home/projects/ai-capability-hub/data/policy-data/
-   ```
-2. 在管理后台进入 `policy-query` 配置页：
-   - 将 `MOCK_MODE` 设为 `false`；
-   - `POLICY_SOURCE_MODE` 保持 `auto`（或 `files`），`POLICY_DATA_DIR` 保持 `/app/data/policy-data`；
-   - 保存重启后，检查 `/healthz` 返回的 `policy_count` 与 `record_count` 即可验收。
+## 2. 使用前准备
+- 本能力为 **L1 受控权限**，首次使用请在能力门户或工作台点击「申请启用」，审批通过后即可使用。
+- 全行制度库与接口凭据均由平台统一托管，个人无需配置任何账号密码。
+
+## 3. 这样问 AI 就能用
+> 查一下信息科技部在全行制度中承担哪些核心职责和红线禁止事项
+
+> 查一下全行有哪些季度或年度定期报送和评估督办要求
+
+> 帮我反查一下“信息科技外包风险评估”这件事由哪个部门牵头、哪些部门配合
+
+> 《商业银行信息科技风险管理指引》这部外规被本行哪些内部制度引用了
+
+> 帮我调出《信息科技风险管理办法》中关于应急演练或审批额度的完整原文细则
+
+## 4. 注意事项
+- **部门简称自动识别**：提问时可直接说「科技部」「合规部」等常用简称，系统会自动对齐到全行标准部门名称。
+- **定期交付物核对**：AI 会列出制度原文中的周期要求（如月度、季度、年度），涉及具体报送节点时请结合原文中的精确截止日期确认。
+- **以制度原文为准**：涉及重大合规判断、审批权限或额度认定，请结合调取的制度原文条款及正式发文库进一步核实。

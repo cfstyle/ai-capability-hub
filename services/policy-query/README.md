@@ -1,10 +1,22 @@
 # 全行制度与职责查询 MCP（`policy-query`）
 
-面向合规管理部及全行各部门/支行的内部制度、岗位职责、红线禁止事项与外规引用只读查询服务，遵循 `ai-capability-hub`（ACH）标准插件规范，零新增外部 Docker 依赖。
+极薄 HTTP 代理架构的制度与职责只读查询服务，通过 `httpx.AsyncClient(trust_env=False)` 统一转发至 `smart-extraction` 的 `/api/mcp/policy/*` 内部只读桥接接口（零本地数据库与 ZIP 解压依赖）。
 
-## 核心特点
-- **双源即插即用（`files` + `db`）**：
-  - **文件直读（推荐最快上线）**：把 `smart-extraction` 批量跑出的 ZIP 归档包（如 `共 307 份 · 完成 292 · 失败 15.zip` 或后续 600+ 份全量包）直接放进 `POLICY_DATA_DIR`（如 `/home/projects/ai-capability-hub/data/policy-data/`，对应容器内 `/app/data/policy-data`），启动毫秒级构建内存索引，无需等待写库脚本。
-  - **数据库直读**：配置 `POLICY_DATABASE_URL`（MySQL / GoldenDB / SQLite 只读账号），自动优先读取终审确认快照（`confirmed`）并兼容批量入库草稿（`completed`）。
-- **全行 59 组标准部门归一化**：内置 `standard_departments.txt` 全量映射及口语简称（如 `合规管理部`→`法律合规部`、`普惠金融部`→`业务管理部`、`科技部`→`信息科技部`），支持展开共性泛指主体（`全行各部室/各支行`、`营业网点`）。
-- **合规三维度全覆盖**：同时支持 `职责`、`禁止（红线）`、`外规引用`（可按监管外规反查受影响的本行内规）与定期交付物正则召回。
+## 环境变量配置
+在 ACH 管理后台服务配置抽屉中维护以下 5 项：
+- `SMART_EXTRACTION_BASE_URL`：`smart-extraction` 后端根地址（默认 `http://127.0.0.1:8000`）。
+- `SMART_EXTRACTION_API_PREFIX`：桥接路由前缀（默认 `/api/mcp/policy`）。
+- `SMART_EXTRACTION_API_KEY`：内部通信密钥（请求头 `X-Internal-Api-Key`），生产必填。
+- `SMART_EXTRACTION_TIMEOUT_SECONDS`：单次 HTTP 请求超时秒数（默认 `25`）。
+- `MOCK_MODE`：离线演示开关（默认 `false`）。
+
+## 健康检查验收
+启动服务后访问 `GET /healthz`，正常返回：
+- `version`: `"2.0.0"`
+- `mode`: `"proxy"`（或 `"mock"`）
+- `bridge_configured`: `true`（以及下游 `overview` 摘要）
+
+## 单元测试
+```bash
+python3 -m pytest services/policy-query/tests -v
+```
