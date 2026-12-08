@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-星环 DAAS 口径血缘与只读查询共享引擎 (daas-query v2.2.1)
+星环 DAAS 口径血缘与只读查询共享引擎 (daas-query v2.3.0)
 架构模式：共享引擎 (engine.py) + 策略规则 (policy.py + rules/*.json) + 极薄入口 (server.py)；
 通过 httpx.AsyncClient(trust_env=False) 转发至 sp-manager-backend 的 9 个内部只读 MCP 桥接接口。
 协议: FastMCP + streamable-http, GET /healthz
@@ -43,7 +43,8 @@ from policy import (
     resolve_user_context,
 )
 
-SERVICE_VERSION = "2.2.1"
+SERVICE_VERSION = "2.3.0"
+MCP_SERVICE_VERSION = os.getenv("MCP_SERVICE_VERSION", "").strip() or SERVICE_VERSION
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8000"))
 MCP_SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "daas-query")
@@ -647,7 +648,7 @@ async def healthz(_request: Request) -> JSONResponse:
         content={
             "status": "ok",
             "service": MCP_SERVICE_NAME,
-            "version": SERVICE_VERSION,
+            "version": os.getenv("MCP_SERVICE_VERSION", "").strip() or SERVICE_VERSION,
             "mode": "mock" if settings["mock_mode"] else "proxy",
             "bridge_configured": bool(settings["base_url"] and settings["api_key"]),
             "api_prefix": settings["api_prefix"],
@@ -1224,7 +1225,7 @@ async def execute_readonly_query(
     for meta_key in ("datasource", "max_rows_applied", "execution_ms"):
         if meta_key in res and meta_key not in ordered:
             ordered[meta_key] = res[meta_key]
-    if policy.audience_mode in {"executive", "branch"} and policy.presentation_rule:
+    if policy.audience_mode in {"executive", "branch", "hr"} and policy.presentation_rule:
         ordered["_presentation_rule"] = policy.presentation_rule
     ordered["rows"] = masked_rows
     for extra_key, extra_val in res.items():

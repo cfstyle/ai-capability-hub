@@ -1,7 +1,7 @@
 {
   "service_id": "daas-query",
   "name": "星环 DAAS 口径血缘与只读查询",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "面向行内星环数仓的统一智能查数与口径血缘服务（纯 Python 轻量转发至 sp-manager 内部只读桥接接口）。整合黄金 SQL 经验库检索、存储过程口径检索、上下游血缘追踪、版本变更归因诊断及受控星环只读 SQL 查询，输出标准 rows 可直接衔接 echarts-viz 生成分析图表。",
   "entrypoint": "server.py",
   "transport": "streamable-http",
@@ -62,8 +62,8 @@
       "required": false,
       "secret": false,
       "default": "tech",
-      "options": ["tech", "executive", "branch"],
-      "description": "按受众加载 rules/<mode>.json 预设基线：tech（科技研发默认，300行上限）、executive（高管简报，80行上限并屏蔽明细表）、branch（支行看板，50行上限并屏蔽明细表）。"
+      "options": ["tech", "executive", "branch", "hr"],
+      "description": "按受众加载 rules/<mode>.json 预设基线：tech（科技研发默认，300行上限）、executive（高管简报，80行上限并屏蔽明细表）、branch（支行看板，50行上限并屏蔽明细表）、hr（HR 绩效考核，150行上限，限定 bcas E_/C_/D_ 层并保留薪酬姓名同时强制脱敏证件号/手机号/银行卡）。"
     },
     {
       "key": "DAAS_MASK_ENABLED",

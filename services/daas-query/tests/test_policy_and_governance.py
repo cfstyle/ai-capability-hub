@@ -442,3 +442,98 @@ def test_customer_name_corporate_passthrough_and_personal_masking(monkeypatch: p
     masked_corp, cols_corp = policy.desensitize_rows(corp_only_rows, p)
     assert masked_corp == corp_only_rows
     assert cols_corp == []
+
+
+def test_hr_mode_table_allow_and_deny_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "hr")
+    monkeypatch.delenv("DAAS_ALLOW_TABLE_PATTERNS", raising=False)
+    monkeypatch.delenv("DAAS_DENY_TABLE_PATTERNS", raising=False)
+    p = policy.load_policy()
+
+    assert p.audience_mode == "hr"
+    assert p.max_rows_cap == 150
+    assert p.mask_enabled is True
+    assert p.allow_table_patterns == ("^bcas\\.[cde]_",)
+
+    assert policy.is_table_allowed("bcas.E_KPI_SUMMARY", p)
+    assert policy.is_table_allowed("bcas.C_PERF_RESULT", p)
+    assert policy.is_table_allowed("bcas.D_BRANCH_SCORE", p)
+
+    assert not policy.is_table_allowed("bcas.A_RAW_DATA", p)
+    assert not policy.is_table_allowed("bcas.B_STAGE_TMP", p)
+    assert not policy.is_table_allowed("rlzy.T_HIST_EMP", p)
+    assert not policy.is_table_allowed("ods.xxx", p)
+
+
+def test_hr_mode_desensitize_preserves_salary_name_but_masks_pii(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "hr")
+    monkeypatch.setenv("DAAS_MASK_ENABLED", "true")
+    p = policy.load_policy()
+
+    rows = [
+        {
+            "real_name": "李四",
+            "salary": 18500.0,
+            "bonus": 6200.5,
+            "id_card": "32068219900101123X",
+            "mobile": "13812345678",
+            "bank_card": "6222021001123456789",
+            "remark": "联系电话13987654321，身份证320682199202024567",
+        }
+    ]
+    masked, cols = policy.desensitize_rows(rows, p)
+    assert masked[0]["real_name"] == "李四"
+    assert masked[0]["salary"] == 18500.0
+    assert masked[0]["bonus"] == 6200.5
+    assert masked[0]["id_card"] == "320682********123X"
+    assert masked[0]["mobile"] == "138****5678"
+    assert masked[0]["bank_card"] == "622202*********6789"
+    assert "139****4321" in masked[0]["remark"]
+    assert "320682********4567" in masked[0]["remark"]
+    assert set(cols) == {"id_card", "mobile", "bank_card", "remark"}
+
+
+def test_hr_mode_allow_table_patterns_env_hot_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "hr")
+    monkeypatch.setenv("DAAS_ALLOW_TABLE_PATTERNS", r"^bcas\.[cde]_,^rlzy\.")
+    p = policy.load_policy()
+
+    assert policy.is_table_allowed("bcas.E_KPI_SUMMARY", p)
+    assert policy.is_table_allowed("rlzy.T_HIST_EMP", p)
+    assert not policy.is_table_allowed("bcas.A_RAW_DATA", p)
+    assert not policy.is_table_allowed("ods.core_emp", p)
+
+
+def test_hr_mode_presentation_rule_and_daas_hr_thin_shell() -> None:
+    import os
+    import subprocess
+
+    daas_hr_dir = SERVICE_DIR.parent / "daas-hr"
+    assert (daas_hr_dir / "server.py").is_file()
+
+    script = (
+        "import asyncio, json, runpy, sys\n"
+        f"sys.path.insert(0, {str(daas_hr_dir)!r})\n"
+        "ns = runpy.run_path('server.py', run_name='daas_hr_test')\n"
+        "import engine, policy\n"
+        "p = policy.load_policy()\n"
+        "resp = asyncio.run(engine.healthz(None))\n"
+        "payload = json.loads(resp.body.decode('utf-8'))\n"
+        "ruled = policy.apply_presentation_policy({'ok': True, 'rows': []}, p)\n"
+        "print(json.dumps({'policy_mode': p.audience_mode, 'healthz': payload, 'has_rule': '_presentation_rule' in ruled}))\n"
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k not in {"MCP_SERVICE_NAME", "MCP_SERVICE_VERSION", "DAAS_AUDIENCE_MODE"}}
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(daas_hr_dir),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["policy_mode"] == "hr"
+    assert result["healthz"]["service"] == "daas-hr"
+    assert result["healthz"]["version"] == "1.0.0"
+    assert result["healthz"]["audience_mode"] == "hr"
+    assert result["has_rule"] is True

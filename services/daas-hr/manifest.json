@@ -1,0 +1,210 @@
+{
+  "service_id": "daas-hr",
+  "name": "HR 绩效考核数据分析",
+  "version": "1.0.0",
+  "description": "面向人力资源部（党委组织部）的星环 bcas 绩效考核数据只读分析与口径查询服务。内置绩效分层治理策略（优先查询 E_ 报表层及 C_/D_ 跑批汇总表，屏蔽 A_/B_ ODS 底表，保留绩效金额与员工姓名同时强制脱敏身份证/手机号/银行卡），支持直接衔接 echarts-viz 生成绩效分析图表。",
+  "entrypoint": "server.py",
+  "transport": "streamable-http",
+  "health_check": "/healthz",
+  "env_schema": [
+    {
+      "key": "SP_MANAGER_BASE_URL",
+      "label": "sp-manager 后端地址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "http://127.0.0.1:8000",
+      "placeholder": "http://10.0.0.20:8000",
+      "description": "sp-manager-backend 的内网根地址（不含尾部斜杠），请求时自动拼接接口前缀。"
+    },
+    {
+      "key": "SP_MANAGER_API_PREFIX",
+      "label": "MCP 桥接路径前缀",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "/api/mcp",
+      "placeholder": "/api/mcp",
+      "description": "sp-manager 挂载 MCP 桥接路由的前缀路径，默认 /api/mcp（实际请求 /api/mcp/sp/* 与 /api/mcp/daas/*）。"
+    },
+    {
+      "key": "SP_MANAGER_API_KEY",
+      "label": "机机共享密钥 (API Key)",
+      "type": "password",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "placeholder": "与 sp-manager 后端 MCP_BRIDGE_API_KEY 保持一致",
+      "description": "通过 X-Internal-Api-Key 请求头发送至 sp-manager 进行鉴权（加密落库，严禁明文外泄）。"
+    },
+    {
+      "key": "SP_MANAGER_TIMEOUT_SECONDS",
+      "label": "下游请求超时时间（秒）",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "35",
+      "description": "调用 sp-manager 内部接口的 HTTP 超时时间，建议略大于后端 DAAS 查询超时阈值。"
+    },
+    {
+      "key": "MOCK_MODE",
+      "label": "启用内置模拟演示模式",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "开启后不访问外部 sp-manager，直接返回本地模拟的口径、血缘、Diff 及数仓结果，便于快速联调图表闭环。"
+    },
+    {
+      "key": "DAAS_AUDIENCE_MODE",
+      "label": "受众治理模式",
+      "type": "select",
+      "required": false,
+      "secret": false,
+      "default": "hr",
+      "options": ["hr", "tech", "executive", "branch"],
+      "description": "默认使用 hr（HR 绩效考核，150行上限，限定 bcas E_/C_/D_ 层并保留薪酬姓名同时强制脱敏证件号/手机号/银行卡）。"
+    },
+    {
+      "key": "DAAS_MASK_ENABLED",
+      "label": "启用内存自动脱敏",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "true",
+      "description": "开启后对 describe_table 样例与 execute_readonly_query 结果集执行列名关键词与内容正则双自动脱敏。"
+    },
+    {
+      "key": "DAAS_MAX_ROWS_CAP",
+      "label": "单次查询最大行数封顶",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "留空则按受众预设（hr=150 / tech=300 / executive=80 / branch=50）",
+      "description": "覆盖预设模式的行数上限（范围 1~500），未传 max_rows 时默认按此上限执行并强制封顶。"
+    },
+    {
+      "key": "DAAS_ALLOWED_DATASOURCES",
+      "label": "允许访问的数据源白名单",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "daas_prod,bcas",
+      "description": "逗号分隔的数据源别名白名单；留空表示不做额外白名单限制。"
+    },
+    {
+      "key": "DAAS_DENY_TABLE_PATTERNS",
+      "label": "追加禁查表名正则",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "^tmp_,_bak$",
+      "description": "逗号分隔的表名黑名单正则表达式，与 hr 预设基线黑名单做并集叠加，不会覆盖默认黑名单。"
+    },
+    {
+      "key": "DAAS_ALLOW_TABLE_PATTERNS",
+      "label": "允许访问的表名白名单正则",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "留空默认 ^bcas\\.[cde]_（如需放行少量 rlzy 写入表可填 ^bcas\\.[cde]_,^rlzy\\.）",
+      "description": "逗号分隔的表名白名单正则表达式；留空时使用 hr.json 预设白名单 ^bcas\\.[cde]_，非空时以环境变量热覆盖。"
+    },
+    {
+      "key": "DAAS_MASK_EXTRA_COLUMNS",
+      "label": "追加脱敏列名关键词",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "home_addr,emergency_contact",
+      "description": "逗号分隔的额外敏感列名关键词，与当前受众生效脱敏列名列表做并集叠加。"
+    },
+    {
+      "key": "DAAS_USER_CONTEXT_URL",
+      "label": "用户上下文解析接口地址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "http://10.0.0.20:8000/api/internal/user-context",
+      "description": "可选的用户机构/部门上下文解析 HTTP 接口（带 5 分钟内存 TTL 缓存与降级兜底）；留空则仅使用工号。"
+    }
+  ],
+  "tools": [
+    {
+      "name": "search_golden_sql",
+      "description": "查数前优先检索已验证的 bcas 绩效考核黄金 SQL 经验库与帆软报表口径，自动透传 hr 受众模式。命中高相关模板可直接基于 E_/C_/D_ 分层表微调条件执行。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "search_sp_catalog",
+      "description": "按绩效指标名、考核维度或跑批表名检索 bcas 存储过程口径库，返回统计口径白话说明与 E_/C_/D_ 产出跑批表，建议查数前优先调用。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "trace_sp_lineage",
+      "description": "基于血缘图谱追踪 bcas 绩效 E_/C_/D_ 报表表或存储过程的上下游依赖关系（支持 1~3 跳深度），可辅助理解 A_/B_ 与 rlzy 上游口径来源。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "get_sp_detail",
+      "description": "获取指定 bcas 绩效存储过程的详细信息，包括最新版本号、AI 绩效口径说明、审计摘要、直接读写表及截断保护后的源码。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "diagnose_sp_changes",
+      "description": "排查指定绩效报表表或存储过程（及其上游血缘链路）在近 N 天内的代码版本变更、精确 Unified Diff 与口径改动白话归因。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "list_datasources",
+      "description": "列出当前已启用且允许查询的星环 DAAS 数据源别名、默认库与业务说明（不含敏感连接串）。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "list_tables",
+      "description": "列出符合 hr 分层治理策略的 bcas 库 E_ 报表层及 C_/D_ 跑批汇总表（自动屏蔽 A_/B_ 底表与 ods/dwd 明细表），支持关键字过滤。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "describe_table",
+      "description": "查看 bcas E_/C_/D_ 绩效表的字段名、数据类型、注释、脱敏列标记及脱敏样例数据（保留绩效金额与姓名，强制脱敏证件号/手机号/银行卡）。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "execute_readonly_query",
+      "description": "在受控 bcas 绩效 E_/C_/D_ 分层表上执行单条只读 SQL（仅限 SELECT/WITH/SHOW/DESC/EXPLAIN），自动执行表级拦截、PII 正则脱敏与 HR 绩效呈现规范注入，返回标准 columns 与 rows（可直接传给 echarts-viz 画图）。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    }
+  ],
+  "usage_examples": [
+    "帮我查一下 bcas 绩效考核中各支行季度考核得分和绩效总额的统计口径",
+    "查询最近一期各条线或各机构绩效得分排名，并生成对比柱状图",
+    "追踪 bcas.E_ 绩效汇总报表表的上游血缘，看看考核指标是如何汇总计算的",
+    "最近 15 天员工季度绩效考核相关的存储过程有没有改动？帮我分析规则变化",
+    "汇总各部门本月绩效奖金发放情况，并按机构做趋势对比分析"
+  ]
+}

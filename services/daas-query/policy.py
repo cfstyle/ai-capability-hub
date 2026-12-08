@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-daas-query 治理策略与脱敏引擎 (v2.1.1)
+daas-query 治理策略与脱敏引擎 (v2.3.0)
 纯 Python 实现（零新增第三方依赖），提供：
-- 受众规则预设加载与环境变量热覆盖 (tech / executive / branch)
+- 受众规则预设加载与环境变量热覆盖 (tech / executive / branch / hr)
 - UserContext 用户上下文预留解析钩子（5 分钟 TTL 缓存 + 优雅降级）
 - 数据源白名单、表名黑白名单、SQL 静态表名提取与防死循环拒绝响应
 - 血缘/目录受限表提前标注（保留完整源码与血缘节点）
@@ -26,7 +26,7 @@ import httpx
 logger = logging.getLogger("daas-query.policy")
 
 RULES_DIR = Path(__file__).resolve().parent / "rules"
-VALID_AUDIENCE_MODES = ("tech", "executive", "branch")
+VALID_AUDIENCE_MODES = ("tech", "executive", "branch", "hr")
 _USER_CONTEXT_TTL_SECONDS = 300.0
 
 DEFAULT_SENSITIVE_COLUMNS: tuple[str, ...] = (
@@ -204,13 +204,16 @@ class DaasPolicy:
     deny_table_patterns: tuple[str, ...] = ()
     allow_table_patterns: tuple[str, ...] = ()
     mask_extra_columns: tuple[str, ...] = ()
+    mask_exclude_columns: tuple[str, ...] = ()
     presentation_rule: str = ""
     row_scope_policy: dict[str, Any] = field(default_factory=lambda: {"enabled": False, "org_column": ""})
 
     @property
     def effective_mask_columns(self) -> tuple[str, ...]:
+        excluded = {col.strip().lower() for col in self.mask_exclude_columns if col.strip()}
+        base = [col for col in DEFAULT_SENSITIVE_COLUMNS if col.lower() not in excluded]
         return _dedupe_preserve_order(
-            list(DEFAULT_SENSITIVE_COLUMNS) + [col.lower() for col in self.mask_extra_columns]
+            base + [col.lower() for col in self.mask_extra_columns]
         )
 
 
@@ -290,8 +293,15 @@ def load_policy(rules_dir: Path | None = None) -> DaasPolicy:
     env_deny = _split_csv_env("DAAS_DENY_TABLE_PATTERNS")
     deny_table_patterns = _dedupe_preserve_order(preset_deny + env_deny)
 
-    allow_table_patterns = _dedupe_preserve_order(_split_csv_env("DAAS_ALLOW_TABLE_PATTERNS"))
+    preset_allow = [str(p).strip() for p in preset.get("allow_table_patterns", []) if str(p).strip()]
+    env_allow = _split_csv_env("DAAS_ALLOW_TABLE_PATTERNS")
+    allow_table_patterns = _dedupe_preserve_order(env_allow if env_allow else preset_allow)
+
     mask_extra_columns = _dedupe_preserve_order([c.lower() for c in _split_csv_env("DAAS_MASK_EXTRA_COLUMNS")])
+    preset_mask_exclude = [
+        str(c).strip().lower() for c in preset.get("mask_exclude_columns", []) if str(c).strip()
+    ]
+    mask_exclude_columns = _dedupe_preserve_order(preset_mask_exclude)
 
     presentation_rule = str(preset.get("presentation_rule") or "").strip()
     row_scope = preset.get("row_scope_policy")
@@ -306,6 +316,7 @@ def load_policy(rules_dir: Path | None = None) -> DaasPolicy:
         deny_table_patterns=deny_table_patterns,
         allow_table_patterns=allow_table_patterns,
         mask_extra_columns=mask_extra_columns,
+        mask_exclude_columns=mask_exclude_columns,
         presentation_rule=presentation_rule,
         row_scope_policy=dict(row_scope),
     )
@@ -828,10 +839,10 @@ def is_explore_sql(sql: str) -> bool:
 
 
 def apply_presentation_policy(payload: dict[str, Any], policy: DaasPolicy) -> dict[str, Any]:
-    """在 executive / branch 模式下于顶层注入 _presentation_rule；tech 模式不注入。"""
+    """在 executive / branch / hr 模式下于顶层注入 _presentation_rule；tech 模式不注入。"""
     if not isinstance(payload, dict) or payload.get("ok") is False:
         return payload
-    if policy.audience_mode in {"executive", "branch"} and policy.presentation_rule:
+    if policy.audience_mode in {"executive", "branch", "hr"} and policy.presentation_rule:
         result = dict(payload)
         result["_presentation_rule"] = policy.presentation_rule
         return result

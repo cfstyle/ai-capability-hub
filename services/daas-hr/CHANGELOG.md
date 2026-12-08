@@ -1,0 +1,8 @@
+# 变更日志 (daas-hr)
+
+## v1.0.0 (2026-12-08)
+
+- **初始发布（一核多壳架构）**：基于 `services/daas-query`（v2.3.0）共享引擎衍生面向人力资源部（党委组织部）的独立 MCP 服务 `daas-hr`，`server.py` 极薄入口默认注入 `MCP_SERVICE_NAME=daas-hr`、`MCP_SERVICE_VERSION=1.0.0` 与 `DAAS_AUDIENCE_MODE=hr`。
+- **HR 绩效分层治理**：默认限定查询 `bcas` 库 `E_` 报表层及 `C_`/`D_` 跑批汇总表（`^bcas\.[cde]_`），屏蔽 `A_`/`B_` 底表与 `ods_`/`dwd_` 明细表，单次查询上限 `150` 行。
+- **薪酬放行与 PII 强制兜底**：在绩效分析场景放行 `salary`、`wage`、`bonus`、`real_name` 等列以便开展考核分析，同时通过内容正则强制脱敏 18 位身份证号、11 位手机号与 16~19 位银行卡号。
+- **9 个 L1 只读工具与图表联动**：复用 `search_golden_sql`、`search_sp_catalog`、`trace_sp_lineage`、`get_sp_detail`、`diagnose_sp_changes`、`list_datasources`、`list_tables`、`describe_table`、`execute_readonly_query`，可直接衔接 `echarts-viz` 生成绩效对比与趋势图表。

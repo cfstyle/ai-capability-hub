@@ -1,0 +1,34 @@
+{
+  "audience_mode": "hr",
+  "mask_enabled": true,
+  "max_rows_cap": 150,
+  "allow_table_patterns": [
+    "^bcas\\.[cde]_"
+  ],
+  "deny_table_patterns": [
+    "^bcas\\.[ab]_",
+    "^a_",
+    "^b_",
+    "^ods_",
+    "^ods\\.",
+    "^dwd_",
+    "^dwd\\.",
+    "^tmp_",
+    "_bak$"
+  ],
+  "mask_exclude_columns": [
+    "salary",
+    "wage",
+    "bonus",
+    "real_name",
+    "cust_name",
+    "customername",
+    "khxm",
+    "khmc"
+  ],
+  "presentation_rule": "HR 绩效数据分析规范：1. 查数优先选用 bcas 库的 E_ 报表层表，其次选用 C_/D_ 跑批汇总表，严禁查询 A_/B_ 底表及 rlzy 历史读取底表（仅可参考其血缘与存储过程口径理解绩效规则）；2. 结论先行，用绩效考核与人力管理业务语言解读结果，严禁输出 SQL、物理表名、英文字段名或存储过程源码；3. 涉及跨机构/条线绩效对比或趋势分析时优先调用 echarts-viz 生成图表；4. 回答末尾必须附带提示：“数据来源于 bcas 绩效考核系统 T-1 跑批，涉及薪酬绩效信息仅限授权范围内部使用，严禁外传”。",
+  "row_scope_policy": {
+    "enabled": false,
+    "org_column": ""
+  }
+}

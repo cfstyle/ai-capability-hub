@@ -1,5 +1,12 @@
 # 变更日志 (daas-query)
 
+## v2.3.0 (2026-12-08)
+
+- **新增 HR 绩效受众模式 (`hr`)**：`VALID_AUDIENCE_MODES` 扩展为 `("tech", "executive", "branch", "hr")`，新增受众基线 `rules/hr.json`（`max_rows_cap=150`，默认白名单 `^bcas\.[cde]_`，拦截 `^bcas\.[ab]_` / `^a_` / `^b_` / `^ods_` / `^dwd_` 等底层明细表）。
+- **策略引擎增强 (`policy.py`)**：`DaasPolicy` 新增 `mask_exclude_columns` 字段，`effective_mask_columns` 支持从 `DEFAULT_SENSITIVE_COLUMNS` 剔除受众放行列（如 HR 模式保留 `salary`、`wage`、`bonus`、`real_name` 等），同时 `_mask_content_patterns` 内容正则兜底继续强制脱敏 18 位身份证号、11 位手机号与 16~19 位银行卡号；`load_policy()` 支持从 `rules/<mode>.json` 读取默认 `allow_table_patterns`（可被 `DAAS_ALLOW_TABLE_PATTERNS` 环境变量热覆盖）与 `mask_exclude_columns`。
+- **呈现规范与薄壳版本支持 (`engine.py`)**：`apply_presentation_policy` 与 `execute_readonly_query` 的 `_presentation_rule` 注入范围扩展至 `{"executive", "branch", "hr"}`；`SERVICE_VERSION` 升至 `2.3.0`，`/healthz` 支持通过 `MCP_SERVICE_VERSION` 环境变量覆盖返回版本号，`search_golden_sql` 自动透传 `audience_mode`。
+- **清单对齐 (`manifest.json`)**：版本升至 `2.3.0`，`DAAS_AUDIENCE_MODE` 选项补充 `"hr"`。
+
 ## v2.2.1 (2026-12-08)
 
 - **黄金 SQL 数据源白名单二次过滤**：`search_golden_sql`（含 `MOCK_MODE` 与真实转发）在配置 `DAAS_ALLOWED_DATASOURCES` 时，对返回 `items[*]` 中带非空 `datasource` 字段的记录执行 `is_datasource_allowed` 二次过滤并同步更新 `count`，防止未传 `datasource` 时透出非白名单模板。
