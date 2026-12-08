@@ -6,6 +6,7 @@
     {"service_id": "daas-query", "enabled": true, "category": "数据分析", "owner": "信息科技部"},
     {"service_id": "rgone-portal", "enabled": true, "category": "社区协作", "owner": "信息科技部"},
     {"service_id": "ruyicha", "enabled": true, "category": "企业尽调", "owner": "信息科技部"},
-    {"service_id": "ticm-query", "enabled": true, "category": "金融市场", "owner": "信息科技部"}
+    {"service_id": "ticm-query", "enabled": true, "category": "金融市场", "owner": "信息科技部"},
+    {"service_id": "policy-query", "enabled": true, "category": "合规制度", "owner": "信息科技部"}
   ]
 }
