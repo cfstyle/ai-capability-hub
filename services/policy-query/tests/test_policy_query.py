@@ -26,8 +26,8 @@ class _DummyContext:
 def test_manifest_v2_schema_and_env_controls() -> None:
     manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["service_id"] == "policy-query"
-    assert manifest["version"] == "2.0.0"
-    assert server.SERVICE_VERSION == "2.0.0"
+    assert manifest["version"] == "2.0.1"
+    assert server.SERVICE_VERSION == "2.0.1"
     assert manifest["credential_schema"] == {"enabled": False}
 
     tool_names = [t["name"] for t in manifest["tools"]]
@@ -83,7 +83,7 @@ def test_mock_mode_all_seven_tools_and_healthz(monkeypatch: pytest.MonkeyPatch) 
     hz_resp = asyncio.run(server.healthz(None))  # type: ignore[arg-type]
     assert hz_resp.status_code == 200
     hz = json.loads(hz_resp.body.decode("utf-8"))
-    assert hz["version"] == "2.0.0"
+    assert hz["version"] == "2.0.1"
     assert hz["mode"] == "mock"
     assert hz["bridge_configured"] is False
     assert hz["overview"]["ok"] is True
@@ -141,7 +141,7 @@ def test_proxy_forwarding_all_tools_headers_and_healthz(monkeypatch: pytest.Monk
 
     hz_resp = asyncio.run(server.healthz(None))  # type: ignore[arg-type]
     hz = json.loads(hz_resp.body.decode("utf-8"))
-    assert hz["version"] == "2.0.0"
+    assert hz["version"] == "2.0.1"
     assert hz["mode"] == "proxy"
     assert hz["bridge_configured"] is True
     assert hz["overview"]["policy_count"] == 307
@@ -183,3 +183,16 @@ def test_missing_key_and_error_mappings(monkeypatch: pytest.MonkeyPatch) -> None
     timeout_res = asyncio.run(server.read_policy_fulltext(policy_key="P-1"))
     assert timeout_res["ok"] is False
     assert timeout_res["error_code"] == "DOWNSTREAM_UNAVAILABLE"
+
+    # 3. read_policy_fulltext max_chars 夹紧至 100~8000，防止传入过大值触发 422
+    seen_max_chars: list[str] = []
+
+    def _cap_handler(req: httpx.Request) -> httpx.Response:
+        seen_max_chars.append(req.url.params["max_chars"])
+        return httpx.Response(200, json={"ok": True, "content": "ok"})
+
+    monkeypatch.setattr(server, "_CUSTOM_HTTP_TRANSPORT", httpx.MockTransport(_cap_handler))
+    r_hi = asyncio.run(server.read_policy_fulltext(policy_key="P-1", max_chars=25000))
+    r_lo = asyncio.run(server.read_policy_fulltext(policy_key="P-1", max_chars=10))
+    assert r_hi["ok"] is True and r_lo["ok"] is True
+    assert seen_max_chars == ["8000", "100"]

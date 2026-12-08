@@ -38,7 +38,7 @@ def test_healthz_and_mock_mode_all_8_tools(monkeypatch: pytest.MonkeyPatch) -> N
     assert resp.status_code == 200
     body = json.loads(resp.body.decode("utf-8"))
     assert body["status"] == "ok"
-    assert body["version"] == "2.2.0"
+    assert body["version"] == "2.2.1"
     assert body["mode"] == "mock"
 
     r0 = asyncio.run(server.search_golden_sql("存贷款余额", datasource="demo_daas", limit=5))
@@ -236,3 +236,50 @@ def test_search_golden_sql_forwarding_clamping_and_graceful_degradation(
     assert res_down["ok"] is True
     assert res_down["degraded"] is True
     assert res_down["items"] == []
+
+
+def test_search_golden_sql_datasource_whitelist_and_tables_used_annotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MOCK_MODE", "false")
+    monkeypatch.setenv("SP_MANAGER_BASE_URL", "http://sp-manager.internal:8000")
+    monkeypatch.setenv("SP_MANAGER_API_KEY", "secret-key")
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "executive")
+    monkeypatch.setenv("DAAS_ALLOWED_DATASOURCES", "daas_prod")
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "count": 3,
+                "items": [
+                    {
+                        "title": "白名单汇总模板",
+                        "datasource": "daas_prod",
+                        "tables_used": ["dw_mart.rpt_branch_deposit_loan"],
+                    },
+                    {
+                        "title": "非白名单数据源模板",
+                        "datasource": "secret_hr_db",
+                        "tables_used": ["hr.hr_salary"],
+                    },
+                    {
+                        "title": "含受限明细表的模板",
+                        "datasource": "",
+                        "tables_used": ["ods.ods_cust_detail"],
+                    },
+                ],
+            },
+        )
+
+    monkeypatch.setattr(server, "_CUSTOM_HTTP_TRANSPORT", httpx.MockTransport(handler))
+    res = asyncio.run(server.search_golden_sql("存款"))
+    assert res["ok"] is True
+    # 过滤掉非白名单 datasource=secret_hr_db 的条目，保留 daas_prod 与空 datasource 条目
+    assert res["count"] == 2
+    titles = [item["title"] for item in res["items"]]
+    assert titles == ["白名单汇总模板", "含受限明细表的模板"]
+    # 校验 tables_used 被 annotate_restricted_tables 扫描并提前打标
+    assert "ods.ods_cust_detail" in res.get("restricted_tables", [])
+    assert "policy_hint" in res

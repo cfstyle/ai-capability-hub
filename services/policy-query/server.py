@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-全行制度与职责查询 MCP 服务 (policy-query v2.0.0)
+全行制度与职责查询 MCP 服务 (policy-query v2.0.1)
 极薄 HTTP 代理架构：通过 httpx.AsyncClient(trust_env=False) 转发至 smart-extraction
 的 /api/mcp/policy/* 内部只读桥接接口。
 协议: FastMCP + streamable-http, GET /healthz
@@ -28,7 +28,7 @@ except ModuleNotFoundError as exc:
         from fastmcp import Context, FastMCP
 
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "policy-query")
-SERVICE_VERSION = "2.0.0"
+SERVICE_VERSION = "2.0.1"
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -531,7 +531,7 @@ async def read_policy_fulltext(
         "policy_key": policy_key.strip(),
         "keyword": keyword,
         "location": location,
-        "max_chars": _parse_int(max_chars, 6000, 200, 30000),
+        "max_chars": _parse_int(max_chars, 6000, 100, 8000),
     }
     if _get_settings()["mock_mode"]:
         return _mock_response("fulltext", params)

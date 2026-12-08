@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-星环 DAAS 口径血缘与只读查询共享引擎 (daas-query v2.2.0)
+星环 DAAS 口径血缘与只读查询共享引擎 (daas-query v2.2.1)
 架构模式：共享引擎 (engine.py) + 策略规则 (policy.py + rules/*.json) + 极薄入口 (server.py)；
 通过 httpx.AsyncClient(trust_env=False) 转发至 sp-manager-backend 的 9 个内部只读 MCP 桥接接口。
 协议: FastMCP + streamable-http, GET /healthz
@@ -43,7 +43,7 @@ from policy import (
     resolve_user_context,
 )
 
-SERVICE_VERSION = "2.2.0"
+SERVICE_VERSION = "2.2.1"
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8000"))
 MCP_SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "daas-query")
@@ -658,6 +658,25 @@ async def healthz(_request: Request) -> JSONResponse:
     )
 
 
+def _filter_golden_sql_items_by_datasource(payload: dict[str, Any], policy: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not getattr(policy, "allowed_datasources", ()):
+        return payload
+    items = payload.get("items")
+    if not isinstance(items, list):
+        return payload
+    filtered: list[Any] = []
+    for item in items:
+        if isinstance(item, dict):
+            ds = str(item.get("datasource") or "").strip()
+            if ds and not is_datasource_allowed(ds, policy):
+                continue
+        filtered.append(item)
+    out = dict(payload)
+    out["items"] = filtered
+    out["count"] = len(filtered)
+    return out
+
+
 @mcp.tool()
 async def search_golden_sql(
     query: str,
@@ -685,7 +704,8 @@ async def search_golden_sql(
 
     if _get_settings()["mock_mode"]:
         res = _mock_search_golden_sql(clean_q, clean_ds, policy.audience_mode, safe_limit)
-        return apply_presentation_policy(res, policy)
+        res = _filter_golden_sql_items_by_datasource(res, policy)
+        return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
 
     res = await _call_sp_manager(
         "GET",
@@ -720,6 +740,7 @@ async def search_golden_sql(
             return apply_presentation_policy(degraded, policy)
         return res
 
+    res = _filter_golden_sql_items_by_datasource(res, policy)
     return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
 
 
@@ -761,6 +782,7 @@ async def search_sp_catalog(
     if res.get("ok") is False:
         return res
     policy = load_policy()
+    res = _filter_golden_sql_items_by_datasource(res, policy)
     return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
 
 
@@ -805,6 +827,7 @@ async def trace_sp_lineage(
     if res.get("ok") is False:
         return res
     policy = load_policy()
+    res = _filter_golden_sql_items_by_datasource(res, policy)
     return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
 
 
@@ -846,6 +869,7 @@ async def get_sp_detail(
     if res.get("ok") is False:
         return res
     policy = load_policy()
+    res = _filter_golden_sql_items_by_datasource(res, policy)
     return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
 
 
@@ -890,6 +914,7 @@ async def diagnose_sp_changes(
     if res.get("ok") is False:
         return res
     policy = load_policy()
+    res = _filter_golden_sql_items_by_datasource(res, policy)
     return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
 
 

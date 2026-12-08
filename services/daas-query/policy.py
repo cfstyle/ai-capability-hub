@@ -601,7 +601,7 @@ def _collect_candidate_tables_from_payload(payload: dict[str, Any]) -> list[str]
                     if ref and ref.lower() not in procedure_ids:
                         candidates.append(ref)
 
-    for key in ("read_tables", "write_tables", "tables"):
+    for key in ("read_tables", "write_tables", "tables", "tables_used"):
         val = payload.get(key)
         if isinstance(val, list):
             for item in val:
@@ -615,7 +615,7 @@ def _collect_candidate_tables_from_payload(payload: dict[str, Any]) -> list[str]
         for item in items:
             if not isinstance(item, dict):
                 continue
-            for key in ("read_tables", "write_tables"):
+            for key in ("read_tables", "write_tables", "tables_used"):
                 sub = item.get(key)
                 if isinstance(sub, list):
                     for tbl in sub:

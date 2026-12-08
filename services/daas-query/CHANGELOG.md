@@ -1,5 +1,11 @@
 # 变更日志 (daas-query)
 
+## v2.2.1 (2026-12-08)
+
+- **黄金 SQL 数据源白名单二次过滤**：`search_golden_sql`（含 `MOCK_MODE` 与真实转发）在配置 `DAAS_ALLOWED_DATASOURCES` 时，对返回 `items[*]` 中带非空 `datasource` 字段的记录执行 `is_datasource_allowed` 二次过滤并同步更新 `count`，防止未传 `datasource` 时透出非白名单模板。
+- **黄金 SQL 受限表打标**：`_collect_candidate_tables_from_payload` 补充扫描顶层及 `items[*].tables_used`，使 `annotate_restricted_tables` 覆盖黄金 SQL 返回的受限表。
+- **文档与版本对齐**：移除 `QUICKSTART.md` 标题中的硬编码旧版本号，统一 `manifest.json` 与 `engine.py` 版本为 `2.2.1`。
+
 ## v2.2.0 (2026-12-08)
 
 - **接入黄金 SQL 经验库检索闭环**：新增第 9 个 L1 只读工具 `search_golden_sql(query, datasource="", limit=5)`，自动读取当前生效受众模式 `policy.audience_mode`（`tech` / `executive` / `branch`），透传调用 `sp-manager` 的 `GET /golden-sqls/search/`（参数 `q`、`datasource`、`audience_mode`、`limit` 夹紧至 `1~10`）。

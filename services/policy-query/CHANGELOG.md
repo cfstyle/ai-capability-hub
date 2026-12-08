@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.0.1 (2026-12-08)
+- **对齐全文检索字符上限**：`read_policy_fulltext` 的 `max_chars` 夹紧范围调整为 `100~8000`（`_parse_int(max_chars, 6000, 100, 8000)`），与 `smart-extraction` `/api/mcp/policy/fulltext` 的 `le=8000` 校验严格一致，避免模型传入更大值触发 422 报错。
+- **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `2.0.1`。
+
 ## v2.0.0 (2026-12-07)
 - **极薄 HTTP 代理重构**：移除本地 `store.py` 与 `departments.py`（不再直连数据库或解压制度 ZIP），精简 `requirements.txt` 为仅含基础运行时与 `httpx`；所有查询统一通过 `httpx.AsyncClient(trust_env=False)` 转发至 `smart-extraction` 的 `/api/mcp/policy/*` 只读桥接接口，携带 `X-Internal-Api-Key` 与透传 `X-Hub-User-Id`。
 - **新增制度原文查阅能力**：新增 `read_policy_fulltext` 工具（对接 `GET /api/mcp/policy/fulltext`），`find_duty_owner` 补充 `use_semantic` 语义定责开关。

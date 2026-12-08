@@ -1,7 +1,7 @@
 {
   "service_id": "policy-query",
   "name": "全行制度与职责查询",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "信息科技部",
   "description": "面向合规管理部及全行各部门/支行的内部制度、岗位职责、红线禁止事项、外规引用与制度原文条款只读查询服务（极薄 HTTP 代理对接 smart-extraction 只读桥接接口）。",
   "entrypoint": "server.py",
