@@ -1,5 +1,11 @@
 # 变更日志 (daas-query)
 
+## v2.2.0 (2026-12-08)
+
+- **接入黄金 SQL 经验库检索闭环**：新增第 9 个 L1 只读工具 `search_golden_sql(query, datasource="", limit=5)`，自动读取当前生效受众模式 `policy.audience_mode`（`tech` / `executive` / `branch`），透传调用 `sp-manager` 的 `GET /golden-sqls/search/`（参数 `q`、`datasource`、`audience_mode`、`limit` 夹紧至 `1~10`）。
+- **工具引导与反哺体验优化**：在工具 docstring 与 `manifest.json` 明确引导大模型查数前优先检索历史问数沉淀与帆软报表黄金模板，减少盲目多轮探查。
+- **离线演示与向下兼容降级**：补齐 `MOCK_MODE` 下的黄金 SQL 离线样例（含 `title`、`sql_template`、`tables_used`、`caliber_notes`、`source_type`、`table_layer`）；当旧版 `sp-manager` 返回 `404`（`NOT_FOUND`）或不可用（`DOWNSTREAM_UNAVAILABLE`）时，自动优雅降级返回空列表并提示继续使用原有口径/查数链路，不阻断正常业务。
+
 ## v2.1.1 (2026-12-07)
 
 - **客户名称列对私打码、对公原样放行**：`DEFAULT_SENSITIVE_COLUMNS` 补充 `customername`、`khmc`、`acct_name`、`acctname`；在 `_mask_by_column_keyword` 中新增对公机构特征词与尾部括号尾号剥离判定，对公主体原样保留，个人姓名（含少数民族间隔点 `·`）精准打码为「姓 + `*`」。

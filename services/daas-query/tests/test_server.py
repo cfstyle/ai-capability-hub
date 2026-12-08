@@ -38,8 +38,14 @@ def test_healthz_and_mock_mode_all_8_tools(monkeypatch: pytest.MonkeyPatch) -> N
     assert resp.status_code == 200
     body = json.loads(resp.body.decode("utf-8"))
     assert body["status"] == "ok"
-    assert body["version"] == "2.1.1"
+    assert body["version"] == "2.2.0"
     assert body["mode"] == "mock"
+
+    r0 = asyncio.run(server.search_golden_sql("存贷款余额", datasource="demo_daas", limit=5))
+    assert r0["ok"] is True and r0["count"] >= 1
+    first_gold = r0["items"][0]
+    for field in ("title", "sql_template", "tables_used", "caliber_notes", "source_type", "table_layer"):
+        assert field in first_gold
 
     r1 = asyncio.run(server.search_sp_catalog("存贷款"))
     assert r1["ok"] is True and r1["count"] >= 1
@@ -158,3 +164,75 @@ def test_missing_api_key_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SP_MANAGER_API_KEY", "")
     res = asyncio.run(server.list_datasources())
     assert res["ok"] is False and res["error_code"] == "INVALID_CREDENTIALS"
+
+
+def test_search_golden_sql_forwarding_clamping_and_graceful_degradation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MOCK_MODE", "false")
+    monkeypatch.setenv("SP_MANAGER_BASE_URL", "http://sp-manager.internal:8000")
+    monkeypatch.setenv("SP_MANAGER_API_PREFIX", "/api/mcp")
+    monkeypatch.setenv("SP_MANAGER_API_KEY", "secret-bridge-key")
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "executive")
+
+    captured_requests: list[httpx.Request] = []
+
+    def handler_ok(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "count": 1,
+                "items": [
+                    {
+                        "title": "支行存贷款日报",
+                        "sql_template": "SELECT org_name, dep_bal_yi FROM dw_mart.rpt_branch_deposit_loan",
+                        "tables_used": ["dw_mart.rpt_branch_deposit_loan"],
+                        "caliber_notes": "剔除同业往来",
+                        "source_type": "ask_data_archive",
+                        "table_layer": "rpt",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(server, "_CUSTOM_HTTP_TRANSPORT", httpx.MockTransport(handler_ok))
+    ctx = _DummyContext({"X-Hub-User-Id": "emp_0099"})
+
+    res = asyncio.run(
+        server.search_golden_sql("支行存款", datasource="daas_prod", limit=50, ctx=ctx)  # type: ignore[arg-type]
+    )
+    assert res["ok"] is True
+    assert res["count"] == 1
+    assert "_presentation_rule" in res
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req.method == "GET"
+    assert req.url.path == "/api/mcp/golden-sqls/search/"
+    assert req.url.params["q"] == "支行存款"
+    assert req.url.params["datasource"] == "daas_prod"
+    assert req.url.params["audience_mode"] == "executive"
+    assert req.url.params["limit"] == "10"
+
+    # 1. sp-manager 尚未升级返回 404 时优雅降级
+    def handler_404(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    monkeypatch.setattr(server, "_CUSTOM_HTTP_TRANSPORT", httpx.MockTransport(handler_404))
+    res_404 = asyncio.run(server.search_golden_sql("支行存款", ctx=ctx))  # type: ignore[arg-type]
+    assert res_404["ok"] is True
+    assert res_404["degraded"] is True
+    assert res_404["count"] == 0
+    assert res_404["items"] == []
+    assert "降级" in res_404["message"]
+
+    # 2. 下游连接不可用时同样优雅降级，不阻断查数链路
+    def handler_down(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(server, "_CUSTOM_HTTP_TRANSPORT", httpx.MockTransport(handler_down))
+    res_down = asyncio.run(server.search_golden_sql("支行存款", ctx=ctx))  # type: ignore[arg-type]
+    assert res_down["ok"] is True
+    assert res_down["degraded"] is True
+    assert res_down["items"] == []

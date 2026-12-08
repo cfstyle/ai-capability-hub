@@ -1,10 +1,11 @@
-# daas-query v2.1.0（星环 DAAS 口径血缘与只读查询 MCP）
+# daas-query v2.2.0（星环 DAAS 口径血缘与只读查询 MCP）
 
-基于共享引擎 (`engine.py`)、策略治理模块 (`policy.py` + `rules/*.json`) 与 FastMCP (`streamable-http`) 构建的纯 Python 代理服务，直接运行于 ACH 共享底座 `mcp-runner:latest` 托管进程中（无需独立 JRE 容器），统一对接 `sp-manager-backend` 的 8 个内部只读 MCP 桥接接口。
+基于共享引擎 (`engine.py`)、策略治理模块 (`policy.py` + `rules/*.json`) 与 FastMCP (`streamable-http`) 构建的纯 Python 代理服务，直接运行于 ACH 共享底座 `mcp-runner:latest` 托管进程中（无需独立 JRE 容器），统一对接 `sp-manager-backend` 的 9 个内部只读 MCP 桥接接口。
 
-## 8 个 L1 受控只读工具
+## 9 个 L1 受控只读工具
 
-### A. 口径与血缘探针（转发 `/api/mcp/sp/*`）
+### A. 黄金经验库与口径血缘探针（转发 `/api/mcp/golden-sqls/*` 与 `/api/mcp/sp/*`）
+0. `search_golden_sql(query, datasource?, limit?)`：查数前优先检索已验证的黄金 SQL 经验库与业务口径（来源含历史问数沉淀与帆软报表），自动透传当前受众模式 `audience_mode`。
 1. `search_sp_catalog(keyword, database_name?, active_only?, limit?)`：按中文业务词/跑批表名/过程名检索口径库。
 2. `trace_sp_lineage(target, direction?, depth?, active_only?)`：追踪表或存储过程的 1~3 跳上下游血缘。
 3. `get_sp_detail(procedure_name, database_name?, include_source?, max_source_chars?)`：获取最新源码、AI 口径说明、审计摘要与读写表。

@@ -1,8 +1,8 @@
 {
   "service_id": "daas-query",
   "name": "星环 DAAS 口径血缘与只读查询",
-  "version": "2.1.1",
-  "description": "面向行内星环数仓的统一智能查数与口径血缘服务（纯 Python 轻量转发至 sp-manager 内部只读桥接接口）。整合存储过程口径检索、上下游血缘追踪、版本变更归因诊断及受控星环只读 SQL 查询，输出标准 rows 可直接衔接 echarts-viz 生成分析图表。",
+  "version": "2.2.0",
+  "description": "面向行内星环数仓的统一智能查数与口径血缘服务（纯 Python 轻量转发至 sp-manager 内部只读桥接接口）。整合黄金 SQL 经验库检索、存储过程口径检索、上下游血缘追踪、版本变更归因诊断及受控星环只读 SQL 查询，输出标准 rows 可直接衔接 echarts-viz 生成分析图表。",
   "entrypoint": "server.py",
   "transport": "streamable-http",
   "health_check": "/healthz",
@@ -136,6 +136,13 @@
     }
   ],
   "tools": [
+    {
+      "name": "search_golden_sql",
+      "description": "查数前优先检索已验证的黄金 SQL 经验库与业务口径（来源含历史问数沉淀与帆软报表），自动适配当前受众模式（tech / executive / branch）。若命中高相关模板可直接基于其表名与口径微调条件后执行，避免盲目多轮探查。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
     {
       "name": "search_sp_catalog",
       "description": "按中文业务词、指标名、跑批表名或存储过程名检索星环存储过程口径库，返回业务名称、统计口径白话说明、产出跑批表及最新版本号。查数前建议优先调用此工具定位现成跑批表。",

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-星环 DAAS 口径血缘与只读查询共享引擎 (daas-query v2.1.1)
+星环 DAAS 口径血缘与只读查询共享引擎 (daas-query v2.2.0)
 架构模式：共享引擎 (engine.py) + 策略规则 (policy.py + rules/*.json) + 极薄入口 (server.py)；
-通过 httpx.AsyncClient(trust_env=False) 转发至 sp-manager-backend 的 8 个内部只读 MCP 桥接接口。
+通过 httpx.AsyncClient(trust_env=False) 转发至 sp-manager-backend 的 9 个内部只读 MCP 桥接接口。
 协议: FastMCP + streamable-http, GET /healthz
 """
 
@@ -43,7 +43,7 @@ from policy import (
     resolve_user_context,
 )
 
-SERVICE_VERSION = "2.1.1"
+SERVICE_VERSION = "2.2.0"
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8000"))
 MCP_SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "daas-query")
@@ -529,6 +529,71 @@ def _mock_daas_query(datasource: str, max_rows: int | None) -> dict[str, Any]:
     }
 
 
+def _mock_search_golden_sql(
+    query: str,
+    datasource: str,
+    audience_mode: str,
+    limit: int,
+) -> dict[str, Any]:
+    kw = (query or "").strip().lower()
+    ds_name = datasource or "demo_daas"
+    samples = [
+        {
+            "id": 1,
+            "title": "各支行存贷款余额及不良率日报统计（黄金模板）",
+            "sql_template": (
+                "SELECT org_name, dep_bal_yi, loan_bal_yi, npl_rate "
+                "FROM dw_mart.rpt_branch_deposit_loan "
+                "WHERE etl_dt = '{{etl_dt}}' "
+                "ORDER BY dep_bal_yi DESC"
+            ),
+            "tables_used": ["dw_mart.rpt_branch_deposit_loan"],
+            "caliber_notes": "按日终快照汇总各营业网点人民币存款余额、贷款余额及不良率，剔除同业与内部往来户，单位：亿元。",
+            "source_type": "ask_data_archive",
+            "table_layer": "rpt",
+            "datasource": ds_name,
+            "audience_mode": audience_mode,
+        },
+        {
+            "id": 2,
+            "title": "普惠小微两增口径贷款行业与支行分布",
+            "sql_template": (
+                "SELECT industry_name, SUM(loan_bal_yi) AS loan_bal_yi "
+                "FROM dw_mart.rpt_inclusive_loan_dist "
+                "WHERE etl_dt = '{{etl_dt}}' "
+                "GROUP BY industry_name "
+                "ORDER BY loan_bal_yi DESC"
+            ),
+            "tables_used": ["dw_mart.rpt_inclusive_loan_dist"],
+            "caliber_notes": "单户授信总额 1000 万元以下（含）小微企业及个体工商户贷款，排除贴现及表外垫款（来源：帆软报表）。",
+            "source_type": "finereport",
+            "table_layer": "rpt",
+            "datasource": ds_name,
+            "audience_mode": audience_mode,
+        },
+    ]
+    matched = [
+        item
+        for item in samples
+        if not kw
+        or kw in item["title"].lower()
+        or kw in item["caliber_notes"].lower()
+        or kw in item["sql_template"].lower()
+        or any(kw in t.lower() for t in item["tables_used"])
+    ]
+    if not matched:
+        matched = samples
+    sliced = matched[:limit]
+    return {
+        "ok": True,
+        "query": query,
+        "datasource": datasource,
+        "audience_mode": audience_mode,
+        "count": len(sliced),
+        "items": sliced,
+    }
+
+
 def _emit_query_archive(
     *,
     user_id: str,
@@ -564,7 +629,7 @@ def _emit_query_archive(
 
 
 # ---------------------------------------------------------------------------
-# FastMCP 服务定义与 8 个 L1 只读工具
+# FastMCP 服务定义与 9 个 L1 只读工具
 # ---------------------------------------------------------------------------
 
 if MCPServer is None:
@@ -591,6 +656,71 @@ async def healthz(_request: Request) -> JSONResponse:
             "max_rows_cap": policy.max_rows_cap,
         },
     )
+
+
+@mcp.tool()
+async def search_golden_sql(
+    query: str,
+    datasource: str = "",
+    limit: int = 5,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """
+    检索已验证的黄金 SQL 经验库与业务统计口径（来源含历史问数沉淀与帆软报表）。
+
+    使用指引：查数前优先调用本工具检索已验证的黄金 SQL 与业务口径（来源含历史问数沉淀与帆软报表），
+    若命中高相关模板可直接基于其表名与口径微调条件后执行，避免盲目多轮探查。
+    触发关键词：黄金 SQL、历史问数、帆软口径、常用模板、参考 SQL。
+    """
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return _error_payload("READONLY_VIOLATION", "参数 query 不能为空。")
+
+    clean_ds = (datasource or "").strip()
+    safe_limit = _parse_int(limit, 5, minimum=1, maximum=10)
+    policy = load_policy()
+
+    if clean_ds and not is_datasource_allowed(clean_ds, policy):
+        return build_policy_refusal([], f"数据源 '{clean_ds}' 不在当前允许访问的数据源白名单中")
+
+    if _get_settings()["mock_mode"]:
+        res = _mock_search_golden_sql(clean_q, clean_ds, policy.audience_mode, safe_limit)
+        return apply_presentation_policy(res, policy)
+
+    res = await _call_sp_manager(
+        "GET",
+        "/golden-sqls/search/",
+        ctx=ctx,
+        params={
+            "q": clean_q,
+            "datasource": clean_ds,
+            "audience_mode": policy.audience_mode,
+            "limit": safe_limit,
+        },
+        tool_name="search_golden_sql",
+        audit_hint=f"q={clean_q[:32]},mode={policy.audience_mode}",
+    )
+    if res.get("ok") is False:
+        if res.get("error_code") in {"NOT_FOUND", "DOWNSTREAM_UNAVAILABLE"}:
+            logger.info(
+                "search_golden_sql degraded cleanly due to %s (q=%s)",
+                res.get("error_code"),
+                clean_q[:32],
+            )
+            degraded = {
+                "ok": True,
+                "degraded": True,
+                "query": clean_q,
+                "datasource": clean_ds,
+                "audience_mode": policy.audience_mode,
+                "count": 0,
+                "items": [],
+                "message": "黄金 SQL 经验库接口暂未启用或暂不可用，已自动降级跳过，请继续使用 search_sp_catalog 或 list_tables 检索口径与跑批表。",
+            }
+            return apply_presentation_policy(degraded, policy)
+        return res
+
+    return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
 
 
 @mcp.tool()

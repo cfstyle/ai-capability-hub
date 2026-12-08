@@ -35,6 +35,7 @@ from engine import (  # noqa: E402, F401
     list_tables,
     mcp,
     run_server,
+    search_golden_sql,
     search_sp_catalog,
     trace_sp_lineage,
 )
