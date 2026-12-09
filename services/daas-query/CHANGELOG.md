@@ -1,5 +1,10 @@
 # 变更日志 (daas-query)
 
+## v2.3.1 (2026-12-09)
+
+- **审计提问留痕增强**：为 `search_golden_sql`、`search_sp_catalog`、`trace_sp_lineage`、`get_sp_detail`、`diagnose_sp_changes` 补充可选参数 `user_question: str = ""`（`execute_readonly_query` 已内置），引导大模型传入用户原始提问供网关合规审计留痕。
+- **版本对齐**：`engine.py`、`manifest.json` 与 `test_server.py` 版本统一升至 `2.3.1`。
+
 ## v2.3.0 (2026-12-08)
 
 - **新增 HR 绩效受众模式 (`hr`) 与动态受众发现**：`policy.py` 新增 `discover_audience_modes()` 动态扫描 `rules/*.json`（保留 `VALID_AUDIENCE_MODES` 向后兼容），`load_policy()` 结合正则校验 `^[a-z0-9_-]{1,32}$` 与文件存在性检查防路径穿越，新增业务条线只需放置 `rules/<mode>.json` 即可生效；新增受众基线 `rules/hr.json`（`max_rows_cap=150`，默认白名单 `^bcas\.[cde]_`，拦截 `^bcas\.[ab]_` / `^a_` / `^b_` / `^ods_` / `^dwd_` 等底层明细表）。

@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from src.governance.auth import ADMIN_SCOPES, USER_SCOPES, create_access_token, get_current_user
+from src.governance.notify import dispatch_permission_notify
 from src.registry.models import (
     PermissionRequest,
     PermissionRequestCreate,
@@ -289,7 +290,9 @@ async def create_portal_permission_request(
 
     # 强制覆盖申请人工号为服务端已验证的主体，杜绝篡改伪造他人名义申请
     body.user_id = ctx_user.sub
-    return await store.create_permission_request(body)
+    created = await store.create_permission_request(body)
+    dispatch_permission_notify("permission_requested", created)
+    return created
 
 
 @portal_router.get(

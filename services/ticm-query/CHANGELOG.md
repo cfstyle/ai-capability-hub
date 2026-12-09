@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.1 (2026-12-09)
+- **审计提问留痕支持**：为 7 个核心资金查询工具（`query_bond_balance`、`query_balance_summary`、`query_investment_income`、`query_trade_ledger`、`trace_bond_lifecycle`、`ticm_live_positions`、`ticm_live_query`）新增可选参数 `user_question: str = ""`，供网关合规审计留痕，不影响原有查询逻辑。
+- **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `1.1.1`。
+
 ## v1.1.0 (2026-12-07)
 - **工作台规范对齐**：重写 `QUICKSTART.md` 为面向业务用户的 One 工作台标准 4 节结构，将开发者部署与配置说明整合入 `README.md`。
 - **配置与安全加固**：`manifest.json` 中 `MOCK_MODE` 默认值改为 `false`，补全 `password` / `number` / `select` 字段类型，新增 `NEW_TICM_VERIFY_SSL` 自签证书兼容开关。

@@ -1,5 +1,10 @@
 # 变更日志 (daas-hr)
 
+## v1.0.1 (2026-12-09)
+
+- **审计提问留痕增强**：随共享引擎 `daas-query`（`v2.3.1`）同步为 `search_golden_sql`、`search_sp_catalog`、`trace_sp_lineage`、`get_sp_detail`、`diagnose_sp_changes` 补充可选参数 `user_question: str = ""`，供网关合规审计留痕。
+- **版本对齐**：`server.py` `MCP_SERVICE_VERSION` 与 `manifest.json` 版本号统一升至 `1.0.1`。
+
 ## v1.0.0 (2026-12-08)
 
 - **初始发布（一核多壳架构）**：基于 `services/daas-query`（v2.3.0）共享引擎衍生面向人力资源部（党委组织部）的独立 MCP 服务 `daas-hr`，`server.py` 极薄入口默认注入 `MCP_SERVICE_NAME=daas-hr`、`MCP_SERVICE_VERSION=1.0.0` 与 `DAAS_AUDIENCE_MODE=hr`。

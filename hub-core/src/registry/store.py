@@ -24,6 +24,7 @@ SHANGHAI_TZ = timezone(timedelta(hours=8))
 def _shanghai_now_iso() -> str:
     return datetime.now(SHANGHAI_TZ).isoformat()
 from src.registry.models import (
+    AdminGrantItem,
     CredentialFieldType,
     CredentialFieldSchema,
     EnvFieldSchema,
@@ -48,9 +49,12 @@ from src.registry.models import (
     ToolRiskLevel,
     UserGrant,
     UserMcpDetail,
+    UserPermissionsOverview,
     UserServiceBinding,
     UserServiceBindingCreate,
     UserServiceBindingUpdate,
+    UserServicePermissionsGroup,
+    UserToolPermissionItem,
 )
 
 logger = logging.getLogger(__name__)
@@ -171,11 +175,50 @@ def _load_user_access_context(
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _parse_iso(s: str) -> datetime:
-    return datetime.fromisoformat(s)
+    raw = (s or "").strip()
+    if not raw:
+        return datetime.now(timezone.utc)
+    dt = datetime.fromisoformat(raw.replace("Z", "+00:00") if raw.endswith("Z") else raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _to_utc_z_iso(val: Any) -> str:
+    if not val:
+        return ""
+    if isinstance(val, datetime):
+        dt = val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    raw = str(val).strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00") if raw.endswith("Z") else raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return raw
+
+
+def _normalize_timestamp_str(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00") if s.endswith("Z") else s)
+    except ValueError:
+        return s
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if dt.utcoffset() == timedelta(0):
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.isoformat()
 
 
 def _row_to_service(r: sqlite3.Row) -> RegisteredService:
@@ -393,7 +436,8 @@ class RegistryStore:
                         duration_ms REAL NOT NULL,
                         client_ip TEXT DEFAULT '',
                         trace_id TEXT DEFAULT '',
-                        response_summary TEXT DEFAULT ''
+                        response_summary TEXT DEFAULT '',
+                        user_question TEXT DEFAULT ''
                     );
                 """)
                 cur.execute("PRAGMA table_info(invocation_logs);")
@@ -402,9 +446,12 @@ class RegistryStore:
                     conn.execute("ALTER TABLE invocation_logs ADD COLUMN client_ip TEXT DEFAULT '';")
                 if "response_summary" not in log_cols:
                     conn.execute("ALTER TABLE invocation_logs ADD COLUMN response_summary TEXT DEFAULT '';")
+                if "user_question" not in log_cols:
+                    conn.execute("ALTER TABLE invocation_logs ADD COLUMN user_question TEXT DEFAULT '';")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON invocation_logs(timestamp);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_service ON invocation_logs(service_id);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_service_tool_ts ON invocation_logs(service_id, tool_name, timestamp);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_user_ts ON invocation_logs(user_id, timestamp DESC);")
 
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS user_grants (
@@ -414,9 +461,14 @@ class RegistryStore:
                         granted_by TEXT DEFAULT 'admin',
                         granted_at TEXT NOT NULL,
                         status TEXT DEFAULT 'active',
+                        reason TEXT DEFAULT '',
                         UNIQUE(user_id, tool_id)
                     );
                 """)
+                cur.execute("PRAGMA table_info(user_grants);")
+                grant_cols = {col["name"] for col in cur.fetchall()}
+                if "reason" not in grant_cols:
+                    conn.execute("ALTER TABLE user_grants ADD COLUMN reason TEXT DEFAULT '';")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_user_grants_user ON user_grants(user_id);")
 
                 conn.execute("""
@@ -1263,13 +1315,14 @@ class RegistryStore:
         log_id = entry.get("id") or str(uuid.uuid4())
         ts = entry.get("timestamp") or _shanghai_now_iso()
         params_str = json.dumps(entry.get("params_summary") or {}, ensure_ascii=False)
+        user_question = str(entry.get("user_question") or "").strip()[:1000]
 
         def _sync_op():
             with self._get_connection() as conn:
                 cur = conn.cursor()
                 cur.execute("""
-                    INSERT INTO invocation_logs (id, timestamp, user_id, client_id, service_id, tool_name, params_summary, result_status, duration_ms, client_ip, trace_id, response_summary)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO invocation_logs (id, timestamp, user_id, client_id, service_id, tool_name, params_summary, result_status, duration_ms, client_ip, trace_id, response_summary, user_question)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     log_id,
                     ts,
@@ -1283,6 +1336,7 @@ class RegistryStore:
                     entry.get("client_ip", "") or "",
                     entry.get("trace_id", "") or "",
                     str(entry.get("response_summary", "") or ""),
+                    user_question,
                 ))
                 conn.commit()
 
@@ -1293,6 +1347,7 @@ class RegistryStore:
         service_id: Optional[str] = None,
         tool_name: Optional[str] = None,
         status: Optional[str] = None,
+        question_keyword: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> Tuple[List[InvocationLogItem], int]:
@@ -1315,6 +1370,9 @@ class RegistryStore:
                     else:
                         where_clauses.append("result_status = ?")
                         params.append(status)
+                if question_keyword:
+                    where_clauses.append("user_question LIKE ?")
+                    params.append(f"%{question_keyword}%")
 
                 where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
@@ -1336,12 +1394,13 @@ class RegistryStore:
                     items.append(
                         InvocationLogItem(
                             id=r["id"],
-                            timestamp=r["timestamp"],
+                            timestamp=_normalize_timestamp_str(r["timestamp"]),
                             user_id=r["user_id"],
                             client_id=r["client_id"],
                             service_id=r["service_id"],
                             tool_name=r["tool_name"],
                             params_summary=params_summary,
+                            user_question=(r["user_question"] or "") if "user_question" in r_keys else "",
                             response_summary=(r["response_summary"] or "") if "response_summary" in r_keys else "",
                             result_status=r["result_status"],
                             duration_ms=r["duration_ms"],
@@ -1854,7 +1913,7 @@ class RegistryStore:
         return await asyncio.to_thread(_sync_op)
 
     async def grant_tools(
-        self, user_id: str, tool_ids: List[str], granted_by: str = "admin"
+        self, user_id: str, tool_ids: List[str], granted_by: str = "admin", reason: str = ""
     ) -> List[UserGrant]:
         """批量为指定用户授予工具权限"""
         now = _utc_now_iso()
@@ -1866,23 +1925,247 @@ class RegistryStore:
                 for tool_id in tool_ids:
                     grant_id = f"grant_{uuid.uuid4().hex[:12]}"
                     cur.execute("""
-                        INSERT INTO user_grants (id, user_id, tool_id, granted_by, granted_at, status)
-                        VALUES (?, ?, ?, ?, ?, 'active')
+                        INSERT INTO user_grants (id, user_id, tool_id, granted_by, granted_at, status, reason)
+                        VALUES (?, ?, ?, ?, ?, 'active', ?)
                         ON CONFLICT(user_id, tool_id) DO UPDATE SET
                             granted_by = excluded.granted_by,
                             granted_at = excluded.granted_at,
+                            reason = excluded.reason,
                             status = 'active'
-                    """, (grant_id, user_id, tool_id, granted_by, now))
+                    """, (grant_id, user_id, tool_id, granted_by, now, reason))
+                    cur.execute(
+                        "SELECT id, granted_at FROM user_grants WHERE user_id = ? AND tool_id = ?",
+                        (user_id, tool_id),
+                    )
+                    saved = cur.fetchone()
                     results.append(UserGrant(
-                        id=grant_id,
+                        id=saved["id"] if saved else grant_id,
                         user_id=user_id,
                         tool_id=tool_id,
                         granted_by=granted_by,
-                        granted_at=_parse_iso(now),
+                        granted_at=_parse_iso(saved["granted_at"] if saved else now),
                         status="active",
                     ))
                 conn.commit()
             return results
+
+        return await asyncio.to_thread(_sync_op)
+
+    async def list_admin_grants(
+        self,
+        user_id: Optional[str] = None,
+        service_id: Optional[str] = None,
+        tool_id: Optional[str] = None,
+        keyword: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> Tuple[List[AdminGrantItem], int]:
+        """管理端分页查询已生效的 user_grants 列表"""
+        safe_limit = max(1, min(100, limit))
+        safe_offset = max(0, offset)
+
+        def _sync_op() -> Tuple[List[AdminGrantItem], int]:
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                base_from = (
+                    "FROM user_grants g "
+                    "LEFT JOIN tools t ON (g.tool_id = t.id OR g.tool_id = (t.service_id || '__' || t.name))"
+                )
+                where_clauses = ["g.status = 'active'"]
+                params: List[Any] = []
+                if user_id:
+                    where_clauses.append("g.user_id = ?")
+                    params.append(user_id)
+                if service_id:
+                    where_clauses.append("t.service_id = ?")
+                    params.append(service_id)
+                if tool_id:
+                    where_clauses.append("g.tool_id = ?")
+                    params.append(tool_id)
+                if keyword:
+                    kw = f"%{keyword}%"
+                    where_clauses.append(
+                        "(g.user_id LIKE ? OR g.tool_id LIKE ? OR COALESCE(t.name, '') LIKE ? OR COALESCE(t.service_id, '') LIKE ? OR COALESCE(g.reason, '') LIKE ?)"
+                    )
+                    params.extend([kw, kw, kw, kw, kw])
+
+                where_sql = " WHERE " + " AND ".join(where_clauses)
+                cur.execute(f"SELECT COUNT(*) AS cnt {base_from}{where_sql}", tuple(params))
+                total = int(cur.fetchone()["cnt"])
+
+                cur.execute(
+                    f"""
+                    SELECT g.id, g.user_id, g.tool_id, g.granted_by, g.granted_at,
+                           COALESCE(g.reason, '') AS reason,
+                           COALESCE(t.service_id, '') AS service_id,
+                           COALESCE(t.name, '') AS tool_name
+                    {base_from}{where_sql}
+                    ORDER BY g.granted_at DESC, g.id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    tuple(params + [safe_limit, safe_offset]),
+                )
+                items: List[AdminGrantItem] = []
+                for r in cur.fetchall():
+                    svc_id = r["service_id"] or (r["tool_id"].split("__", 1)[0] if "__" in r["tool_id"] else "")
+                    t_name = r["tool_name"] or (r["tool_id"].split("__", 1)[1] if "__" in r["tool_id"] else r["tool_id"])
+                    items.append(
+                        AdminGrantItem(
+                            id=r["id"],
+                            user_id=r["user_id"],
+                            tool_id=r["tool_id"],
+                            service_id=svc_id,
+                            tool_name=t_name,
+                            granted_by=r["granted_by"] or "admin",
+                            reason=r["reason"] or "",
+                            created_at=_to_utc_z_iso(r["granted_at"]),
+                        )
+                    )
+                return items, total
+
+        return await asyncio.to_thread(_sync_op)
+
+    async def admin_direct_grant(
+        self,
+        user_id: str,
+        tool_ids: Optional[List[str]] = None,
+        service_id: Optional[str] = None,
+        granted_by: str = "admin",
+        reason: str = "",
+    ) -> List[AdminGrantItem]:
+        """管理员主动直接授权（支持按 tool_ids 或按 service_id 下全部非 L0 工具）"""
+        clean_uid = (user_id or "").strip()
+        if not clean_uid:
+            raise ValueError("user_id cannot be empty")
+
+        def _resolve_target_tools() -> List[str]:
+            if tool_ids:
+                return [tid.strip() for tid in tool_ids if tid and tid.strip()]
+            if service_id:
+                with self._get_connection() as conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "SELECT id FROM tools WHERE service_id = ? AND risk_level != 'L0' ORDER BY name",
+                        (service_id.strip(),),
+                    )
+                    return [r["id"] for r in cur.fetchall()]
+            raise ValueError("Either tool_ids or service_id must be provided")
+
+        target_tool_ids = await asyncio.to_thread(_resolve_target_tools)
+        if not target_tool_ids:
+            return []
+
+        await self.grant_tools(clean_uid, target_tool_ids, granted_by=granted_by or "admin", reason=reason or "")
+        items, _ = await self.list_admin_grants(user_id=clean_uid, limit=100, offset=0)
+        target_set = set(target_tool_ids)
+        return [item for item in items if item.tool_id in target_set]
+
+    async def revoke_grant_by_id_or_pair(
+        self,
+        grant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        tool_id: Optional[str] = None,
+    ) -> Optional[Dict[str, str]]:
+        """按 grant_id 或 (user_id, tool_id) 撤销授权，返回被撤销记录信息"""
+        def _sync_op() -> Optional[Dict[str, str]]:
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                if grant_id:
+                    cur.execute(
+                        "SELECT id, user_id, tool_id FROM user_grants WHERE id = ? AND status = 'active'",
+                        (grant_id,),
+                    )
+                elif user_id and tool_id:
+                    cur.execute(
+                        "SELECT id, user_id, tool_id FROM user_grants WHERE user_id = ? AND tool_id = ? AND status = 'active'",
+                        (user_id, tool_id),
+                    )
+                else:
+                    return None
+                row = cur.fetchone()
+                if not row:
+                    return None
+                cur.execute("UPDATE user_grants SET status = 'revoked' WHERE id = ?", (row["id"],))
+                conn.commit()
+                return {"id": row["id"], "user_id": row["user_id"], "tool_id": row["tool_id"]}
+
+        return await asyncio.to_thread(_sync_op)
+
+    async def get_user_permissions_view(self, user_id: str) -> UserPermissionsOverview:
+        """按服务分组聚合返回指定员工的完整 MCP 工具权限视图"""
+        def _sync_op() -> UserPermissionsOverview:
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT id, name, status FROM services ORDER BY id")
+                services_rows = cur.fetchall()
+
+                cur.execute("SELECT id, service_id, name, description, risk_level FROM tools ORDER BY service_id, name")
+                tool_rows = cur.fetchall()
+
+                cur.execute(
+                    "SELECT id, tool_id FROM user_grants WHERE user_id = ? AND status = 'active'",
+                    (user_id,),
+                )
+                grant_map: Dict[str, str] = {r["tool_id"]: r["id"] for r in cur.fetchall()}
+
+                cur.execute(
+                    "SELECT tool_ids FROM permission_requests WHERE user_id = ? AND status = 'pending'",
+                    (user_id,),
+                )
+                pending_tool_ids: Set[str] = set()
+                for pr in cur.fetchall():
+                    try:
+                        for tid in json.loads(pr["tool_ids"] or "[]"):
+                            pending_tool_ids.add(str(tid))
+                    except Exception:
+                        pass
+
+                tools_by_service: Dict[str, List[UserToolPermissionItem]] = {}
+                for tr in tool_rows:
+                    tid = tr["id"]
+                    tname = tr["name"]
+                    sid = tr["service_id"]
+                    ns_name = f"{sid}__{tname}"
+                    risk = ToolRiskLevel(tr["risk_level"])
+
+                    grant_id: Optional[str] = None
+                    if risk == ToolRiskLevel.L0:
+                        perm_status = "auto_l0"
+                    elif tid in grant_map:
+                        perm_status = "granted"
+                        grant_id = grant_map[tid]
+                    elif ns_name in grant_map:
+                        perm_status = "granted"
+                        grant_id = grant_map[ns_name]
+                    elif tid in pending_tool_ids or ns_name in pending_tool_ids:
+                        perm_status = "pending"
+                    else:
+                        perm_status = "not_granted"
+
+                    tools_by_service.setdefault(sid, []).append(
+                        UserToolPermissionItem(
+                            tool_id=tid,
+                            tool_name=tname,
+                            namespace_name=ns_name,
+                            description=tr["description"] or "",
+                            risk_level=risk,
+                            status=perm_status,
+                            grant_id=grant_id,
+                        )
+                    )
+
+                groups: List[UserServicePermissionsGroup] = []
+                for sr in services_rows:
+                    sid = sr["id"]
+                    groups.append(
+                        UserServicePermissionsGroup(
+                            service_id=sid,
+                            service_name=sr["name"] or sid,
+                            service_status=ServiceStatus(sr["status"]),
+                            tools=tools_by_service.get(sid, []),
+                        )
+                    )
+                return UserPermissionsOverview(user_id=user_id, services=groups)
 
         return await asyncio.to_thread(_sync_op)
 
@@ -1986,9 +2269,13 @@ class RegistryStore:
         return await asyncio.to_thread(_sync_op)
 
     async def list_permission_requests(
-        self, user_id: Optional[str] = None, status: Optional[PermissionRequestStatus] = None
+        self,
+        user_id: Optional[str] = None,
+        status: Optional[PermissionRequestStatus] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[PermissionRequest]:
-        """查询权限申请单列表（支持按申请人或状态筛选）"""
+        """查询权限申请单列表（支持按申请人、状态筛选与可选分页）"""
         def _sync_op() -> List[PermissionRequest]:
             with self._get_connection() as conn:
                 cur = conn.cursor()
@@ -2001,6 +2288,9 @@ class RegistryStore:
                     query += " AND status = ?"
                     params.append(status.value if isinstance(status, PermissionRequestStatus) else str(status))
                 query += " ORDER BY created_at DESC"
+                if limit is not None:
+                    query += " LIMIT ? OFFSET ?"
+                    params.extend([max(1, min(500, limit)), max(0, offset)])
                 cur.execute(query, params)
                 rows = cur.fetchall()
 
@@ -2053,6 +2343,7 @@ class RegistryStore:
                 # 若审核通过，同一事务内自动写入 user_grants 授权
                 if status_val == PermissionRequestStatus.APPROVED.value:
                     user_id = row["user_id"]
+                    req_reason = row["reason"] or ""
                     try:
                         tool_ids = json.loads(row["tool_ids"])
                     except Exception:
@@ -2060,13 +2351,14 @@ class RegistryStore:
                     for tool_id in tool_ids:
                         grant_id = f"grant_{uuid.uuid4().hex[:12]}"
                         cur.execute("""
-                            INSERT INTO user_grants (id, user_id, tool_id, granted_by, granted_at, status)
-                            VALUES (?, ?, ?, ?, ?, 'active')
+                            INSERT INTO user_grants (id, user_id, tool_id, granted_by, granted_at, status, reason)
+                            VALUES (?, ?, ?, ?, ?, 'active', ?)
                             ON CONFLICT(user_id, tool_id) DO UPDATE SET
                                 granted_by = excluded.granted_by,
                                 granted_at = excluded.granted_at,
+                                reason = excluded.reason,
                                 status = 'active'
-                        """, (grant_id, user_id, tool_id, review.reviewer, now))
+                        """, (grant_id, user_id, tool_id, review.reviewer, now, req_reason))
 
                 conn.commit()
 
@@ -2429,7 +2721,7 @@ class RegistryStore:
                                 cred_summary["display_label"] = display_label
                                 cred_summary["display_value"] = display_value
                         version = binding_row["credential_version"]
-                        up_at = binding_row["updated_at"]
+                        up_at = _to_utc_z_iso(binding_row["updated_at"])
 
                     downstream_avail = "unavailable" if svc.status != ServiceStatus.ACTIVE else (svc.downstream_status or "available")
                     risk_level = _highest_risk_level(service_risk_lists.get(sid, []))
@@ -2537,7 +2829,7 @@ class RegistryStore:
                     "is_active": bool(row["is_active"]),
                     "revoked_before": int(row["revoked_before"] or 0),
                     "reason": row["reason"] or "",
-                    "updated_at": row["updated_at"],
+                    "updated_at": _to_utc_z_iso(row["updated_at"]),
                 }
 
         return await asyncio.to_thread(_sync_op)

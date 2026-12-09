@@ -1,7 +1,7 @@
 {
   "service_id": "ticm-query",
   "name": "TICM 金融市场资金业务查询",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "科技部",
   "description": "面向金融市场部的省联社统一版 TICM 资金业务只读查询服务（双引擎：本行 MySQL 固化报表口径 + 原厂 TICM 实时穿透）。覆盖投资余额表、两套浮盈汇总（visible/template）、投资收益明细（含抹账过滤与人工计税）、交易台账、单券全生命周期溯源、跑批新鲜度及盘中实时查询。",
   "entrypoint": "server.py",

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings
 
 DEV_MCP_JWT_DEFAULT = "hub-dev-secret-change-me"
@@ -85,6 +85,16 @@ class HubConfig(BaseSettings):
     public_mcp_url: Optional[str] = Field(
         default=None,
         description="对外暴露的统一 Gateway 入口 URL（例如 http://hub.example.com/mcp）",
+    )
+    rgone_notify_webhook_url: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("RGONE_NOTIFY_WEBHOOK_URL", "HUB_RGONE_NOTIFY_WEBHOOK_URL"),
+        description="权限申请与审批状态变更后的内部 Webhook 通知地址",
+    )
+    rgone_notify_api_key: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("RGONE_NOTIFY_API_KEY", "HUB_RGONE_NOTIFY_API_KEY"),
+        description="权限通知 Webhook 鉴权密钥（未配置时默认复用 HUB_ADMIN_API_KEY）",
     )
     upstream_services: List[UpstreamService] = Field(
         default_factory=lambda: [

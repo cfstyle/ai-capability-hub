@@ -1,7 +1,7 @@
 {
   "service_id": "daas-query",
   "name": "星环 DAAS 口径血缘与只读查询",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "面向行内星环数仓的统一智能查数与口径血缘服务（纯 Python 轻量转发至 sp-manager 内部只读桥接接口）。整合黄金 SQL 经验库检索、存储过程口径检索、上下游血缘追踪、版本变更归因诊断及受控星环只读 SQL 查询，输出标准 rows 可直接衔接 echarts-viz 生成分析图表。",
   "entrypoint": "server.py",
   "transport": "streamable-http",

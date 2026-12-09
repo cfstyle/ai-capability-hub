@@ -254,6 +254,18 @@ class RegisteredService(ServiceRuntimeConfig):
         description="最后更新时间",
     )
 
+    @computed_field
+    @property
+    def needs_credential_reconfirm(self) -> bool:
+        """当服务声明了 credential_schema 且尚未确认或版本/端点已变更时返回 True"""
+        if self.credential_schema is None:
+            return False
+        return (
+            not bool(self.trusted_credential_recipient)
+            or self.trusted_credential_version != self.version
+            or self.trusted_credential_endpoint_url != self.endpoint_url
+        )
+
 
 class PermissionRequestStatus(str, Enum):
     """权限申请状态"""
@@ -301,6 +313,64 @@ class PermissionRequest(BaseModel):
     reviewed_by: Optional[str] = Field(default=None, description="审批人")
     reviewed_at: Optional[datetime] = Field(default=None, description="审批时间")
     comment: Optional[str] = Field(default=None, description="审批批注/驳回原因")
+
+
+class AdminGrantItem(BaseModel):
+    """管理端已生效用户工具授权记录"""
+
+    id: str = Field(..., description="授权记录 ID")
+    user_id: str = Field(..., description="授权用户 ID/工号")
+    tool_id: str = Field(..., description="授权工具 ID")
+    service_id: str = Field(default="", description="所属服务 ID")
+    tool_name: str = Field(default="", description="工具名称")
+    granted_by: str = Field(default="admin", description="授权人")
+    reason: str = Field(default="", description="授权原因")
+    created_at: str = Field(..., description="授权时间（带 Z 的 UTC ISO 字符串）")
+
+
+class AdminGrantListResponse(BaseModel):
+    """管理端授权分页列表响应"""
+
+    items: List[AdminGrantItem] = Field(default_factory=list)
+    total: int = Field(default=0, ge=0)
+
+
+class AdminGrantCreateRequest(BaseModel):
+    """管理员主动直接授权请求"""
+
+    user_id: str = Field(..., min_length=1, description="目标员工工号/用户 ID")
+    tool_ids: Optional[List[str]] = Field(default=None, description="指定授予的工具 ID 列表")
+    service_id: Optional[str] = Field(default=None, description="若未传 tool_ids，则授予该服务下所有非 L0 工具")
+    granted_by: Optional[str] = Field(default=None, description="授权操作人")
+    reason: str = Field(default="", description="授权原因")
+
+
+class UserToolPermissionItem(BaseModel):
+    """员工单工具权限视图"""
+
+    tool_id: str = Field(..., description="工具 ID")
+    tool_name: str = Field(..., description="工具名称")
+    namespace_name: str = Field(..., description="命名空间工具名")
+    description: str = Field(default="", description="工具描述")
+    risk_level: ToolRiskLevel = Field(..., description="风险等级")
+    status: str = Field(..., description="权限状态: auto_l0 / granted / pending / not_granted")
+    grant_id: Optional[str] = Field(default=None, description="已授权记录 ID（status=granted 时非空）")
+
+
+class UserServicePermissionsGroup(BaseModel):
+    """按服务分组的员工权限视图"""
+
+    service_id: str = Field(..., description="服务 ID")
+    service_name: str = Field(..., description="服务显示名称")
+    service_status: ServiceStatus = Field(..., description="服务状态")
+    tools: List[UserToolPermissionItem] = Field(default_factory=list)
+
+
+class UserPermissionsOverview(BaseModel):
+    """指定员工的完整 MCP 权限聚合视图"""
+
+    user_id: str = Field(..., description="员工工号/用户 ID")
+    services: List[UserServicePermissionsGroup] = Field(default_factory=list)
 
 
 class PermissionRequestCreate(BaseModel):
@@ -479,6 +549,7 @@ class InvocationLogItem(BaseModel):
     service_id: str = Field(..., description="服务标识")
     tool_name: str = Field(..., description="工具名称")
     params_summary: Dict[str, Any] = Field(default_factory=dict, description="脱敏入参")
+    user_question: str = Field(default="", description="用户原始提问")
     response_summary: str = Field(default="", description="脱敏后的响应或错误摘要")
     result_status: str = Field(..., description="执行结果状态")
     duration_ms: float = Field(..., description="调用耗时（毫秒）")

@@ -26,8 +26,12 @@ from src.gateway.plugin_manager import plugin_manager, PluginValidationError
 from src.governance.auth import get_current_client_ip
 from src.governance.crypto import get_fernet
 from src.governance.middleware import desensitize_params
+from src.governance.notify import dispatch_permission_notify
 from src.governance.transport import evaluate_credential_transport, is_https_required_for_credentials
 from src.registry.models import (
+    AdminGrantCreateRequest,
+    AdminGrantItem,
+    AdminGrantListResponse,
     CredentialTrustUpdate,
     InvocationLogItem,
     PermissionRequest,
@@ -43,6 +47,7 @@ from src.registry.models import (
     ServiceStatus,
     ToolPolicyUpdate,
     ToolRiskLevel,
+    UserPermissionsOverview,
 )
 from src.registry.store import RegistryStore
 
@@ -1342,21 +1347,27 @@ async def get_system_status(
     "/audit-logs",
     summary="调用审计日志",
 )
+@api_router.get(
+    "/logs",
+    summary="调用审计日志（别名）",
+)
 async def list_audit_logs(
     request: Request,
     service_id: Optional[str] = None,
     tool_name: Optional[str] = None,
     status: Optional[str] = None,
+    question_keyword: Optional[str] = None,
     limit: int = 50,
     offset: int = 0,
     _admin: str = Depends(verify_admin),
 ) -> Dict[str, Any]:
-    """查询工具调用审计日志（支持分页与多维过滤）"""
+    """查询工具调用审计日志（支持分页、多维过滤与用户原始提问模糊检索）"""
     store = get_store(request)
     items, total = await store.list_invocation_logs(
         service_id=service_id,
         tool_name=tool_name,
         status=status,
+        question_keyword=question_keyword,
         limit=limit,
         offset=offset,
     )
@@ -1389,11 +1400,18 @@ async def list_admin_permission_requests(
     request: Request,
     user_id: Optional[str] = None,
     status: Optional[PermissionRequestStatus] = None,
+    limit: Optional[int] = Query(None, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     _admin: str = Depends(verify_admin),
 ) -> List[PermissionRequest]:
-    """管理端查询权限申请单列表"""
+    """管理端查询权限申请单列表（支持可选分页）"""
     store = get_store(request)
-    return await store.list_permission_requests(user_id=user_id, status=status)
+    return await store.list_permission_requests(
+        user_id=user_id,
+        status=status,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @api_router.post(
@@ -1416,5 +1434,123 @@ async def review_admin_permission_request(
         raise HTTPException(status_code=409, detail=str(ve))
     if not updated:
         raise HTTPException(status_code=404, detail="Permission request not found")
+    dispatch_permission_notify("permission_reviewed", updated)
     return updated
+
+
+@api_router.get(
+    "/admin/grants",
+    response_model=AdminGrantListResponse,
+    summary="管理端：分页查询已生效的用户工具授权列表",
+)
+async def list_admin_grants(
+    request: Request,
+    user_id: Optional[str] = None,
+    service_id: Optional[str] = None,
+    tool_id: Optional[str] = None,
+    keyword: Optional[str] = None,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    _admin: str = Depends(verify_admin),
+) -> AdminGrantListResponse:
+    """分页查询已生效的 user_grants 列表"""
+    store = get_store(request)
+    items, total = await store.list_admin_grants(
+        user_id=user_id,
+        service_id=service_id,
+        tool_id=tool_id,
+        keyword=keyword,
+        limit=limit,
+        offset=offset,
+    )
+    return AdminGrantListResponse(items=items, total=total)
+
+
+@api_router.post(
+    "/admin/grants",
+    response_model=List[AdminGrantItem],
+    summary="管理端：主动直接为用户授予工具或服务权限",
+)
+async def create_admin_grant(
+    body: AdminGrantCreateRequest,
+    request: Request,
+    _admin: str = Depends(verify_admin),
+) -> List[AdminGrantItem]:
+    """管理员主动直接授权（支持传 tool_ids，或传 service_id 授予其下所有非 L0 工具）"""
+    store = get_store(request)
+    operator = body.granted_by or _admin
+    try:
+        return await store.admin_direct_grant(
+            user_id=body.user_id,
+            tool_ids=body.tool_ids,
+            service_id=body.service_id,
+            granted_by=operator,
+            reason=body.reason,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
+
+
+@api_router.delete(
+    "/admin/grants/{grant_id}",
+    summary="管理端：按 grant_id 撤销用户工具授权",
+)
+async def revoke_admin_grant_by_id(
+    grant_id: str,
+    request: Request,
+    _admin: str = Depends(verify_admin),
+) -> Dict[str, Any]:
+    """按 grant_id 撤销已生效的工具授权，立即生效并记录操作人"""
+    store = get_store(request)
+    revoked = await store.revoke_grant_by_id_or_pair(grant_id=grant_id)
+    if not revoked:
+        raise HTTPException(status_code=404, detail="Grant not found")
+    logger.info(
+        "Admin grant revoked: operator=%s grant_id=%s user_id=%s tool_id=%s",
+        _admin,
+        revoked["id"],
+        revoked["user_id"],
+        revoked["tool_id"],
+    )
+    return {"revoked": True, **revoked, "revoked_by": _admin}
+
+
+@api_router.delete(
+    "/admin/grants",
+    summary="管理端：按 user_id + tool_id 撤销用户工具授权",
+)
+async def revoke_admin_grant_by_pair(
+    request: Request,
+    user_id: str = Query(..., min_length=1),
+    tool_id: str = Query(..., min_length=1),
+    _admin: str = Depends(verify_admin),
+) -> Dict[str, Any]:
+    """按 user_id 与 tool_id 撤销已生效的工具授权，立即生效并记录操作人"""
+    store = get_store(request)
+    revoked = await store.revoke_grant_by_id_or_pair(user_id=user_id, tool_id=tool_id)
+    if not revoked:
+        raise HTTPException(status_code=404, detail="Grant not found")
+    logger.info(
+        "Admin grant revoked: operator=%s grant_id=%s user_id=%s tool_id=%s",
+        _admin,
+        revoked["id"],
+        revoked["user_id"],
+        revoked["tool_id"],
+    )
+    return {"revoked": True, **revoked, "revoked_by": _admin}
+
+
+@api_router.get(
+    "/admin/users/{user_id}/permissions",
+    response_model=UserPermissionsOverview,
+    summary="管理端：查询指定员工的完整 MCP 权限视图",
+)
+async def get_admin_user_permissions(
+    user_id: str,
+    request: Request,
+    _admin: str = Depends(verify_admin),
+) -> UserPermissionsOverview:
+    """按服务分组聚合返回指定员工所有工具权限状态（auto_l0 / granted / pending / not_granted）与 grant_id"""
+    store = get_store(request)
+    return await store.get_user_permissions_view(user_id)
 

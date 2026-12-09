@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.3 (2026-12-09)
+- **审计提问留痕支持**：为 7 个核心企业尽调查询工具新增可选参数 `user_question: str = ""`，引导大模型传入用户原始提问供网关合规审计留痕，不影响原有查询逻辑。
+- **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `1.1.3`。
+
 ## v1.1.2 (2026-12-07)
 - **密钥日志脱敏（`client.py`）**：瞬态重试警告日志脱敏 `/rgapi/gateway/***/{api_id}`，严禁任何日志输出明文 `RGAPI_APP_ID`。
 - **缓存与重试精准判定（`client.py`）**：`_detect_retry_code` 改为仅检查状态码/错误码字段（`code`/`respCode`/`errorCode`/`retCode`/`status`），写入 TTL 缓存前排除命中重试码或业务失败的响应。

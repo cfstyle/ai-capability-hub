@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.0.2 (2026-12-09)
+- **审计提问留痕支持**：为 7 个核心制度查询工具新增可选参数 `user_question: str = ""`，引导大模型传入用户原始提问供网关合规审计留痕，不影响原有查询逻辑。
+- **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `2.0.2`。
+
 ## v2.0.1 (2026-12-08)
 - **对齐全文检索字符上限**：`read_policy_fulltext` 的 `max_chars` 夹紧范围调整为 `100~8000`（`_parse_int(max_chars, 6000, 100, 8000)`），与 `smart-extraction` `/api/mcp/policy/fulltext` 的 `le=8000` 校验严格一致，避免模型传入更大值触发 422 报错。
 - **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `2.0.1`。

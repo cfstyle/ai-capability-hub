@@ -8,20 +8,21 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import time
 from contextvars import ContextVar
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastmcp.server.middleware.middleware import Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool
 from mcp import types as mt
 
 from src.governance.audit import AuditLogger
-from src.governance.auth import TokenPayload, get_current_client_ip, get_current_user
+from src.governance.auth import TokenPayload, get_current_client_ip, get_current_user, get_current_user_question
 from src.governance.transport import evaluate_credential_transport, is_https_required_for_credentials
 from src.registry.models import ServiceStatus, ToolRiskLevel
 from typing import TYPE_CHECKING
@@ -178,6 +179,34 @@ class GovernanceMiddleware(Middleware):
         client_id = user.client_id if user and user.client_id else "mcp-client"
         client_ip = get_current_client_ip()
 
+        def _decode_user_question_header(raw_val: str) -> str:
+            raw = (raw_val or "").strip()
+            if not raw:
+                return ""
+            if raw.lower().startswith("base64:"):
+                try:
+                    return base64.b64decode(raw[7:].strip()).decode("utf-8", errors="replace").strip()[:1000]
+                except Exception:
+                    return ""
+            return unquote(raw).strip()[:1000]
+
+        user_question = (get_current_user_question() or "").strip()[:1000]
+        if not user_question:
+            try:
+                fctx = getattr(context, "fastmcp_context", None)
+                req_ctx = getattr(fctx, "request_context", None)
+                req = getattr(req_ctx, "request", None)
+                headers = getattr(req, "headers", None)
+                if headers is not None:
+                    hdr_val = headers.get("x-hub-user-question") or headers.get("X-Hub-User-Question") or ""
+                    user_question = _decode_user_question_header(str(hdr_val))
+            except Exception:
+                user_question = ""
+        if not user_question and isinstance(raw_arguments, dict):
+            arg_q = raw_arguments.get("user_question")
+            if isinstance(arg_q, str) and arg_q.strip():
+                user_question = arg_q.strip()[:1000]
+
         start_time = time.time()
         service_id = tool_name.split("__")[0] if "__" in tool_name else (tool_name.split("_")[0] if "_" in tool_name else "hub")
         tool_id_for_log = tool_name
@@ -242,6 +271,7 @@ class GovernanceMiddleware(Middleware):
                         "tool_name": tool_id_for_log,
                         "service_id": service_id,
                         "params_summary": clean_params,
+                        "user_question": user_question,
                         "response_summary": final_summary,
                         "result_status": status_str,
                         "duration_ms": dur_ms,

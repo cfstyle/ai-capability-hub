@@ -534,7 +534,7 @@ def test_hr_mode_presentation_rule_and_daas_hr_thin_shell() -> None:
     result = json.loads(proc.stdout.strip().splitlines()[-1])
     assert result["policy_mode"] == "hr"
     assert result["healthz"]["service"] == "daas-hr"
-    assert result["healthz"]["version"] == "1.0.0"
+    assert result["healthz"]["version"] == "1.0.1"
     assert result["healthz"]["audience_mode"] == "hr"
     assert result["has_rule"] is True
 

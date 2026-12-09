@@ -31,7 +31,7 @@ class TestTicmQueryCore(unittest.TestCase):
     def test_manifest_ach_schema_and_secrets(self) -> None:
         manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["service_id"], "ticm-query")
-        self.assertEqual(manifest["version"], "1.1.0")
+        self.assertEqual(manifest["version"], "1.1.1")
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")

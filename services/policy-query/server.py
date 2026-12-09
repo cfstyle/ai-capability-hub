@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-全行制度与职责查询 MCP 服务 (policy-query v2.0.1)
+全行制度与职责查询 MCP 服务 (policy-query v2.0.2)
 极薄 HTTP 代理架构：通过 httpx.AsyncClient(trust_env=False) 转发至 smart-extraction
 的 /api/mcp/policy/* 内部只读桥接接口。
 协议: FastMCP + streamable-http, GET /healthz
@@ -28,7 +28,7 @@ except ModuleNotFoundError as exc:
         from fastmcp import Context, FastMCP
 
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "policy-query")
-SERVICE_VERSION = "2.0.1"
+SERVICE_VERSION = "2.0.2"
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -381,9 +381,11 @@ async def search_policies(
     department: str = "",
     limit: int = 20,
     offset: int = 0,
+    user_question: str = "",
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """按关键词、发文文号或归属/涉及部门检索全行制度清单，返回制度名称、文号、发布日期与条款条数统计。"""
+    """按关键词、发文文号或归属/涉及部门检索全行制度清单，返回制度名称、文号、发布日期与条款条数统计。
+    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
     params = {
         "keyword": keyword,
         "doc_no": doc_no,
@@ -404,9 +406,11 @@ async def get_policy_detail(
     department: str = "",
     limit: int = 40,
     offset: int = 0,
+    user_question: str = "",
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """查看单份制度的元数据、涉及部门分布及明细条款（含条款位置与原文核心证据）。"""
+    """查看单份制度的元数据、涉及部门分布及明细条款（含条款位置与原文核心证据）。
+    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
     if not (policy_key or "").strip():
         return _error_payload("INVALID_ARGUMENT", "policy_key 不能为空。")
     params = {
@@ -432,9 +436,11 @@ async def query_department_duties(
     include_generic_subjects: bool = False,
     limit: int = 40,
     offset: int = 0,
+    user_question: str = "",
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """按部门名称（自动走全行标准部门别名归一化）查询合规职责与红线禁止清单。"""
+    """按部门名称（自动走全行标准部门别名归一化）查询合规职责与红线禁止清单。
+    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
     if not (department or "").strip():
         return _error_payload("INVALID_ARGUMENT", "department 不能为空。")
     params = {
@@ -460,9 +466,11 @@ async def query_periodic_deliverables(
     include_generic_subjects: bool = True,
     limit: int = 40,
     offset: int = 0,
+    user_question: str = "",
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """按周期（月度/季度/半年度/年度/定期）与部门检索制度中规定的定期动作与交付物督办清单。"""
+    """按周期（月度/季度/半年度/年度/定期）与部门检索制度中规定的定期动作与交付物督办清单。
+    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
     params = {
         "period": period,
         "department": department,
@@ -481,9 +489,11 @@ async def find_duty_owner(
     topic: str,
     limit: int = 30,
     use_semantic: bool = True,
+    user_question: str = "",
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """输入具体业务或合规工作事项关键词，跨全行制度语义反查牵头部门、配合部门、独立履职主体、禁止红线及依据条款原文。"""
+    """输入具体业务或合规工作事项关键词，跨全行制度语义反查牵头部门、配合部门、独立履职主体、禁止红线及依据条款原文。
+    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
     if not (topic or "").strip():
         return _error_payload("INVALID_ARGUMENT", "topic 不能为空。")
     params = {
@@ -502,9 +512,11 @@ async def query_external_regulations(
     regulation_scope: str = "",
     limit: int = 40,
     offset: int = 0,
+    user_question: str = "",
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """输入外部监管规则、上级制度或本行内规名称关键词，反查本行受影响的内部制度清单与具体引用条款。"""
+    """输入外部监管规则、上级制度或本行内规名称关键词，反查本行受影响的内部制度清单与具体引用条款。
+    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
     params = {
         "regulation_keyword": regulation_keyword,
         "regulation_scope": regulation_scope,
@@ -522,9 +534,11 @@ async def read_policy_fulltext(
     keyword: str = "",
     location: str = "",
     max_chars: int = 6000,
+    user_question: str = "",
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """查阅制度 Word 完整章节原文、审批额度表与实施细则，支持按关键词或条款位置定位裁剪返回。"""
+    """查阅制度 Word 完整章节原文、审批额度表与实施细则，支持按关键词或条款位置定位裁剪返回。
+    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
     if not (policy_key or "").strip():
         return _error_payload("INVALID_ARGUMENT", "policy_key 不能为空。")
     params = {

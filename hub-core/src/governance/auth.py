@@ -61,6 +61,9 @@ current_user_cv: contextvars.ContextVar[Optional[TokenPayload]] = contextvars.Co
 current_client_ip_cv: contextvars.ContextVar[str] = contextvars.ContextVar(
     "current_client_ip_cv", default=""
 )
+current_user_question_cv: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "current_user_question_cv", default=""
+)
 
 
 def get_current_user() -> Optional[TokenPayload]:
@@ -76,6 +79,11 @@ def set_current_user(user: Optional[TokenPayload]) -> None:
 def get_current_client_ip() -> str:
     """获取当前请求上下文中的客户端真实来源 IP"""
     return current_client_ip_cv.get()
+
+
+def get_current_user_question() -> str:
+    """获取当前请求上下文中的用户原始提问"""
+    return current_user_question_cv.get()
 
 
 def _get_auth_settings() -> Dict[str, Any]:

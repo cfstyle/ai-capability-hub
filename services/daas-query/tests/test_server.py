@@ -38,7 +38,7 @@ def test_healthz_and_mock_mode_all_8_tools(monkeypatch: pytest.MonkeyPatch) -> N
     assert resp.status_code == 200
     body = json.loads(resp.body.decode("utf-8"))
     assert body["status"] == "ok"
-    assert body["version"] == "2.3.0"
+    assert body["version"] == "2.3.1"
     assert body["mode"] == "mock"
 
     r0 = asyncio.run(server.search_golden_sql("存贷款余额", datasource="demo_daas", limit=5))

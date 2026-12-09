@@ -21,7 +21,7 @@ except ModuleNotFoundError as exc:
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-SERVICE_VERSION = "1.1.0"
+SERVICE_VERSION = "1.1.1"
 
 from calibers import (
     UNITS_AND_FORMULAS_MARKDOWN,
@@ -126,6 +126,7 @@ def query_bond_balance(
     secid: str = "",
     limit: int = 50,
     offset: int = 0,
+    user_question: str = "",
 ) -> str:
     """查询债券与其他投资余额表（report_inv_his）。推荐优先传 group_by 做服务端汇总，明细查询自动分页。
 
@@ -140,6 +141,7 @@ def query_bond_balance(
         secid: 可选债券/资产代码精确筛选。
         limit: 明细分页上限（1~100，默认 50）。
         offset: 明细分页偏移量（默认 0）。
+        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
     """
     LOG.info("query_bond_balance user=%s dt=%s group_by=%s", _get_hub_user_id(), etl_dt or "latest", group_by)
     try:
@@ -162,12 +164,13 @@ def query_bond_balance(
 
 
 @mcp.tool()
-def query_balance_summary(caliber: str = "visible", etl_dt: str = "") -> str:
+def query_balance_summary(caliber: str = "visible", etl_dt: str = "", user_question: str = "") -> str:
     """查询按记账品种与金融资产分类的余额汇总表，强制区分 visible 与 template 两套浮盈公式。
 
     Args:
         caliber: 必填口径开关：visible（可见报表口径：市值-投资余额+公允价值变动）或 template（辅助模板口径：市值-摊余成本）。
         etl_dt: 报表日期 YYYY-MM-DD；留空查最新快照日。
+        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
     """
     LOG.info("query_balance_summary user=%s caliber=%s dt=%s", _get_hub_user_id(), caliber, etl_dt or "latest")
     try:
@@ -188,6 +191,7 @@ def query_investment_income(
     acctype: str = "",
     limit: int = 50,
     offset: int = 0,
+    user_question: str = "",
 ) -> str:
     """查询年度投资收益明细与分类汇总（inv_detail，已透明衔接 2026-11-08 切换前后数据并保留人工计税填报行）。
 
@@ -202,6 +206,7 @@ def query_investment_income(
         acctype: 可选账户类型（债权投资 / 其他债权投资 / 交易性）。
         limit: 明细分页上限（1~100）。
         offset: 明细分页偏移量。
+        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
     """
     LOG.info("query_investment_income user=%s year=%s group_by=%s", _get_hub_user_id(), year or "latest", group_by)
     try:
@@ -231,6 +236,7 @@ def query_trade_ledger(
     secid: str = "",
     limit: int = 50,
     offset: int = 0,
+    user_question: str = "",
 ) -> str:
     """查询年度债券交易台账（买入/卖出配对流水、心得备注与新系统批次资本利得 profit_amt）或按交易员汇总业绩。
 
@@ -241,6 +247,7 @@ def query_trade_ledger(
         secid: 可选债券代码（仅 detail 视图生效）。
         limit: detail 视图分页上限（1~100）。
         offset: detail 视图分页偏移量。
+        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
     """
     LOG.info("query_trade_ledger user=%s view=%s dt=%s trader=%s", _get_hub_user_id(), view, etl_dt or "latest", trader)
     try:
@@ -259,13 +266,14 @@ def query_trade_ledger(
 
 
 @mcp.tool()
-def trace_bond_lifecycle(secid: str = "", tradeid: str = "", etl_dt: str = "") -> str:
+def trace_bond_lifecycle(secid: str = "", tradeid: str = "", etl_dt: str = "", user_question: str = "") -> str:
     """按债券代码或业务编码串联持仓快照、买卖流水、卖出配对、科目分录（显式标出 flag=2 抹账行）与计提摊销记录。
 
     Args:
         secid: 债券代码（与 tradeid 至少传一个）。
         tradeid: 业务编码/买入申请编号（与 secid 至少传一个）。
         etl_dt: 持仓快照日期 YYYY-MM-DD；留空取最新快照日。
+        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
     """
     LOG.info("trace_bond_lifecycle user=%s secid=%s tradeid=%s", _get_hub_user_id(), secid, tradeid)
     try:
@@ -314,6 +322,7 @@ def ticm_live_positions(
     query_date: str = "",
     bond_code: str = "",
     limit: int = 50,
+    user_question: str = "",
 ) -> str:
     """实时穿透原厂 TICM 接口拉取截至 query_date 的债券投资明细（bond_invest）或其他投资明细（other_invest）。
 
@@ -322,6 +331,7 @@ def ticm_live_positions(
         query_date: 时点日期 YYYY-MM-DD；留空取当日/最新日。
         bond_code: 可选债券或产品代码筛选。
         limit: 返回样本明细条数上限（1~100，防上下文爆炸）。
+        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
     """
     LOG.info("ticm_live_positions user=%s module=%s date=%s", _get_hub_user_id(), module, query_date)
     mod = (module or "bond_invest").strip()
@@ -363,6 +373,7 @@ def ticm_live_query(
     end_date: str,
     bond_code: str = "",
     limit: int = 50,
+    user_question: str = "",
 ) -> str:
     """实时穿透原厂 TICM 接口拉取区间类业务数据，强制限制日期跨度并执行 accrual 排序防重护栏。
 
@@ -372,6 +383,7 @@ def ticm_live_query(
         end_date: 结束日期 YYYY-MM-DD（区间跨度不得超过 TICM_MAX_LIVE_DAYS，默认 31 天）。
         bond_code: 可选债券代码筛选。
         limit: 返回样本明细条数上限（1~100）。
+        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
     """
     LOG.info("ticm_live_query user=%s module=%s range=%s..%s", _get_hub_user_id(), module, start_date, end_date)
     mod = (module or "").strip()

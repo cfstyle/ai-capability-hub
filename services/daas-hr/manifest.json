@@ -1,7 +1,7 @@
 {
   "service_id": "daas-hr",
   "name": "HR 绩效考核数据分析",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "面向人力资源部（党委组织部）的星环 bcas 绩效考核数据只读分析与口径查询服务。内置绩效分层治理策略（优先查询 E_ 报表层及 C_/D_ 跑批汇总表，屏蔽 A_/B_ ODS 底表，保留绩效金额与员工姓名同时强制脱敏身份证/手机号/银行卡），支持直接衔接 echarts-viz 生成绩效分析图表。",
   "entrypoint": "server.py",
   "transport": "streamable-http",

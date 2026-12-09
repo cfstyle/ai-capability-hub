@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import base64
 import logging
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -11,7 +12,7 @@ from typing import Optional
 from fastapi import FastAPI
 
 from starlette.types import ASGIApp, Receive, Scope, Send
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from src.api.portal import portal_router
 from src.api.router import (
@@ -21,7 +22,13 @@ from src.api.router import (
 from src.config import load_config
 from src.gateway.aggregator import create_aggregator
 from src.gateway.plugin_manager import plugin_manager
-from src.governance.auth import TokenPayload, current_client_ip_cv, current_user_cv, verify_token
+from src.governance.auth import (
+    TokenPayload,
+    current_client_ip_cv,
+    current_user_cv,
+    current_user_question_cv,
+    verify_token,
+)
 from src.registry.models import RegisteredService, ServiceCredentialSchema, ServiceRegistration, ServiceStatus
 from src.registry.store import RegistryStore
 
@@ -87,10 +94,33 @@ class AuthContextMiddleware:
             return str(client[0])
         return ""
 
+    @staticmethod
+    def _extract_user_question(scope: Scope) -> str:
+        for key, val in scope.get("headers", []):
+            if key.lower() == b"x-hub-user-question":
+                try:
+                    raw = val.decode("utf-8")
+                except UnicodeDecodeError:
+                    raw = val.decode("latin1", errors="replace")
+                raw = raw.strip()
+                if not raw:
+                    return ""
+                if raw.lower().startswith("base64:"):
+                    b64_part = raw[7:].strip()
+                    try:
+                        decoded = base64.b64decode(b64_part).decode("utf-8", errors="replace")
+                        return decoded.strip()[:1000]
+                    except Exception:
+                        return ""
+                return unquote(raw).strip()[:1000]
+        return ""
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in ("http", "websocket"):
             client_ip = self._extract_client_ip(scope)
+            user_question = self._extract_user_question(scope)
             ip_token = current_client_ip_cv.set(client_ip)
+            q_token = current_user_question_cv.set(user_question)
             try:
                 token = None
                 for key, val in scope.get("headers", []):
@@ -146,6 +176,7 @@ class AuthContextMiddleware:
                 finally:
                     current_user_cv.reset(reset_token)
             finally:
+                current_user_question_cv.reset(q_token)
                 current_client_ip_cv.reset(ip_token)
         else:
             await self.app(scope, receive, send)
