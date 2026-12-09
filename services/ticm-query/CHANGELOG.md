@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.2.0 (2026-12-09)
+- **受控 L2 银行间现券成交单解析与导入**：新增 `bond_import.py` 与内置 175 条已验证对手方映射 `data/counterparty_mapping.csv`（支持 `TICM_COUNTERPARTY_MAP_PATH` 扩展与英文半角括号 `()` 强制规范化），提供 `prepare_bond_deal_import`（支持 `xlsx_base64` / `pdf_files` / `raw_texts` / `deals` 四种入口）、`submit_bond_deal_import` 与 `query_bond_import_ledger` 三个 L2 工具。
+- **严格读写凭据隔离与多用户 Token 隔离（`ticm_live.py`）**：新增 `resolve_ticm_credentials(require_personal)`（只读优先个人、未绑定无缝兜底公共 `NEW_TICM_*`；写入强制个人绑定，严禁兜底公共账号）；`LiveTICMClient` Token 缓存改造为按 `(base_url, userid)` 键隔离；新增 `download_bond_deal_template` 与 `upload_bond_deal_excel`（仅带 `Authorization`，严禁 `Sign`，`002`/`003` 自动刷新重试一次）。
+- **生产安全红线与防重台账**：SQLite 台账按 `deal_id` 唯一索引防重；`confirm_token` 绑定 `X-Hub-User-Id`、10 分钟有效且一次性消费；`001` 含「未进行SPPI测试」自动剔除重传；非 JSON 或超时自动冻结至 `manual` 台账。
+- **清单与文档对齐**：`manifest.json`（开启可选 `credential_schema`、声明 3 个 L2 工具与新增环境变量）、`server.py` `SERVICE_VERSION` 与 `QUICKSTART.md` 同步升级至 `1.2.0`。
+
 ## v1.1.1 (2026-12-09)
 - **审计提问留痕支持**：为 7 个核心资金查询工具（`query_bond_balance`、`query_balance_summary`、`query_investment_income`、`query_trade_ledger`、`trace_bond_lifecycle`、`ticm_live_positions`、`ticm_live_query`）新增可选参数 `user_question: str = ""`，供网关合规审计留痕，不影响原有查询逻辑。
 - **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `1.1.1`。

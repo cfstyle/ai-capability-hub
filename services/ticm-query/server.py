@@ -21,15 +21,20 @@ except ModuleNotFoundError as exc:
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-SERVICE_VERSION = "1.1.1"
+SERVICE_VERSION = "1.2.0"
 
+from bond_import import (
+    BondImportLedger,
+    prepare_bond_deal_import_flow,
+    submit_bond_deal_import_flow,
+)
 from calibers import (
     UNITS_AND_FORMULAS_MARKDOWN,
     build_envelope,
     validate_date,
 )
 from db import TICMRepository, _parse_bool
-from ticm_live import LiveTICMClient, MODULES, TICMError
+from ticm_live import LiveTICMClient, MODULES, TICMError, resolve_ticm_credentials
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 LOG = logging.getLogger("ticm_query.server")
@@ -62,6 +67,7 @@ else:
 
 _repo = TICMRepository()
 _live = LiveTICMClient()
+_ledger = BondImportLedger()
 
 
 def _live_enabled() -> bool:
@@ -307,10 +313,11 @@ def ticm_connection_status(probe_login: bool = False) -> str:
                 warnings=["ENABLE_LIVE_TICM=false，如需盘中实时穿透请在服务环境变量中开启。"],
             )
         )
-    login_ok = bool(_live.token)
+    uid, pwd = resolve_ticm_credentials(require_personal=False)
+    login_ok = bool(_live.get_token_for(uid))
     if probe_login:
         try:
-            login_ok = _live.login()
+            login_ok = _live.login(userid=uid, password=pwd)
         except Exception as exc:
             return _handle_error("live_ticm", exc)
     return _dumps(build_envelope(source="live_ticm", summary={"live_ticm_enabled": True, "login_ok": login_ok, **cfg}))
@@ -352,7 +359,16 @@ def ticm_live_positions(
             )
         if not _live_enabled():
             raise TICMError("原厂实时穿透未开启（ENABLE_LIVE_TICM=false），请改用本地固化口径工具或开启实时开关。", error_code="LIVE_DISABLED")
-        rows, meta = _live.fetch_module(mod, start_date=q_dt, end_date=q_dt, bond_code=bond_code, max_rows=safe_limit)
+        uid, pwd = resolve_ticm_credentials(require_personal=False)
+        rows, meta = _live.fetch_module(
+            mod,
+            start_date=q_dt,
+            end_date=q_dt,
+            bond_code=bond_code,
+            max_rows=safe_limit,
+            userid=uid,
+            password=pwd,
+        )
         return _dumps(
             build_envelope(
                 source="live_ticm_provisional",
@@ -405,7 +421,16 @@ def ticm_live_query(
             )
         if not _live_enabled():
             raise TICMError("原厂实时穿透未开启（ENABLE_LIVE_TICM=false）。", error_code="LIVE_DISABLED")
-        rows, meta = _live.fetch_module(mod, start_date=s_dt, end_date=e_dt, bond_code=bond_code, max_rows=safe_limit)
+        uid, pwd = resolve_ticm_credentials(require_personal=False)
+        rows, meta = _live.fetch_module(
+            mod,
+            start_date=s_dt,
+            end_date=e_dt,
+            bond_code=bond_code,
+            max_rows=safe_limit,
+            userid=uid,
+            password=pwd,
+        )
         return _dumps(
             build_envelope(
                 source="live_ticm_provisional",
@@ -417,6 +442,99 @@ def ticm_live_query(
         )
     except Exception as exc:
         return _handle_error("live_ticm_provisional", exc)
+
+
+# ---------------------------------------------------------------- 10~12: 银行间现券成交单导入（受控 L2）
+@mcp.tool()
+def prepare_bond_deal_import(
+    xlsx_base64: str = "",
+    pdf_files: list[dict[str, Any]] | None = None,
+    raw_texts: list[str] | str | None = None,
+    deals: list[dict[str, Any]] | None = None,
+    user_question: str = "",
+) -> str:
+    """【L2 只读预览】解析银行间现券成交单（支持 xlsx_base64 / pdf_files / raw_texts / deals 四种入口），
+    完成对手方全称规范化、29 列转换及防重台账比对，返回预览表与 10 分钟有效的一次性 confirm_token。
+
+    Args:
+        xlsx_base64: CFETS 导出的成交查询 .xlsx 文件 Base64 字符串。
+        pdf_files: 现券成交单 PDF 列表，每项为 {"filename": "...", "content_base64": "..."}。
+        raw_texts: 成交单纯文本或纯文本列表（DSH 本地提取或人工粘贴，最省 Token）。
+        deals: 结构化成交单字典列表。
+        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响业务逻辑。
+    """
+    hub_uid = _get_hub_user_id()
+    LOG.info("prepare_bond_deal_import user=%s", hub_uid)
+    try:
+        res = prepare_bond_deal_import_flow(
+            hub_user_id=hub_uid,
+            ledger=_ledger,
+            xlsx_base64=xlsx_base64,
+            pdf_files=pdf_files,
+            raw_texts=raw_texts,
+            deals=deals,
+        )
+        return _dumps(res)
+    except Exception as exc:
+        return _handle_error("bond_import", exc)
+
+
+@mcp.tool()
+def submit_bond_deal_import(
+    confirm_token: str,
+    explicit_confirm: bool = False,
+    user_question: str = "",
+) -> str:
+    """【L2 写入确认】使用本人绑定的 TICM 账号口令将 prepare_bond_deal_import 生成的 29 列成交单上传至资金系统。
+    必须显式传入 explicit_confirm=True，严禁兜底公共账号；支持 SPPI 失败自动剔除重试与结果不明冻结保护。
+
+    Args:
+        confirm_token: prepare_bond_deal_import 返回的一次性确认令牌（10 分钟有效且绑定本人）。
+        explicit_confirm: 必须显式传 True 才会执行上传。
+        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响业务逻辑。
+    """
+    hub_uid = _get_hub_user_id()
+    LOG.info("submit_bond_deal_import user=%s explicit_confirm=%s", hub_uid, explicit_confirm)
+    try:
+        res = submit_bond_deal_import_flow(
+            hub_user_id=hub_uid,
+            ledger=_ledger,
+            live_client=_live,
+            confirm_token=confirm_token,
+            explicit_confirm=explicit_confirm,
+            mock_mode=_repo.mock_mode,
+        )
+        return _dumps(res)
+    except Exception as exc:
+        return _handle_error("bond_import", exc)
+
+
+@mcp.tool()
+def query_bond_import_ledger(
+    status: str = "",
+    days: int = 7,
+    user_question: str = "",
+) -> str:
+    """【L2 台账查询】查询本人当日或近期银行间现券成交单导入台账状态（imported / hold / manual）。
+
+    Args:
+        status: 可选状态过滤：imported / hold / manual（留空查全部）。
+        days: 查询最近 N 天记录（1~90，默认 7）。
+        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响业务逻辑。
+    """
+    hub_uid = _get_hub_user_id()
+    LOG.info("query_bond_import_ledger user=%s status=%s days=%s", hub_uid, status, days)
+    try:
+        items = _ledger.query_records(hub_user_id=hub_uid, status=status, days=days)
+        return _dumps({
+            "ok": True,
+            "success": True,
+            "hub_user_id": hub_uid,
+            "count": len(items),
+            "items": items,
+        })
+    except Exception as exc:
+        return _handle_error("bond_import_ledger", exc)
 
 
 # ---------------------------------------------------------------- HTTP 健康检查与用户透传

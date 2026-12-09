@@ -1,14 +1,34 @@
 {
   "service_id": "ticm-query",
   "name": "TICM 金融市场资金业务查询",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "author": "科技部",
-  "description": "面向金融市场部的省联社统一版 TICM 资金业务只读查询服务（双引擎：本行 MySQL 固化报表口径 + 原厂 TICM 实时穿透）。覆盖投资余额表、两套浮盈汇总（visible/template）、投资收益明细（含抹账过滤与人工计税）、交易台账、单券全生命周期溯源、跑批新鲜度及盘中实时查询。",
+  "description": "面向金融市场部的省联社统一版 TICM 资金业务查询与受控现券导入服务（双引擎：本行 MySQL 固化报表口径 + 原厂 TICM 实时穿透）。覆盖投资余额表、两套浮盈汇总（visible/template）、投资收益明细、交易台账、单券全生命周期溯源、跑批新鲜度、盘中实时查询，以及 L2 两阶段银行间现券成交单解析与导入。",
   "entrypoint": "server.py",
   "transport": "streamable-http",
   "health_check": "/healthz",
   "credential_schema": {
-    "enabled": false
+    "enabled": true,
+    "auth_type": "username_password",
+    "instructions": "只读查询可直接使用平台托管凭据；如需执行现券成交单导入（L2 写入），请绑定本人在原厂 TICM 资金系统的个人账号与口令。",
+    "fields": [
+      {
+        "field_name": "ticm_userid",
+        "label": "TICM 个人账号",
+        "field_type": "text",
+        "required": false,
+        "secret": false,
+        "description": "本人在原厂 TICM 资金系统的登录账号（仅写入操作强制校验）。"
+      },
+      {
+        "field_name": "ticm_password",
+        "label": "TICM 登录口令",
+        "field_type": "password",
+        "required": false,
+        "secret": true,
+        "description": "本人在原厂 TICM 资金系统的登录口令（加密落库，仅在写入操作时透传）。"
+      }
+    ]
   },
   "env_schema": [
     {
@@ -183,6 +203,25 @@
       "secret": false,
       "default": "100",
       "description": "保护上下文长度的明细分页硬上限，默认 100。"
+    },
+    {
+      "key": "TICM_SELL_DEFAULT_PORTFOLIO",
+      "label": "卖出默认投资组合",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "320622900-BOND-江苏如皋农村商业银行股份有限公司-债券投资",
+      "description": "现券卖出导入时的默认过渡投资组合名称（提交前需人工捡券复核）。"
+    },
+    {
+      "key": "TICM_COUNTERPARTY_MAP_PATH",
+      "label": "外部对手方全称库 CSV 路径",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "/data/ticm/counterparty_admitted.csv",
+      "description": "可选，追加外部同业准入全称库 CSV 路径（逗号分隔），与内置 175 条简称映射合并使用。"
     }
   ],
   "tools": [
@@ -248,6 +287,27 @@
       "risk_level": "L1",
       "requires_confirmation": false,
       "requires_credentials": false
+    },
+    {
+      "name": "prepare_bond_deal_import",
+      "description": "【L2 只读预览】解析银行间现券成交单（xlsx_base64 / pdf_files / raw_texts / deals），完成对手方全称规范化、29 列转换及防重台账比对，返回预览表与 10 分钟有效 confirm_token。",
+      "risk_level": "L2",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "submit_bond_deal_import",
+      "description": "【L2 写入确认】使用本人绑定的 TICM 个人账号口令将现券成交单上传至资金系统（必须 explicit_confirm=True，严禁兜底公共账号，支持 SPPI 剔除重试与结果不明冻结）。",
+      "risk_level": "L2",
+      "requires_confirmation": true,
+      "requires_credentials": true
+    },
+    {
+      "name": "query_bond_import_ledger",
+      "description": "【L2 台账查询】查询本人当日或近期现券成交单导入台账状态（imported / hold / manual）。",
+      "risk_level": "L2",
+      "requires_confirmation": false,
+      "requires_credentials": false
     }
   ],
   "usage_examples": [
@@ -255,6 +315,8 @@
     "按金融资产分类和记账品种汇总最新投资余额表（使用可见报表口径），看看加权久期和浮盈",
     "查一下今年按摘要汇总的投资收益情况，拆出利息收入和处置收益",
     "查一下今年各位交易员的债券交易台账汇总和资本利得排名",
-    "溯源一下债券 240011 的持仓、买卖配对和科目分录（包含抹账记录）"
+    "溯源一下债券 240011 的持仓、买卖配对和科目分录（包含抹账记录）",
+    "帮我解析这批 CFETS 现券成交单并预览 29 列导入表，确认无误后再导入资金系统",
+    "查询我最近 7 天的债券交易导入台账状态，看看有没有挂起或待人工核对的记录"
   ]
 }

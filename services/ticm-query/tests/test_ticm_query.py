@@ -31,16 +31,22 @@ class TestTicmQueryCore(unittest.TestCase):
     def test_manifest_ach_schema_and_secrets(self) -> None:
         manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["service_id"], "ticm-query")
-        self.assertEqual(manifest["version"], "1.1.1")
+        self.assertEqual(manifest["version"], "1.2.0")
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")
         self.assertIsInstance(manifest["credential_schema"], dict)
-        self.assertIs(manifest["credential_schema"].get("enabled"), False)
-        self.assertEqual(len(manifest["tools"]), 9)
-        for tool in manifest["tools"]:
-            self.assertEqual(tool["risk_level"], "L1")
+        self.assertIs(manifest["credential_schema"].get("enabled"), True)
+        self.assertEqual(len(manifest["tools"]), 12)
+        l1_tools = [t for t in manifest["tools"] if t["risk_level"] == "L1"]
+        l2_tools = [t for t in manifest["tools"] if t["risk_level"] == "L2"]
+        self.assertEqual(len(l1_tools), 9)
+        self.assertEqual(len(l2_tools), 3)
+        for tool in l1_tools:
             self.assertFalse(tool["requires_confirmation"])
+        submit_tool = next(t for t in l2_tools if t["name"] == "submit_bond_deal_import")
+        self.assertTrue(submit_tool["requires_confirmation"])
+        self.assertTrue(submit_tool["requires_credentials"])
 
         env_by_key = {item["key"]: item for item in manifest["env_schema"]}
         self.assertEqual(env_by_key["MOCK_MODE"]["default"], "false")
@@ -215,6 +221,246 @@ class TestTicmQueryCore(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         self.assertEqual(calls, [1, 2])
         self.assertTrue(meta["truncated"])
+
+
+class TestTicmBondImport(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_env = os.environ.copy()
+        import tempfile
+
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        os.environ["TICM_LEDGER_DB_PATH"] = str(Path(self._tmp_dir.name) / "ledger.db")
+        os.environ["MOCK_MODE"] = "true"
+        os.environ["NEW_TICM_BASE_URL"] = "https://ticm.local"
+        os.environ["NEW_TICM_SIGN_KEY"] = "test-sign-key"
+        os.environ["NEW_TICM_USERID"] = "public_ro"
+        os.environ["NEW_TICM_PASSWORD"] = "public_pwd"
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self._orig_env)
+        self._tmp_dir.cleanup()
+
+    def test_xlsx_and_raw_texts_29col_counterparty_and_hold(self) -> None:
+        import base64
+        import io
+        from datetime import datetime
+        import openpyxl
+        import bond_import
+
+        # 1. 构造 service_jrscb 风格 .xlsx（含买入已映射、买入全角括号规范化、卖出、未映射对手方）
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["成交时间", "代码", "本方方向", "本方交易员", "对手方", "净价", "券面总额(万)", "清算速度", "成交编号", "本方", "对手方交易员"])
+        ws.append(["2026-12-09 10:00:00", "240011", "买入", "张三", "渣打中国", 101.25, 3000, "T+1", "CBT20261209001", "本行", "王五"])
+        ws.append(["2026-12-09 10:05:00", "240210", "卖出", "李四", "兴业银行", 99.80, 5000, "T+0", "CBT20261209002", "本行", "赵六"])
+        ws.append(["2026-12-09 10:10:00", "240015", "买入", "张三", "未知神秘机构XYZ", 100.0, 1000, "T+1", "CBT20261209003", "本行", "甲"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        xlsx_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        ledger = bond_import.BondImportLedger()
+        prep = bond_import.prepare_bond_deal_import_flow(
+            hub_user_id="emp_a",
+            ledger=ledger,
+            xlsx_base64=xlsx_b64,
+        )
+        self.assertEqual(prep["status"], "ready")
+        self.assertEqual(prep["ready_count"], 2)
+        self.assertEqual(prep["hold_count"], 1)
+        self.assertTrue(prep["has_sell_deals"])
+        self.assertEqual(prep["hold_items"][0]["deal_id"], "CBT20261209003")
+        self.assertIn("待补映射", prep["hold_items"][0]["reason"])
+
+        r_buy, r_sell = prep["preview_rows"]
+        self.assertEqual(r_buy["对手方*"], "渣打银行(中国)有限公司")  # 全角括号转英文半角
+        self.assertEqual(r_buy["投资组合*"], "其他债权投资-张三")
+        self.assertEqual(r_buy["指定为FVTPL"], "否")
+        self.assertEqual(r_buy["业务模式"], "收取合同现金流量和出售")
+        self.assertEqual(r_buy["金融资产分类"], "FVOCI")
+        self.assertEqual(r_buy["卖空券面（万元）"], "")
+
+        self.assertEqual(r_sell["投资组合*"], bond_import.DEFAULT_SELL_PORTFOLIO)
+        self.assertEqual(r_sell["卖空券面（万元）"], 5000.0)
+        self.assertEqual(r_sell["金融资产分类"], "")
+        self.assertIn("[复核]", r_sell["review_note"])
+
+        # 验证 openpyxl 生成的 29 列 .xlsx 格式
+        out_bytes = bond_import.build_import_xlsx_bytes(prep["preview_rows"])
+        out_wb = openpyxl.load_workbook(io.BytesIO(out_bytes))
+        self.assertEqual(out_wb.sheetnames, ["债券交易导入"])
+        out_ws = out_wb["债券交易导入"]
+        self.assertEqual(tuple(c.value for c in out_ws[1]), bond_import.EXPORT_COLUMNS_29)
+        self.assertEqual(out_ws.cell(2, 1).value, "1")
+        self.assertIsInstance(out_ws.cell(2, 12).value, datetime)
+        self.assertEqual(out_ws.cell(2, 12).number_format, "YYYY/MM/DD")
+
+        # 2. raw_texts 批量输入（自动推算 T+0 / T+1）
+        raw1 = (
+            "成交编号：CBT20261209010\n成交日期：2026-12-09\n结算日：2026-12-09\n"
+            "本方方向：买入\n债券代码：240018\n净价：100.5\n券面总额(万)：2000\n"
+            "对手方：江苏银行\n本方交易员：张三\n"
+        )
+        prep_raw = bond_import.prepare_bond_deal_import_flow(
+            hub_user_id="emp_a",
+            ledger=ledger,
+            raw_texts=[raw1],
+        )
+        self.assertEqual(prep_raw["status"], "ready")
+        self.assertEqual(prep_raw["preview_rows"][0]["清算速度*"], "T+0")
+        self.assertEqual(prep_raw["preview_rows"][0]["对手方*"], "江苏银行股份有限公司")
+
+    def test_credential_isolation_and_multiuser_token_cache(self) -> None:
+        from unittest.mock import patch
+        import ticm_live
+
+        # 1. 只读操作未绑定个人凭据时无缝兜底公共 NEW_TICM_*
+        with patch.object(ticm_live, "get_hub_http_headers", return_value={}):
+            uid, pwd = ticm_live.resolve_ticm_credentials(require_personal=False)
+            self.assertEqual((uid, pwd), ("public_ro", "public_pwd"))
+
+            # 写入操作强制拒绝公共账号兜底
+            with self.assertRaises(ticm_live.TICMError) as ctx:
+                ticm_live.resolve_ticm_credentials(require_personal=True)
+            self.assertEqual(ctx.exception.error_code, "INVALID_CREDENTIALS")
+            self.assertIn("One工作台", str(ctx.exception))
+
+        # 2. 绑定个人凭据时优先使用个人账号
+        hdrs = {"x-hub-user-credentials": json.dumps({"ticm_userid": "u_alice", "ticm_password": "p_alice"})}
+        with patch.object(ticm_live, "get_hub_http_headers", return_value=hdrs):
+            self.assertEqual(ticm_live.resolve_ticm_credentials(require_personal=True), ("u_alice", "p_alice"))
+
+        # 3. 多用户 token 缓存严格按 (base_url, userid) 隔离
+        client = ticm_live.LiveTICMClient()
+        client.set_token_for("u_alice", "tok_alice")
+        client.set_token_for("u_bob", "tok_bob")
+        self.assertEqual(client.get_token_for("u_alice"), "tok_alice")
+        self.assertEqual(client.get_token_for("u_bob"), "tok_bob")
+
+    def test_submit_sppi_retry_freeze_noop_and_token_ownership(self) -> None:
+        from unittest.mock import patch
+        import httpx
+        import bond_import
+        import ticm_live
+
+        ledger = bond_import.BondImportLedger()
+        deals = [
+            {
+                "deal_id": "CBT_SPPI_1",
+                "trade_date": "2026-12-09",
+                "bond_code": "240011",
+                "direction": "买入",
+                "trader": "张三",
+                "counterparty": "江苏银行",
+                "net_price": 100.2,
+                "amount_wan": 1000,
+                "settle_speed": "T+1",
+            },
+            {
+                "deal_id": "CBT_OK_2",
+                "trade_date": "2026-12-09",
+                "bond_code": "240210",
+                "direction": "买入",
+                "trader": "张三",
+                "counterparty": "南京银行",
+                "net_price": 101.0,
+                "amount_wan": 2000,
+                "settle_speed": "T+1",
+            },
+        ]
+        prep = bond_import.prepare_bond_deal_import_flow(hub_user_id="emp_a", ledger=ledger, deals=deals)
+        tok = prep["confirm_token"]
+
+        # 1. 越权拦截：emp_b 尝试使用 emp_a 的 confirm_token
+        hdrs_b = {"x-hub-user-credentials": json.dumps({"ticm_userid": "ticm_b", "ticm_password": "pw_b"})}
+        with patch.object(ticm_live, "get_hub_http_headers", return_value=hdrs_b):
+            with self.assertRaises(ticm_live.TICMError) as ctx_forbid:
+                bond_import.submit_bond_deal_import_flow(
+                    hub_user_id="emp_b",
+                    ledger=ledger,
+                    live_client=ticm_live.LiveTICMClient(),
+                    confirm_token=tok,
+                    explicit_confirm=True,
+                    mock_mode=False,
+                )
+            self.assertEqual(ctx_forbid.exception.error_code, "FORBIDDEN")
+
+        # 2. SPPI 校验失败自动剔除重传 + 仅带 Authorization 不带 Sign + 002 刷新重试
+        upload_calls: list[dict] = []
+        login_calls: list[str] = []
+
+        def fake_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/user/login"):
+                body = json.loads(request.content.decode("utf-8"))
+                login_calls.append(body["userid"])
+                return httpx.Response(200, json={"code": "000", "data": {"token": f"tok_{len(login_calls)}"}})
+            if request.url.path.endswith("/uploadByExcel"):
+                upload_calls.append({"headers": dict(request.headers)})
+                assert "sign" not in {k.lower() for k in request.headers.keys()}
+                assert "authorization" in {k.lower() for k in request.headers.keys()}
+                if len(upload_calls) == 1:
+                    return httpx.Response(200, json={"code": "002", "message": "token expired"})
+                if len(upload_calls) == 2:
+                    return httpx.Response(200, json={"code": "001", "message": "第1行债券240011未进行SPPI测试"})
+                return httpx.Response(200, json={"code": "000", "message": "导入成功"})
+            return httpx.Response(404)
+
+        client = ticm_live.LiveTICMClient()
+        client._client = httpx.Client(transport=httpx.MockTransport(fake_handler))
+        client._client_sig = (client.timeout, client.verify_ssl)
+
+        hdrs_a = {"x-hub-user-credentials": json.dumps({"ticm_userid": "ticm_a", "ticm_password": "pw_a"})}
+        with patch.object(ticm_live, "get_hub_http_headers", return_value=hdrs_a):
+            res = bond_import.submit_bond_deal_import_flow(
+                hub_user_id="emp_a",
+                ledger=ledger,
+                live_client=client,
+                confirm_token=tok,
+                explicit_confirm=True,
+                mock_mode=False,
+            )
+        self.assertEqual(res["status"], "partial_imported")
+        self.assertEqual(res["imported_deal_ids"], ["CBT_OK_2"])
+        self.assertEqual(res["sppi_held_deal_ids"], ["CBT_SPPI_1"])
+        self.assertEqual(len(login_calls), 2)
+
+        # 3. 已导入的 CBT_OK_2 再次 prepare 必须防重跳过（noop）
+        prep_again = bond_import.prepare_bond_deal_import_flow(
+            hub_user_id="emp_a",
+            ledger=ledger,
+            deals=[deals[1]],
+        )
+        self.assertEqual(prep_again["status"], "noop")
+        self.assertEqual(prep_again["skipped_count"], 1)
+
+        # 4. 非 JSON 响应 -> 强制冻结写入 manual 台账
+        def non_json_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/user/login"):
+                return httpx.Response(200, json={"code": "000", "data": {"token": "tok_freeze"}})
+            return httpx.Response(200, text="<html>502 Bad Gateway</html>")
+
+        client2 = ticm_live.LiveTICMClient()
+        client2._client = httpx.Client(transport=httpx.MockTransport(non_json_handler))
+        client2._client_sig = (client2.timeout, client2.verify_ssl)
+
+        prep_freeze = bond_import.prepare_bond_deal_import_flow(
+            hub_user_id="emp_a",
+            ledger=ledger,
+            deals=[{**deals[1], "deal_id": "CBT_FREEZE_3"}],
+        )
+        with patch.object(ticm_live, "get_hub_http_headers", return_value=hdrs_a):
+            res_freeze = bond_import.submit_bond_deal_import_flow(
+                hub_user_id="emp_a",
+                ledger=ledger,
+                live_client=client2,
+                confirm_token=prep_freeze["confirm_token"],
+                explicit_confirm=True,
+                mock_mode=False,
+            )
+        self.assertEqual(res_freeze["status"], "manual_frozen")
+        self.assertIn("严禁重复导入", res_freeze["message"])
+        manual_recs = ledger.query_records(hub_user_id="emp_a", status="manual")
+        self.assertEqual(manual_recs[0]["deal_id"], "CBT_FREEZE_3")
 
 
 if __name__ == "__main__":
