@@ -462,6 +462,29 @@ class TestTicmBondImport(unittest.TestCase):
         manual_recs = ledger.query_records(hub_user_id="emp_a", status="manual")
         self.assertEqual(manual_recs[0]["deal_id"], "CBT_FREEZE_3")
 
+    def test_default_ledger_db_path_detection(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+        import bond_import
+
+        with tempfile.TemporaryDirectory() as tmp:
+            container_dir = Path(tmp) / "app_data"
+            container_dir.mkdir(parents=True)
+            resolved = bond_import.resolve_default_ledger_db(container_data_dir=container_dir)
+            self.assertEqual(resolved, container_dir / "ticm_bond_import_ledger.db")
+
+            missing_dir = Path(tmp) / "missing_app_data"
+            fallback = bond_import.resolve_default_ledger_db(container_data_dir=missing_dir)
+            self.assertEqual(fallback, bond_import.DEFAULT_LEDGER_DB)
+
+        # 未显式设置 TICM_LEDGER_DB_PATH 时走 resolve_default_ledger_db()；显式设置时优先用环境变量
+        os.environ.pop("TICM_LEDGER_DB_PATH", None)
+        with patch.object(bond_import, "resolve_default_ledger_db", return_value=Path("/app/data/ticm_bond_import_ledger.db")):
+            self.assertEqual(bond_import.BondImportLedger().db_path, Path("/app/data/ticm_bond_import_ledger.db"))
+
+        os.environ["TICM_LEDGER_DB_PATH"] = "/custom/ledger.db"
+        self.assertEqual(bond_import.BondImportLedger().db_path, Path("/custom/ledger.db"))
+
 
 if __name__ == "__main__":
     unittest.main()

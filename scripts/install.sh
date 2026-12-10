@@ -6,11 +6,11 @@ set -euo pipefail
 
 mode="full"
 app_archive="${2:-}"
-if (( $# > 2 )) || { (( $# > 0 )) && [[ "$1" != "app" && "$1" != "code" ]]; }; then
-    echo "Usage: bash install.sh [code|app [archive.tar.gz]]" >&2
+if (( $# > 2 )) || { (( $# > 0 )) && [[ "$1" != "app" && "$1" != "code" && "$1" != "packages" ]]; }; then
+    echo "Usage: bash install.sh [code|app|packages [archive.tar.gz]]" >&2
     exit 2
 fi
-if [[ "${1:-}" == "app" || "${1:-}" == "code" ]]; then
+if [[ "${1:-}" == "app" || "${1:-}" == "code" || "${1:-}" == "packages" ]]; then
     mode="$1"
     if [[ -n "$app_archive" && "$app_archive" != /* ]]; then
         app_archive="$PWD/$app_archive"
@@ -215,7 +215,42 @@ sync_dir_clean() {
     cp -a -- "$src_dir"/. "$dst_dir"/
 }
 
-if [[ "$mode" == "app" || "$mode" == "code" ]]; then
+install_offline_packages() {
+    local pkg_root="$1"
+    local req_file="$pkg_root/extra-requirements.txt"
+    local wheels_src="$pkg_root/wheels"
+
+    if [[ ! -f "$req_file" || ! -s "$req_file" ]]; then
+        return 0
+    fi
+    if [[ ! -d "$wheels_src" ]]; then
+        echo "错误: 检测到 extra-requirements.txt 但缺少 wheels 目录 ($wheels_src)" >&2
+        exit 1
+    fi
+
+    mkdir -p -- "$ROOT_DIR/data/wheels" "$ROOT_DIR/data/shared-packages"
+    sync_dir_clean "$wheels_src" "$ROOT_DIR/data/wheels"
+    cp -- "$req_file" "$ROOT_DIR/data/wheels/extra-requirements.txt"
+
+    local runner_img=""
+    if docker image inspect mcp-runner:latest >/dev/null 2>&1; then
+        runner_img="mcp-runner:latest"
+    elif docker image inspect ai-capability-hub-hub-core:latest >/dev/null 2>&1; then
+        runner_img="ai-capability-hub-hub-core:latest"
+    else
+        echo "错误: 离线安装增量依赖需要本地已加载 mcp-runner:latest 或 ai-capability-hub-hub-core:latest" >&2
+        exit 1
+    fi
+
+    echo "[ACH] 使用 $runner_img 离线安装增量 Python 依赖到 ./data/shared-packages..."
+    docker run --rm \
+        -v "$ROOT_DIR/data/wheels:/wheels:ro" \
+        -v "$ROOT_DIR/data/shared-packages:/shared-packages" \
+        "$runner_img" \
+        pip install --no-index --find-links=/wheels --target=/shared-packages --upgrade -r /wheels/extra-requirements.txt
+}
+
+if [[ "$mode" == "app" || "$mode" == "code" || "$mode" == "packages" ]]; then
     if [[ "$mode" == "code" ]]; then
         if ! docker image inspect ai-capability-hub-hub-core:latest >/dev/null 2>&1; then
             echo "错误: code 模式要求本地已存在基础镜像 ai-capability-hub-hub-core:latest，请先执行一次 app 或全量安装。" >&2
@@ -226,6 +261,27 @@ if [[ "$mode" == "app" || "$mode" == "code" ]]; then
                 "$ROOT_DIR/ach-code.tar.gz" \
                 "$ROOT_DIR/build/ach-code.tar.gz" \
                 "$ROOT_DIR/../ach-code.tar.gz"; do
+                if [[ -f "$candidate" ]]; then
+                    app_archive="$candidate"
+                    break
+                fi
+            done
+        fi
+    elif [[ "$mode" == "packages" ]]; then
+        if [[ -z "$app_archive" ]]; then
+            architecture="$(docker info --format '{{.Architecture}}')"
+            case "$architecture" in
+                x86_64|amd64) architecture=amd64 ;;
+                aarch64|arm64) architecture=arm64 ;;
+                *)
+                    printf '错误: 不支持的 Docker 架构: %s\n' "$architecture" >&2
+                    exit 1
+                    ;;
+            esac
+            for candidate in \
+                "$ROOT_DIR/ach-packages-${architecture}.tar.gz" \
+                "$ROOT_DIR/build/ach-packages-${architecture}.tar.gz" \
+                "$ROOT_DIR/../ach-packages-${architecture}.tar.gz"; do
                 if [[ -f "$candidate" ]]; then
                     app_archive="$candidate"
                     break
@@ -262,6 +318,8 @@ if [[ "$mode" == "app" || "$mode" == "code" ]]; then
     tar --no-same-owner -xzf "$app_archive" -C "$stage"
     if [[ "$mode" == "code" ]]; then
         pkg_dir="$stage/ach-code"
+    elif [[ "$mode" == "packages" ]]; then
+        pkg_dir="$stage/ach-packages"
     else
         pkg_dir="$stage/ach-app"
     fi
@@ -294,6 +352,8 @@ if [[ "$mode" == "app" || "$mode" == "code" ]]; then
         fi
         echo "[ACH] 导入增量镜像 $pkg_dir/image.tar..."
         docker load -i "$pkg_dir/image.tar"
+    elif [[ "$mode" == "packages" ]]; then
+        echo "[ACH] 增量依赖包模式 (packages)：准备安装离线 Python 依赖..."
     else
         echo "[ACH] 纯代码增量模式 (code)：跳过 Docker 镜像导入..."
     fi
@@ -336,6 +396,8 @@ if [[ "$mode" == "app" || "$mode" == "code" ]]; then
         echo "[ACH] 同步文档到 ./docs/..."
         sync_dir_clean "$pkg_dir/docs" "docs"
     fi
+
+    install_offline_packages "$pkg_dir"
 
     if [[ ! -f hub-core/src/main.py ]]; then
         echo "错误: 宿主机 ./hub-core/src/main.py 不存在，中止启动以防空目录挂载覆盖容器 /app/src" >&2
@@ -389,6 +451,7 @@ else
                 if [[ -d "$pkg_root/docs" ]]; then
                     sync_dir_clean "$pkg_root/docs" "docs"
                 fi
+                install_offline_packages "$pkg_root"
                 rm -rf -- "$stage"
                 trap - EXIT
             else
@@ -404,6 +467,9 @@ else
     fi
 
     mkdir -p -- data logs data/shared-packages data/wheels
+    if [[ -f "$ROOT_DIR/extra-requirements.txt" && -d "$ROOT_DIR/wheels" ]]; then
+        install_offline_packages "$ROOT_DIR"
+    fi
 
     if [[ ! -f hub-core/src/main.py ]]; then
         echo "错误: 宿主机 ./hub-core/src/main.py 不存在，中止启动以防空目录挂载覆盖容器 /app/src" >&2

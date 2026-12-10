@@ -28,6 +28,8 @@ services:
       - HUB_AUTO_SYNC_BUILTIN_SERVICES=${HUB_AUTO_SYNC_BUILTIN_SERVICES:-true}
       - HUB_BUILTIN_SERVICES=${HUB_BUILTIN_SERVICES:-}
       - SERVICES_DIR=/app/services
+      - RGONE_NOTIFY_WEBHOOK_URL=${RGONE_NOTIFY_WEBHOOK_URL:-http://backend:8000/api/v1/internal/mcp-notify}
+      - RGONE_NOTIFY_API_KEY=${RGONE_NOTIFY_API_KEY:-}
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8080/healthz"]
       interval: 30s

@@ -5,29 +5,40 @@ fi
 set -euo pipefail
 
 usage() {
-    echo "Usage: bash scripts/export-offline.sh [code|app|all] [linux/amd64|linux/arm64]"
+    echo "Usage: bash scripts/export-offline.sh [code [--with-packages]|app|packages|all] [linux/amd64|linux/arm64]"
 }
 
 mode="all"
 platform="linux/amd64"
-if (( $# == 1 )); then
+with_packages=0
+
+while (( $# > 0 )); do
     case "$1" in
-        -h|--help) usage; exit 0 ;;
-        code|app|all) mode="$1" ;;
-        linux/amd64|linux/arm64) platform="$1" ;;
-        *) usage >&2; exit 2 ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        code|app|packages|all)
+            mode="$1"
+            shift
+            ;;
+        --with-packages)
+            with_packages=1
+            shift
+            ;;
+        linux/amd64|linux/arm64)
+            platform="$1"
+            shift
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
     esac
-elif (( $# == 2 )); then
-    case "$1" in
-        app|all) mode="$1" ;;
-        *) usage >&2; exit 2 ;;
-    esac
-    case "$2" in
-        linux/amd64|linux/arm64) platform="$2" ;;
-        *) usage >&2; exit 2 ;;
-    esac
-elif (( $# > 2 )); then
-    usage >&2
+done
+
+if (( with_packages == 1 )) && [[ "$mode" != "code" ]]; then
+    echo "错误: --with-packages 仅支持与 code 模式组合使用" >&2
     exit 2
 fi
 
@@ -58,11 +69,66 @@ if [[ -n "$PIP_INDEX_URL" ]]; then
     runner_args+=(--build-arg "PIP_INDEX_URL=$PIP_INDEX_URL")
 fi
 
-if [[ "$mode" == "code" ]]; then
+find_python_bin() {
+    if command -v python3 >/dev/null 2>&1; then
+        echo "python3"
+    elif command -v python >/dev/null 2>&1; then
+        echo "python"
+    else
+        echo "错误: 未找到 python3 或 python，无法解析增量依赖" >&2
+        return 1
+    fi
+}
+
+download_extra_wheels() {
+    local target_dir="$1"
+    local target_platform="$2"
+    local py_bin
+    py_bin="$(find_python_bin)"
+
+    mkdir -p -- "$target_dir/wheels"
+    "$py_bin" "$ROOT_DIR/scripts/collect_extra_requirements.py" \
+        --runner-req "$ROOT_DIR/services/runner/requirements.txt" \
+        --services-dir "$ROOT_DIR/services" \
+        --output "$target_dir/extra-requirements.txt"
+
+    if [[ ! -s "$target_dir/extra-requirements.txt" ]]; then
+        echo "[ACH] 未检测到超出 mcp-runner 底座的增量 Python 依赖，跳过 wheel 下载。"
+        return 0
+    fi
+
+    if ! docker image inspect "$RUNNER_IMAGE" >/dev/null 2>&1; then
+        echo "错误: 增量依赖下载需要本地已存在底座镜像 $RUNNER_IMAGE，请先加载或运行 bash scripts/export-offline.sh all $target_platform" >&2
+        exit 1
+    fi
+
+    echo "[ACH] 使用 $RUNNER_IMAGE ($target_platform) 下载底座外增量依赖 wheels..."
+    docker run --rm --platform "$target_platform" \
+        -e PIP_INDEX_URL="${PIP_INDEX_URL:-}" \
+        -v "$target_dir:/out" \
+        "$RUNNER_IMAGE" \
+        sh -c 'mkdir -p /out/wheels && if [ -n "${PIP_INDEX_URL:-}" ]; then pip download -i "$PIP_INDEX_URL" -d /out/wheels -r /out/extra-requirements.txt; else pip download -d /out/wheels -r /out/extra-requirements.txt; fi'
+}
+
+if [[ "$mode" == "packages" ]]; then
+    archive_root="ach-packages"
+    pkg_dir="$stage/$archive_root"
+    mkdir -p -- "$pkg_dir"
+    echo "[ACH] Staging offline Python extra packages bundle ($platform)..."
+    download_extra_wheels "$pkg_dir" "$platform"
+    cp -- scripts/install.sh "$pkg_dir/install.sh"
+    chmod +x "$pkg_dir/install.sh"
+    filename="ach-packages-${arch}.tar.gz"
+elif [[ "$mode" == "code" ]]; then
     archive_root="ach-code"
     pkg_dir="$stage/$archive_root"
     mkdir -p -- "$pkg_dir"
-    echo "[ACH] Staging pure-code incremental bundle (no docker build/image export)..."
+    if (( with_packages == 1 )); then
+        echo "[ACH] Staging code + extra packages incremental bundle ($platform)..."
+        download_extra_wheels "$pkg_dir" "$platform"
+    else
+        echo "[ACH] Staging pure-code incremental bundle (no docker build/image export)..."
+    fi
     cp -- docker-compose.yml docker-compose.prod.yml "$pkg_dir/"
     filename="ach-code.tar.gz"
 else
@@ -103,8 +169,9 @@ else
         pkg_dir="$stage/$archive_root"
         mkdir -p -- "$pkg_dir"
 
-        echo "[3/4] Exporting images and staging clean offline bundle..."
+        echo "[3/4] Exporting images, extra wheels and staging clean offline bundle..."
         docker image save -o "$pkg_dir/images.tar" "$RUNNER_IMAGE" "$HUB_CORE_IMAGE"
+        download_extra_wheels "$pkg_dir" "$platform"
         cp -- docker-compose.yml docker-compose.prod.yml .env.example "$pkg_dir/"
         filename="ach-offline-${arch}.tar.gz"
     else
@@ -119,28 +186,30 @@ else
     fi
 fi
 
-cp -- scripts/install.sh "$pkg_dir/install.sh"
-chmod +x "$pkg_dir/install.sh"
+if [[ "$mode" != "packages" ]]; then
+    cp -- scripts/install.sh "$pkg_dir/install.sh"
+    chmod +x "$pkg_dir/install.sh"
 
-mkdir -p -- "$pkg_dir/services" "$pkg_dir/hub-core/src" "$pkg_dir/docs"
-tar -C services \
-    --exclude='__pycache__' \
-    --exclude='.pytest_cache' \
-    --exclude='tests' \
-    --exclude='runner' \
-    --exclude='*.pyc' \
-    --exclude='*.log' \
-    --exclude='.pid' \
-    -cf - . | tar -C "$pkg_dir/services" -xf -
+    mkdir -p -- "$pkg_dir/services" "$pkg_dir/hub-core/src" "$pkg_dir/docs"
+    tar -C services \
+        --exclude='__pycache__' \
+        --exclude='.pytest_cache' \
+        --exclude='tests' \
+        --exclude='runner' \
+        --exclude='*.pyc' \
+        --exclude='*.log' \
+        --exclude='.pid' \
+        -cf - . | tar -C "$pkg_dir/services" -xf -
 
-tar -C hub-core/src \
-    --exclude='__pycache__' \
-    --exclude='*.pyc' \
-    -cf - . | tar -C "$pkg_dir/hub-core/src" -xf -
+    tar -C hub-core/src \
+        --exclude='__pycache__' \
+        --exclude='*.pyc' \
+        -cf - . | tar -C "$pkg_dir/hub-core/src" -xf -
 
-tar -C docs \
-    --exclude='archive' \
-    -cf - . | tar -C "$pkg_dir/docs" -xf -
+    tar -C docs \
+        --exclude='archive' \
+        -cf - . | tar -C "$pkg_dir/docs" -xf -
+fi
 
 (
     cd -- "$pkg_dir"
@@ -160,3 +229,18 @@ mv -f -- "$stage/$filename" "$build_dir/$filename"
 )
 
 echo "Created build/$filename and build/${filename}.sha256"
+
+if [[ "$mode" == "code" ]] && (( with_packages == 0 )); then
+    py_bin="$(find_python_bin || true)"
+    if [[ -n "$py_bin" ]]; then
+        extra_list="$("$py_bin" "$ROOT_DIR/scripts/collect_extra_requirements.py" --runner-req "$ROOT_DIR/services/runner/requirements.txt" --services-dir "$ROOT_DIR/services" 2>/dev/null || true)"
+        if [[ -n "$extra_list" ]]; then
+            echo ""
+            echo "[ACH] 提示: 检测到服务存在超出 mcp-runner 底座的增量依赖:"
+            echo "$extra_list" | sed 's/^/  - /'
+            echo "[ACH] 若目标环境尚未安装上述依赖，请运行以下任一命令打包:"
+            echo "      bash scripts/export-offline.sh packages $platform"
+            echo "      bash scripts/export-offline.sh code --with-packages $platform"
+        fi
+    fi
+fi

@@ -32,6 +32,17 @@ LOG = logging.getLogger("ticm_query.bond_import")
 SERVICE_DIR = Path(__file__).resolve().parent
 DEFAULT_MAPPING_CSV = SERVICE_DIR / "data" / "counterparty_mapping.csv"
 DEFAULT_LEDGER_DB = SERVICE_DIR / "data" / "bond_import_ledger.db"
+CONTAINER_DATA_DIR = Path("/app/data")
+
+
+def resolve_default_ledger_db(
+    container_data_dir: Path = CONTAINER_DATA_DIR,
+    fallback_db: Path = DEFAULT_LEDGER_DB,
+) -> Path:
+    """容器内 /app/data 存在且可写时默认将台账落入持久化目录，否则回退到本地 SERVICE_DIR/data。"""
+    if container_data_dir.is_dir() and os.access(container_data_dir, os.W_OK):
+        return container_data_dir / "ticm_bond_import_ledger.db"
+    return fallback_db
 DEFAULT_SELL_PORTFOLIO = "320622900-BOND-江苏如皋农村商业银行股份有限公司-债券投资"
 CONFIRM_TOKEN_TTL_SECONDS = 600.0
 
@@ -421,7 +432,7 @@ class BondImportLedger:
         if self._explicit_db is not None:
             return Path(self._explicit_db)
         env_p = (os.getenv("TICM_LEDGER_DB_PATH") or "").strip()
-        return Path(env_p) if env_p else DEFAULT_LEDGER_DB
+        return Path(env_p) if env_p else resolve_default_ledger_db()
 
     @contextmanager
     def _connect(self):
