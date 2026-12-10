@@ -147,7 +147,7 @@ def query_bond_balance(
         secid: 可选债券/资产代码精确筛选。
         limit: 明细分页上限（1~100，默认 50）。
         offset: 明细分页偏移量（默认 0）。
-        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+        user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     LOG.info("query_bond_balance user=%s dt=%s group_by=%s", _get_hub_user_id(), etl_dt or "latest", group_by)
     try:
@@ -176,7 +176,7 @@ def query_balance_summary(caliber: str = "visible", etl_dt: str = "", user_quest
     Args:
         caliber: 必填口径开关：visible（可见报表口径：市值-投资余额+公允价值变动）或 template（辅助模板口径：市值-摊余成本）。
         etl_dt: 报表日期 YYYY-MM-DD；留空查最新快照日。
-        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+        user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     LOG.info("query_balance_summary user=%s caliber=%s dt=%s", _get_hub_user_id(), caliber, etl_dt or "latest")
     try:
@@ -212,7 +212,7 @@ def query_investment_income(
         acctype: 可选账户类型（债权投资 / 其他债权投资 / 交易性）。
         limit: 明细分页上限（1~100）。
         offset: 明细分页偏移量。
-        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+        user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     LOG.info("query_investment_income user=%s year=%s group_by=%s", _get_hub_user_id(), year or "latest", group_by)
     try:
@@ -253,7 +253,7 @@ def query_trade_ledger(
         secid: 可选债券代码（仅 detail 视图生效）。
         limit: detail 视图分页上限（1~100）。
         offset: detail 视图分页偏移量。
-        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+        user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     LOG.info("query_trade_ledger user=%s view=%s dt=%s trader=%s", _get_hub_user_id(), view, etl_dt or "latest", trader)
     try:
@@ -279,7 +279,7 @@ def trace_bond_lifecycle(secid: str = "", tradeid: str = "", etl_dt: str = "", u
         secid: 债券代码（与 tradeid 至少传一个）。
         tradeid: 业务编码/买入申请编号（与 secid 至少传一个）。
         etl_dt: 持仓快照日期 YYYY-MM-DD；留空取最新快照日。
-        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+        user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     LOG.info("trace_bond_lifecycle user=%s secid=%s tradeid=%s", _get_hub_user_id(), secid, tradeid)
     try:
@@ -338,7 +338,7 @@ def ticm_live_positions(
         query_date: 时点日期 YYYY-MM-DD；留空取当日/最新日。
         bond_code: 可选债券或产品代码筛选。
         limit: 返回样本明细条数上限（1~100，防上下文爆炸）。
-        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+        user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     LOG.info("ticm_live_positions user=%s module=%s date=%s", _get_hub_user_id(), module, query_date)
     mod = (module or "bond_invest").strip()
@@ -399,7 +399,7 @@ def ticm_live_query(
         end_date: 结束日期 YYYY-MM-DD（区间跨度不得超过 TICM_MAX_LIVE_DAYS，默认 31 天）。
         bond_code: 可选债券代码筛选。
         limit: 返回样本明细条数上限（1~100）。
-        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+        user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     LOG.info("ticm_live_query user=%s module=%s range=%s..%s", _get_hub_user_id(), module, start_date, end_date)
     mod = (module or "").strip()
@@ -461,7 +461,7 @@ def prepare_bond_deal_import(
         pdf_files: 现券成交单 PDF 列表，每项为 {"filename": "...", "content_base64": "..."}。
         raw_texts: 成交单纯文本或纯文本列表（DSH 本地提取或人工粘贴，最省 Token）。
         deals: 结构化成交单字典列表。
-        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响业务逻辑。
+        user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     hub_uid = _get_hub_user_id()
     LOG.info("prepare_bond_deal_import user=%s", hub_uid)
@@ -491,7 +491,7 @@ def submit_bond_deal_import(
     Args:
         confirm_token: prepare_bond_deal_import 返回的一次性确认令牌（10 分钟有效且绑定本人）。
         explicit_confirm: 必须显式传 True 才会执行上传。
-        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响业务逻辑。
+        user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     hub_uid = _get_hub_user_id()
     LOG.info("submit_bond_deal_import user=%s explicit_confirm=%s", hub_uid, explicit_confirm)
@@ -520,7 +520,7 @@ def query_bond_import_ledger(
     Args:
         status: 可选状态过滤：imported / hold / manual（留空查全部）。
         days: 查询最近 N 天记录（1~90，默认 7）。
-        user_question: 可选，传入用户原始业务提问，仅用于平台合规审计留痕，不影响业务逻辑。
+        user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     hub_uid = _get_hub_user_id()
     LOG.info("query_bond_import_ledger user=%s status=%s days=%s", hub_uid, status, days)

@@ -427,6 +427,10 @@ class UserMcpDetail(BaseModel):
     credential_version: int
     approved_tools: List[str]
     pending_tools: List[str]
+    ungranted_tools: List[str] = Field(default_factory=list, description="尚未获批且不在待审中的非 L0 工具名称列表")
+    ungranted_tool_ids: List[str] = Field(default_factory=list, description="尚未获批且不在待审中的非 L0 工具 ID 列表")
+    ungranted_tool_count: int = Field(default=0, description="可增量申请的新工具数量")
+    has_new_tools: bool = Field(default=False, description="已获批至少 1 个工具且存在可增量申请的新工具")
     risk_level: ToolRiskLevel = Field(default=ToolRiskLevel.L0, description="服务最高风险等级")
     access_status: str = Field(default="auto_granted", description="授权态: auto_granted / unapplied / pending / rejected / granted")
     user_enabled: bool = Field(default=True, description="当前用户个人是否开启该服务")
@@ -599,6 +603,10 @@ class PortalCapabilityCard(BaseModel):
     access_status: str = Field(default="auto_granted", description="授权态: auto_granted / unapplied / pending / rejected / granted")
     user_enabled: bool = Field(default=True, description="当前用户个人是否开启该服务")
     effective_enabled: bool = Field(default=True, description="最终生效态: (access_status in ['auto_granted', 'granted']) && user_enabled")
+    ungranted_tools: List[str] = Field(default_factory=list, description="尚未获批且不在待审中的非 L0 工具名称列表")
+    ungranted_tool_ids: List[str] = Field(default_factory=list, description="尚未获批且不在待审中的非 L0 工具 ID 列表")
+    ungranted_tool_count: int = Field(default=0, description="可增量申请的新工具数量")
+    has_new_tools: bool = Field(default=False, description="已获批至少 1 个工具且存在可增量申请的新工具")
     call_count: int = Field(default=0, description="累计真实调用次数")
     recent_calls_7d: int = Field(default=0, description="近7日调用次数")
     last_active_at: Optional[str] = Field(default=None, description="最后活跃时间")

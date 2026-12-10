@@ -131,6 +131,40 @@ def _compute_access_and_effective_status(
     return access_status, effective_enabled
 
 
+def _compute_ungranted_tools_info(
+    service_id: str,
+    service_tools: List[Tuple[str, str, str]],
+    granted_tool_ids: Set[str],
+    pending_tool_ids: Set[str],
+    user_id: Optional[str],
+) -> Tuple[List[str], List[str], int, bool]:
+    """计算服务下当前用户尚未获批且不在待审中的非 L0 工具及 has_new_tools 标志。
+    service_tools 元素为 (tool_id, tool_name, risk_level)。
+    """
+    is_guest = not user_id or user_id.lower() == "guest"
+    has_approved = False
+    ungranted_tools: List[str] = []
+    ungranted_tool_ids: List[str] = []
+
+    for tid, tname, risk_level in service_tools:
+        ns_name = f"{service_id}__{tname}"
+        is_l0 = str(risk_level or "L0").upper() == "L0"
+        is_granted = (not is_guest) and (tid in granted_tool_ids or ns_name in granted_tool_ids)
+        is_pending = (not is_guest) and (tid in pending_tool_ids or ns_name in pending_tool_ids)
+
+        if is_l0 or is_granted:
+            if not is_guest:
+                has_approved = True
+            continue
+        if not is_pending:
+            ungranted_tools.append(tname)
+            ungranted_tool_ids.append(tid)
+
+    ungranted_count = len(ungranted_tool_ids)
+    has_new_tools = bool(has_approved and ungranted_count > 0)
+    return ungranted_tools, ungranted_tool_ids, ungranted_count, has_new_tools
+
+
 def _load_user_access_context(
     cur: sqlite3.Cursor,
     user_id: Optional[str],
@@ -1347,6 +1381,7 @@ class RegistryStore:
         service_id: Optional[str] = None,
         tool_name: Optional[str] = None,
         status: Optional[str] = None,
+        user_id: Optional[str] = None,
         question_keyword: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
@@ -1370,6 +1405,15 @@ class RegistryStore:
                     else:
                         where_clauses.append("result_status = ?")
                         params.append(status)
+                if user_id:
+                    uid_list = [u.strip() for u in str(user_id).split(",") if u.strip()]
+                    if len(uid_list) == 1:
+                        where_clauses.append("user_id = ?")
+                        params.append(uid_list[0])
+                    elif len(uid_list) > 1:
+                        placeholders = ",".join(["?"] * len(uid_list))
+                        where_clauses.append(f"user_id IN ({placeholders})")
+                        params.extend(uid_list)
                 if question_keyword:
                     where_clauses.append("user_question LIKE ?")
                     params.append(f"%{question_keyword}%")
@@ -1705,15 +1749,36 @@ class RegistryStore:
                 service_rows = cur.fetchall()
 
                 # 2. 查询各服务可用工具数量、详情及风险等级
-                cur.execute("SELECT service_id, name, description, risk_level FROM tools")
+                cur.execute("SELECT id, service_id, name, description, risk_level FROM tools")
                 tool_counts: Dict[str, int] = {}
                 service_tools: Dict[str, List[Tuple[str, str]]] = {}
                 service_risk_lists: Dict[str, List[str]] = {}
+                service_tool_meta: Dict[str, List[Tuple[str, str, str]]] = {}
                 for r in cur.fetchall():
                     sid = r["service_id"]
                     tool_counts[sid] = tool_counts.get(sid, 0) + 1
                     service_tools.setdefault(sid, []).append((r["name"], r["description"] or ""))
                     service_risk_lists.setdefault(sid, []).append(r["risk_level"] or "L0")
+                    service_tool_meta.setdefault(sid, []).append((r["id"], r["name"], r["risk_level"] or "L0"))
+
+                user_granted_tool_ids: Set[str] = set()
+                user_pending_tool_ids: Set[str] = set()
+                if user_id and user_id.lower() != "guest":
+                    cur.execute(
+                        "SELECT tool_id FROM user_grants WHERE user_id = ? AND status = 'active'",
+                        (user_id,),
+                    )
+                    user_granted_tool_ids = {r["tool_id"] for r in cur.fetchall()}
+                    cur.execute(
+                        "SELECT tool_ids FROM permission_requests WHERE user_id = ? AND status = 'pending'",
+                        (user_id,),
+                    )
+                    for pr in cur.fetchall():
+                        try:
+                            for tid in json.loads(pr["tool_ids"] or "[]"):
+                                user_pending_tool_ids.add(str(tid))
+                        except Exception:
+                            pass
 
                 # 4. 查询各服务的真实调用统计
                 cur.execute("""
@@ -1765,6 +1830,14 @@ class RegistryStore:
                         latest_request_status=latest_request_status.get(svc.id),
                     )
 
+                    ungranted_tools, ungranted_tool_ids, ungranted_tool_count, has_new_tools = _compute_ungranted_tools_info(
+                        svc.id,
+                        service_tool_meta.get(svc.id, []),
+                        user_granted_tool_ids,
+                        user_pending_tool_ids,
+                        user_id,
+                    )
+
                     cards.append(PortalCapabilityCard(
                         id=svc.id,
                         name=svc.name,
@@ -1780,6 +1853,10 @@ class RegistryStore:
                         access_status=access_status,
                         user_enabled=user_enabled,
                         effective_enabled=effective_enabled,
+                        ungranted_tools=ungranted_tools,
+                        ungranted_tool_ids=ungranted_tool_ids,
+                        ungranted_tool_count=ungranted_tool_count,
+                        has_new_tools=has_new_tools,
                         call_count=stat["total_calls"],
                         recent_calls_7d=stat["recent_calls"],
                         last_active_at=stat["last_active"],
@@ -2612,6 +2689,7 @@ class RegistryStore:
                 cur.execute("SELECT id, service_id, name, requires_credentials, risk_level FROM tools")
                 all_tools_map = {}
                 service_risk_lists: Dict[str, List[str]] = {}
+                service_tool_meta: Dict[str, List[Tuple[str, str, str]]] = {}
                 for r in cur.fetchall():
                     tid = r["id"]
                     sid = r["service_id"]
@@ -2621,6 +2699,7 @@ class RegistryStore:
                         bool(r["requires_credentials"]) if "requires_credentials" in r.keys() else False,
                     )
                     service_risk_lists.setdefault(sid, []).append(r["risk_level"] or "L0")
+                    service_tool_meta.setdefault(sid, []).append((tid, r["name"], r["risk_level"] or "L0"))
 
                 cur.execute("SELECT id FROM services WHERE status = 'active'")
                 active_l0_service_ids = {
@@ -2734,6 +2813,14 @@ class RegistryStore:
                         latest_request_status=latest_request_status.get(sid),
                     )
 
+                    ungranted_tools, ungranted_tool_ids, ungranted_tool_count, has_new_tools = _compute_ungranted_tools_info(
+                        sid,
+                        service_tool_meta.get(sid, []),
+                        granted_tool_ids,
+                        set(pending_tool_map.get(sid, [])),
+                        user_id,
+                    )
+
                     items.append({
                         "service_id": sid,
                         "service_name": svc.name,
@@ -2748,6 +2835,10 @@ class RegistryStore:
                         "credential_version": version,
                         "approved_tools": approved,
                         "pending_tools": pending,
+                        "ungranted_tools": ungranted_tools,
+                        "ungranted_tool_ids": ungranted_tool_ids,
+                        "ungranted_tool_count": ungranted_tool_count,
+                        "has_new_tools": has_new_tools,
                         "risk_level": risk_level,
                         "access_status": access_status,
                         "user_enabled": user_enabled,

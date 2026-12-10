@@ -50,14 +50,15 @@ async def _post_webhook(url: str, api_key: str, payload: Dict[str, Any]) -> None
         async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
             resp = await client.post(url, json=payload, headers=headers)
             if resp.status_code >= 400:
-                logger.warning(
-                    "Permission notify webhook returned HTTP %s (event=%s, request_id=%s)",
+                logger.error(
+                    "Permission notify webhook returned HTTP %s (event=%s, request_id=%s): %s",
                     resp.status_code,
                     payload.get("event"),
                     payload.get("request_id"),
+                    (resp.text or "")[:200],
                 )
     except Exception as exc:
-        logger.warning(
+        logger.error(
             "Permission notify webhook failed (event=%s, request_id=%s): %s",
             payload.get("event"),
             payload.get("request_id"),
@@ -74,6 +75,8 @@ def dispatch_permission_notify(event: str, req: PermissionRequest) -> Optional[a
     api_key = (
         os.getenv("RGONE_NOTIFY_API_KEY")
         or cfg.rgone_notify_api_key
+        or os.getenv("HUB_INTERNAL_SERVICE_SECRET")
+        or cfg.internal_service_secret
         or os.getenv("HUB_ADMIN_API_KEY")
         or cfg.admin_api_key
         or ""

@@ -206,6 +206,12 @@ class GovernanceMiddleware(Middleware):
             arg_q = raw_arguments.get("user_question")
             if isinstance(arg_q, str) and arg_q.strip():
                 user_question = arg_q.strip()[:1000]
+            else:
+                for fallback_key in ("question", "query", "keyword", "sql_question", "prompt", "search_query"):
+                    fb_val = raw_arguments.get(fallback_key)
+                    if isinstance(fb_val, str) and fb_val.strip():
+                        user_question = fb_val.strip()[:1000]
+                        break
 
         start_time = time.time()
         service_id = tool_name.split("__")[0] if "__" in tool_name else (tool_name.split("_")[0] if "_" in tool_name else "hub")

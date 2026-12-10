@@ -692,7 +692,7 @@ async def search_golden_sql(
     使用指引：查数前优先调用本工具检索已验证的黄金 SQL 与业务口径（来源含历史问数沉淀与帆软报表），
     若命中高相关模板可直接基于其表名与口径微调条件后执行，避免盲目多轮探查。
     触发关键词：黄金 SQL、历史问数、帆软口径、常用模板、参考 SQL。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     clean_q = (query or "").strip()
     if not clean_q:
@@ -762,7 +762,7 @@ async def search_sp_catalog(
     适用场景：星环数仓查数前定位现成跑批表与指标统计口径。
     触发关键词：星环口径、指标口径、跑批表、存储过程、DAAS 查数。
     工具优先级：查询星环数仓指标口径或找跑批表时**优先调用本工具**，不要用本地搜索或猜测表名。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     kw = (keyword or "").strip()
     if not kw:
@@ -806,7 +806,7 @@ async def trace_sp_lineage(
     适用场景：分析星环报表表的数据来源（上游）或影响范围（下游）。
     触发关键词：血缘、上下游依赖、来源表、影响分析、lineage。
     工具优先级：需要追踪星环表或存储过程血缘时**优先调用本工具**，不要手动 grep 本地 SQL 脚本。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     clean_target = (target or "").strip()
     if not clean_target:
@@ -853,7 +853,7 @@ async def get_sp_detail(
     适用场景：深入查看特定星环存储过程的计算逻辑、输入输出表与完整 SQL 源码。
     触发关键词：存储过程详情、看源码、口径说明、读写表。
     工具优先级：查看星环存储过程细节时**优先调用本工具**。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     clean_proc = (procedure_name or "").strip()
     if not clean_proc:
@@ -898,7 +898,7 @@ async def diagnose_sp_changes(
     适用场景：指标突然波动、数据口径异常时定位近期代码变更与责任归因。
     触发关键词：指标波动、口径变化、近期改动、版本变更、diff、排查原因。
     工具优先级：排查星环报表指标波动或变更原因时**优先调用本工具**。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     safe_days = _parse_int(days, 15, minimum=1, maximum=90)
     safe_depth = _parse_int(depth, 2, minimum=1, maximum=3)

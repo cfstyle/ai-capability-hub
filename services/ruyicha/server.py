@@ -201,7 +201,7 @@ async def search_enterprise(
     适用场景：用户只提供了企业简称或不确定全称时，先消歧再调用画像/股东/风险/族谱工具。
     触发关键词：如E查、查企业、企业搜索、工商查询、对公尽调。
     工具优先级：查询行内企业工商或关联信息前，若未拿到精确全称或信用代码，**优先调用本工具**。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     _sync_transport()
     uid, rate_err = _check_user_quota(ctx)
@@ -308,7 +308,7 @@ async def get_enterprise_profile(
     """
     查询企业工商基础画像（法人、注册/实缴资本、成立日期、经营状态、行业、地址、经营范围等）。
     可选开启 include_united_credit=True 补充联合征信基础信息、企业规模标签与脱敏联系方式。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     _sync_transport()
     uid, rate_err = _check_user_quota(ctx)
@@ -437,7 +437,7 @@ async def get_enterprise_governance(
     """
     查询企业股东出资结构 (002003)、主要管理人员 (002002) 与分支机构 (002006)。
     modules 可选 ["shareholders", "managers", "branches"]，留空查全部三项。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     _sync_transport()
     uid, rate_err = _check_user_quota(ctx)
@@ -555,7 +555,7 @@ async def get_enterprise_investments(
 ) -> dict[str, Any]:
     """
     查询企业对外投资 (002007)、法定代表人对外投资 (002004) 与法定代表人对外任职 (002005)，用于关联方排查。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     _sync_transport()
     uid, rate_err = _check_user_quota(ctx)
@@ -641,7 +641,7 @@ async def get_enterprise_changes(
 ) -> dict[str, Any]:
     """
     查询企业工商变更历史 (002008)，可选补充联合征信变更 (002034)，按变更日期倒序返回最近 top_n 条。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     _sync_transport()
     uid, rate_err = _check_user_quota(ctx)
@@ -726,7 +726,7 @@ async def get_enterprise_risks(
     """
     扫描企业严重违法 (002009)、经营异常 (002010) 及司法执行案件 (002036)。
     司法执行自动按诉讼地位（被执行人/申请执行人）与结案状态汇总，避免海量案件撑爆上下文。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     _sync_transport()
     uid, rate_err = _check_user_quota(ctx)
@@ -858,7 +858,7 @@ async def get_enterprise_graph(
     查询企业股权穿透族谱 (002023) 与受益所有人 (002011)，替代疑似集团客户查询。
     自动通过 BFS 将复杂节点图谱压缩为可读的最短关联路径文本；当存在有效关系边时，
     默认同时返回 data.echarts_option 交互式关系图配置，供前端直接渲染 echarts 图表。
-    可选参数 user_question：传入用户原始业务提问，仅用于平台合规审计留痕，不影响查询逻辑。
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     _sync_transport()
     uid, rate_err = _check_user_quota(ctx)

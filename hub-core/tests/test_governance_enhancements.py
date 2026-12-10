@@ -343,3 +343,154 @@ async def test_user_question_capture_and_logs_filter(tmp_path) -> None:
     all_items, all_total = await store.list_invocation_logs()
     assert all_total == 2
     assert any(len(it.user_question) == 1000 for it in all_items)
+
+    # 3. Header 与 user_question 均为空时，兜底提取 arguments.query / keyword
+    ctx3 = SimpleNamespace(
+        message=SimpleNamespace(name="daas_svc__query", arguments={"query": "查一下存贷款余额"}),
+        fastmcp_context=None,
+    )
+    tok_u = current_user_cv.set(user)
+    tok_q = current_user_question_cv.set("")
+    try:
+        await mw.on_call_tool(ctx3, _call_next)
+    finally:
+        current_user_question_cv.reset(tok_q)
+        current_user_cv.reset(tok_u)
+
+    fb_items, fb_total = await store.list_invocation_logs(question_keyword="存贷款余额")
+    assert fb_total == 1
+    assert fb_items[0].user_question == "查一下存贷款余额"
+
+
+def test_audit_logs_user_id_single_and_multi_filter(enh_client: TestClient) -> None:
+    store: RegistryStore = enh_client.app.state.store
+
+    async def _seed_logs():
+        for idx, uid in enumerate(("emp_001", "emp_002", "emp_003"), start=1):
+            await store.save_invocation_log(
+                {
+                    "id": f"log-uid-{idx}",
+                    "user_id": uid,
+                    "service_id": "hr_svc",
+                    "tool_name": "hr_svc__query_perf",
+                    "result_status": "success",
+                    "duration_ms": 10.0,
+                    "user_question": f"问题{idx}",
+                }
+            )
+
+    asyncio.run(_seed_logs())
+
+    # 单工号筛选
+    r1 = enh_client.get("/api/v1/audit-logs", headers=ADMIN_HEADERS, params={"user_id": "emp_001"})
+    assert r1.status_code == 200
+    assert r1.json()["total"] == 1
+    assert r1.json()["items"][0]["user_id"] == "emp_001"
+
+    # 逗号多工号筛选
+    r2 = enh_client.get("/api/v1/audit-logs", headers=ADMIN_HEADERS, params={"user_id": "emp_001, emp_003"})
+    assert r2.status_code == 200
+    assert r2.json()["total"] == 2
+    assert {item["user_id"] for item in r2.json()["items"]} == {"emp_001", "emp_003"}
+
+
+def test_webhook_secret_fallback_and_error_logging(monkeypatch: pytest.MonkeyPatch, caplog) -> None:
+    import logging
+    from datetime import datetime, timezone
+    from src.governance import notify
+    from src.registry.models import PermissionRequest
+
+    monkeypatch.delenv("RGONE_NOTIFY_API_KEY", raising=False)
+    monkeypatch.setenv("HUB_INTERNAL_SERVICE_SECRET", "internal-sec-xyz")
+    monkeypatch.setenv("HUB_ADMIN_API_KEY", "admin-sec-fallback")
+    monkeypatch.setenv("RGONE_NOTIFY_WEBHOOK_URL", "http://rgone.local/notify")
+
+    seen_headers: list[dict] = []
+
+    class _FakeResp:
+        status_code = 500
+        text = "Internal Server Error: invalid payload detail"
+
+    class _FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, _url, json=None, headers=None):
+            seen_headers.append(headers or {})
+            return _FakeResp()
+
+    monkeypatch.setattr("src.governance.notify.httpx.AsyncClient", _FakeClient)
+
+    req = PermissionRequest(
+        id="req_test_1",
+        user_id="emp_1",
+        service_id="hr_svc",
+        tool_ids=["hr_svc__query_perf"],
+        tool_names=["query_perf"],
+        reason="test",
+        status=PermissionRequestStatus.PENDING,
+        created_at=datetime.now(timezone.utc),
+    )
+
+    async def _run():
+        task = notify.dispatch_permission_notify("permission_requested", req)
+        assert task is not None
+        await task
+
+    with caplog.at_level(logging.ERROR, logger="src.governance.notify"):
+        asyncio.run(_run())
+
+    assert seen_headers[0]["X-Internal-Api-Key"] == "internal-sec-xyz"
+    assert any(
+        rec.levelno == logging.ERROR and "500" in rec.message and "Internal Server Error" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_ungranted_new_tools_and_disable_switch(enh_client: TestClient) -> None:
+    _seed_service_with_tools(enh_client)
+    store: RegistryStore = enh_client.app.state.store
+
+    # 老用户先获批 L1 工具 hr_svc__query_perf
+    asyncio.run(store.grant_tools("emp_old", ["hr_svc__query_perf"], granted_by="admin"))
+
+    user_token = create_access_token(
+        user_id="emp_old",
+        client_id="portal",
+        scopes=["hub:services:read", "hub:tools:call"],
+    )
+    auth_hdr = {"Authorization": f"Bearer {user_token}"}
+
+    # 1. 门户能力卡片与“我的 MCP”均应返回 has_new_tools=True 与未获批的 L2 工具 hr_svc__export_salary
+    caps = enh_client.get("/api/v1/portal/capabilities", headers=auth_hdr).json()
+    hr_cap = next(c for c in caps if c["id"] == "hr_svc")
+    assert hr_cap["has_new_tools"] is True
+    assert hr_cap["ungranted_tool_count"] == 1
+    assert hr_cap["ungranted_tools"] == ["export_salary"]
+    assert hr_cap["ungranted_tool_ids"] == ["hr_svc__export_salary"]
+
+    my_mcps = enh_client.get("/api/v1/portal/my-mcps", headers=auth_hdr).json()
+    hr_mcp = next(m for m in my_mcps if m["service_id"] == "hr_svc")
+    assert hr_mcp["has_new_tools"] is True
+    assert hr_mcp["ungranted_tool_count"] == 1
+    assert hr_mcp["ungranted_tools"] == ["export_salary"]
+    assert hr_mcp["ungranted_tool_ids"] == ["hr_svc__export_salary"]
+
+    # 2. 在 has_new_tools=True 状态下关闭个人服务开关应正常生效
+    toggle_resp = enh_client.put(
+        "/api/v1/portal/my-mcps/hr_svc/toggle",
+        headers=auth_hdr,
+        json={"enabled": False},
+    )
+    assert toggle_resp.status_code == 200
+    my_mcps_after = enh_client.get("/api/v1/portal/my-mcps", headers=auth_hdr).json()
+    hr_after = next(m for m in my_mcps_after if m["service_id"] == "hr_svc")
+    assert hr_after["user_enabled"] is False
+    assert hr_after["effective_enabled"] is False
+    assert hr_after["has_new_tools"] is True

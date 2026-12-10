@@ -1356,17 +1356,19 @@ async def list_audit_logs(
     service_id: Optional[str] = None,
     tool_name: Optional[str] = None,
     status: Optional[str] = None,
+    user_id: Optional[str] = None,
     question_keyword: Optional[str] = None,
     limit: int = 50,
     offset: int = 0,
     _admin: str = Depends(verify_admin),
 ) -> Dict[str, Any]:
-    """查询工具调用审计日志（支持分页、多维过滤与用户原始提问模糊检索）"""
+    """查询工具调用审计日志（支持分页、多维过滤、单/多工号筛选与用户原始提问模糊检索）"""
     store = get_store(request)
     items, total = await store.list_invocation_logs(
         service_id=service_id,
         tool_name=tool_name,
         status=status,
+        user_id=user_id,
         question_keyword=question_keyword,
         limit=limit,
         offset=offset,

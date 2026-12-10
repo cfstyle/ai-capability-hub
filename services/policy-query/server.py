@@ -385,7 +385,7 @@ async def search_policies(
     ctx: Context = None,
 ) -> dict[str, Any]:
     """按关键词、发文文号或归属/涉及部门检索全行制度清单，返回制度名称、文号、发布日期与条款条数统计。
-    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。"""
     params = {
         "keyword": keyword,
         "doc_no": doc_no,
@@ -410,7 +410,7 @@ async def get_policy_detail(
     ctx: Context = None,
 ) -> dict[str, Any]:
     """查看单份制度的元数据、涉及部门分布及明细条款（含条款位置与原文核心证据）。
-    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。"""
     if not (policy_key or "").strip():
         return _error_payload("INVALID_ARGUMENT", "policy_key 不能为空。")
     params = {
@@ -440,7 +440,7 @@ async def query_department_duties(
     ctx: Context = None,
 ) -> dict[str, Any]:
     """按部门名称（自动走全行标准部门别名归一化）查询合规职责与红线禁止清单。
-    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。"""
     if not (department or "").strip():
         return _error_payload("INVALID_ARGUMENT", "department 不能为空。")
     params = {
@@ -470,7 +470,7 @@ async def query_periodic_deliverables(
     ctx: Context = None,
 ) -> dict[str, Any]:
     """按周期（月度/季度/半年度/年度/定期）与部门检索制度中规定的定期动作与交付物督办清单。
-    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。"""
     params = {
         "period": period,
         "department": department,
@@ -493,7 +493,7 @@ async def find_duty_owner(
     ctx: Context = None,
 ) -> dict[str, Any]:
     """输入具体业务或合规工作事项关键词，跨全行制度语义反查牵头部门、配合部门、独立履职主体、禁止红线及依据条款原文。
-    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。"""
     if not (topic or "").strip():
         return _error_payload("INVALID_ARGUMENT", "topic 不能为空。")
     params = {
@@ -516,7 +516,7 @@ async def query_external_regulations(
     ctx: Context = None,
 ) -> dict[str, Any]:
     """输入外部监管规则、上级制度或本行内规名称关键词，反查本行受影响的内部制度清单与具体引用条款。
-    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。"""
     params = {
         "regulation_keyword": regulation_keyword,
         "regulation_scope": regulation_scope,
@@ -538,7 +538,7 @@ async def read_policy_fulltext(
     ctx: Context = None,
 ) -> dict[str, Any]:
     """查阅制度 Word 完整章节原文、审批额度表与实施细则，支持按关键词或条款位置定位裁剪返回。
-    可选参数 user_question：传入用户原始业务提问，仅用于合规审计留痕，不影响查询逻辑。"""
+    user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。"""
     if not (policy_key or "").strip():
         return _error_payload("INVALID_ARGUMENT", "policy_key 不能为空。")
     params = {
