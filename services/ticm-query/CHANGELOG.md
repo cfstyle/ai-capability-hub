@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.1 (2026-12-11)
+
+- **对手方映射改为非强制拦截**：`prepare_bond_deal_import` 优先匹配内置 175 条映射表自动规范全称；未命中映射表的新机构/基金产品不再返回 `hold` 阻塞录入，改为按清洗后原文透传进入 `ready` 预览并在 `review_note` 与 `unmapped_counterparties` 中提示人工核对。
+
 ## v1.2.0 (2026-12-09)
 - **受控 L2 银行间现券成交单解析与导入**：新增 `bond_import.py` 与内置 175 条已验证对手方映射 `data/counterparty_mapping.csv`（支持 `TICM_COUNTERPARTY_MAP_PATH` 扩展与英文半角括号 `()` 强制规范化），提供 `prepare_bond_deal_import`（支持 `xlsx_base64` / `pdf_files` / `raw_texts` / `deals` 四种入口）、`submit_bond_deal_import` 与 `query_bond_import_ledger` 三个 L2 工具。
 - **严格读写凭据隔离与多用户 Token 隔离（`ticm_live.py`）**：新增 `resolve_ticm_credentials(require_personal)`（只读优先个人、未绑定无缝兜底公共 `NEW_TICM_*`；写入强制个人绑定，严禁兜底公共账号）；`LiveTICMClient` Token 缓存改造为按 `(base_url, userid)` 键隔离；新增 `download_bond_deal_template` 与 `upload_bond_deal_excel`（仅带 `Authorization`，严禁 `Sign`，`002`/`003` 自动刷新重试一次）。

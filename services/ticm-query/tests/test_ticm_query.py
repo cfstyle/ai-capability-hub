@@ -31,7 +31,7 @@ class TestTicmQueryCore(unittest.TestCase):
     def test_manifest_ach_schema_and_secrets(self) -> None:
         manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["service_id"], "ticm-query")
-        self.assertEqual(manifest["version"], "1.2.0")
+        self.assertEqual(manifest["version"], "1.2.1")
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")
@@ -266,13 +266,14 @@ class TestTicmBondImport(unittest.TestCase):
             xlsx_base64=xlsx_b64,
         )
         self.assertEqual(prep["status"], "ready")
-        self.assertEqual(prep["ready_count"], 2)
-        self.assertEqual(prep["hold_count"], 1)
+        self.assertEqual(prep["ready_count"], 3)
+        self.assertEqual(prep["hold_count"], 0)
         self.assertTrue(prep["has_sell_deals"])
-        self.assertEqual(prep["hold_items"][0]["deal_id"], "CBT20261209003")
-        self.assertIn("待补映射", prep["hold_items"][0]["reason"])
+        self.assertEqual(prep["unmapped_counterparties"], ["未知神秘机构XYZ"])
 
-        r_buy, r_sell = prep["preview_rows"]
+        r_buy, r_sell, r_unmapped = prep["preview_rows"]
+        self.assertEqual(r_unmapped["对手方*"], "未知神秘机构XYZ")
+        self.assertIn("未命中内置对手方映射", r_unmapped["review_note"])
         self.assertEqual(r_buy["对手方*"], "渣打银行(中国)有限公司")  # 全角括号转英文半角
         self.assertEqual(r_buy["投资组合*"], "其他债权投资-张三")
         self.assertEqual(r_buy["指定为FVTPL"], "否")

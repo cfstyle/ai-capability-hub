@@ -21,7 +21,7 @@ except ModuleNotFoundError as exc:
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-SERVICE_VERSION = "1.2.0"
+SERVICE_VERSION = "1.2.1"
 
 from bond_import import (
     BondImportLedger,

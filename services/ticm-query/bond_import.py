@@ -127,12 +127,12 @@ def resolve_counterparty(
     admitted_full_names: set[str],
 ) -> tuple[str | None, str]:
     """
-    按「内置/外部精确简称映射 -> 准入全称精确匹配 -> 唯一安全匹配（二义不猜）」解析对手方。
-    无法确定唯一合法全称时返回 (None, "待补映射: <raw_cp>")，严禁透传简称。
+    按「内置/外部精确简称映射 -> 准入全称精确匹配 -> 唯一安全匹配 -> 原文透传（非强制拦截）」解析对手方。
+    仅对手方为空时拦截；未命中映射表时按清洗后的原文透传，并返回复核提示。
     """
     clean = normalize_brackets_and_spaces(raw_cp)
     if not clean:
-        return None, "待补映射: 对手方为空"
+        return None, "对手方为空"
     if clean in short_map:
         return normalize_brackets_and_spaces(short_map[clean]), ""
     if clean in admitted_full_names:
@@ -142,7 +142,7 @@ def resolve_counterparty(
     candidates = [full for full in admitted_full_names if clean in full]
     if len(candidates) == 1:
         return candidates[0], ""
-    return None, f"待补映射: {clean}"
+    return clean, f"[复核] 未命中内置对手方映射，已按原文「{clean}」透传，请确认与 TICM 标准名称一致"
 
 
 def _parse_trade_date(raw_val: Any, seq: int) -> datetime:
@@ -343,7 +343,7 @@ def convert_to_29col_row(
     bond_code = str(item["代码"]).strip()
     deal_id = str(item.get("成交编号") or "").strip()
 
-    resolved_cp, hold_reason = resolve_counterparty(str(item["对手方"]), short_map, admitted_full_names)
+    resolved_cp, cp_note = resolve_counterparty(str(item["对手方"]), short_map, admitted_full_names)
     if not resolved_cp:
         return None, {
             "deal_id": deal_id,
@@ -354,7 +354,7 @@ def convert_to_29col_row(
             "net_price": net_price,
             "trade_date": trade_dt.strftime("%Y-%m-%d"),
             "status": "hold",
-            "reason": hold_reason,
+            "reason": cp_note,
         }
 
     row: dict[str, Any] = {col: "" for col in EXPORT_COLUMNS_29}
@@ -392,6 +392,8 @@ def convert_to_29col_row(
             "投资组合*": sell_portfolio,
             "卖空券面（万元）": amount_wan,
         })
+    if cp_note:
+        row["_cp_note"] = cp_note
     return row, None
 
 
@@ -652,11 +654,21 @@ def prepare_bond_deal_import_flow(
 
     preview_rows = []
     has_sell_deals = False
+    unmapped_counterparties: list[str] = []
     for r in ready_rows:
+        cp_note = str(r.pop("_cp_note", "") or "").strip()
         p_row = dict(r)
+        notes: list[str] = []
+        if cp_note:
+            notes.append(cp_note)
+            cp_val = str(r.get("对手方*") or "").strip()
+            if cp_val and cp_val not in unmapped_counterparties:
+                unmapped_counterparties.append(cp_val)
         if r.get("交易方向*") == "卖出":
             has_sell_deals = True
-            p_row["review_note"] = "[复核] 卖出需人工核对持仓投组后再批量提交"
+            notes.append("[复核] 卖出需人工核对持仓投组后再批量提交")
+        if notes:
+            p_row["review_note"] = "；".join(notes)
         preview_rows.append(p_row)
 
     if ready_rows:
@@ -677,6 +689,7 @@ def prepare_bond_deal_import_flow(
         "skipped_count": len(skipped_items),
         "hold_count": len(hold_items),
         "has_sell_deals": has_sell_deals,
+        "unmapped_counterparties": unmapped_counterparties,
         "has_personal_credential": has_personal_cred,
         "preview_rows": preview_rows,
         "hold_items": hold_items,
