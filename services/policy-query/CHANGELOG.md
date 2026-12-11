@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.0.3 (2026-12-11)
+- **修复 FastMCP 框架导入顺序与请求头读取**：`server.py` 改为优先导入独立 `fastmcp`（避免命中 `mcp.server.fastmcp` 导致与 `fastmcp.server.dependencies` 上下文隔离），`_get_hub_user_id()` 优先读取 `get_http_request().headers` 并兼容回退 `get_http_headers(include_all=True)`。
+- **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `2.0.3`。
+
 ## v2.0.2 (2026-12-09)
 - **审计提问留痕支持**：为 7 个核心制度查询工具新增可选参数 `user_question: str = ""`，引导大模型传入用户原始提问供网关合规审计留痕，不影响原有查询逻辑。
 - **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `2.0.2`。

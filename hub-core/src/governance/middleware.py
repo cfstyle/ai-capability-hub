@@ -468,7 +468,14 @@ class GovernanceMiddleware(Middleware):
             parsed_payload: Optional[Dict[str, Any]] = None
             sc = getattr(result, "structured_content", None)
             if isinstance(sc, dict):
-                parsed_payload = sc
+                if "error_code" not in sc and "ok" not in sc and "success" not in sc and isinstance(sc.get("result"), str):
+                    try:
+                        inner = json.loads(sc["result"])
+                        parsed_payload = inner if isinstance(inner, dict) else sc
+                    except Exception:
+                        parsed_payload = sc
+                else:
+                    parsed_payload = sc
             elif hasattr(result, "content") and result.content:
                 first = result.content[0]
                 text_val = getattr(first, "text", None)

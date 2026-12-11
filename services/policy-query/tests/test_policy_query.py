@@ -26,8 +26,8 @@ class _DummyContext:
 def test_manifest_v2_schema_and_env_controls() -> None:
     manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["service_id"] == "policy-query"
-    assert manifest["version"] == "2.0.2"
-    assert server.SERVICE_VERSION == "2.0.2"
+    assert manifest["version"] == "2.0.3"
+    assert server.SERVICE_VERSION == "2.0.3"
     assert manifest["credential_schema"] == {"enabled": False}
 
     tool_names = [t["name"] for t in manifest["tools"]]
@@ -196,3 +196,8 @@ def test_missing_key_and_error_mappings(monkeypatch: pytest.MonkeyPatch) -> None
     r_lo = asyncio.run(server.read_policy_fulltext(policy_key="P-1", max_chars=10))
     assert r_hi["ok"] is True and r_lo["ok"] is True
     assert seen_max_chars == ["8000", "100"]
+
+
+def test_fastmcp_import_priority() -> None:
+    src = (SERVICE_DIR / "server.py").read_text(encoding="utf-8")
+    assert src.index("from fastmcp import Context, FastMCP") < src.index("from mcp.server.fastmcp import Context, FastMCP")

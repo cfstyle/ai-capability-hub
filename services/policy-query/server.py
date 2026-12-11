@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-全行制度与职责查询 MCP 服务 (policy-query v2.0.2)
+全行制度与职责查询 MCP 服务 (policy-query v2.0.3)
 极薄 HTTP 代理架构：通过 httpx.AsyncClient(trust_env=False) 转发至 smart-extraction
 的 /api/mcp/policy/* 内部只读桥接接口。
 协议: FastMCP + streamable-http, GET /healthz
@@ -17,18 +17,18 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 try:
-    from mcp.server.mcpserver import Context, MCPServer
-except ModuleNotFoundError as exc:
-    if exc.name != "mcp.server.mcpserver":
-        raise
+    from fastmcp import Context, FastMCP
     MCPServer = None
+except ModuleNotFoundError:
     try:
-        from mcp.server.fastmcp import Context, FastMCP
+        from mcp.server.mcpserver import Context, MCPServer
+        FastMCP = None
     except ModuleNotFoundError:
-        from fastmcp import Context, FastMCP
+        MCPServer = None
+        from mcp.server.fastmcp import Context, FastMCP
 
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "policy-query")
-SERVICE_VERSION = "2.0.2"
+SERVICE_VERSION = "2.0.3"
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -99,9 +99,23 @@ def _get_hub_user_id(ctx: Context | None = None) -> str:
         except Exception:
             pass
     try:
+        from fastmcp.server.dependencies import get_http_request
+
+        req = get_http_request()
+        headers = getattr(req, "headers", None) if req is not None else None
+        if headers:
+            uid = headers.get("x-hub-user-id") or headers.get("X-Hub-User-Id")
+            if uid and str(uid).strip():
+                return str(uid).strip()
+    except Exception:
+        pass
+    try:
         from fastmcp.server.dependencies import get_http_headers
 
-        headers = get_http_headers() or {}
+        try:
+            headers = get_http_headers(include_all=True) or {}
+        except TypeError:
+            headers = get_http_headers() or {}
         uid = headers.get("x-hub-user-id") or headers.get("X-Hub-User-Id")
         if uid and str(uid).strip():
             return str(uid).strip()
