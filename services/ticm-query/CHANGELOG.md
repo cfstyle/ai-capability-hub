@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.3 (2026-12-11)
+
+- **修复个人凭据头读取为空导致写入误报 `INVALID_CREDENTIALS`**：`server.py` 调整为优先导入独立 `fastmcp`（与 `db-query` / `rgone-portal` / `xiaomishu` 保持一致），避免命中 `mcp.server.fastmcp` 导致与 `fastmcp.server.dependencies` 请求上下文隔离；`ticm_live.get_hub_http_headers()` 优先使用 `get_http_request().headers` 并回退 `get_http_headers(include_all=True)`；`get_personal_ticm_credentials()` 兼容 `ticm_userid`/`ticm_password` 与 `username`/`password` 两种键名。
+
 ## v1.2.2 (2026-12-11)
 
 - **开放 29 列业务字段二次确认覆盖能力**：`prepare_bond_deal_import` 的 `deals` 与输入表格不再锁死派生字段，支持按笔显式覆盖 `投资组合*`（含 `投资组合`/`投组`/`portfolio` 等别名）、`金融资产分类`、`业务模式`、`指定为FVTPL`、`指定原因`、`申请事由*`、`结算方式*`、`清算类型*` 等 17 个业务列（未传时仍按原默认规则自动填充）。

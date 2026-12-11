@@ -8,20 +8,20 @@ import os
 from typing import Any
 
 try:
-    from mcp.server.mcpserver import Context, MCPServer
-except ModuleNotFoundError as exc:
-    if exc.name != "mcp.server.mcpserver":
-        raise
+    from fastmcp import Context, FastMCP
     MCPServer = None
+except ModuleNotFoundError:
     try:
-        from mcp.server.fastmcp import Context, FastMCP
+        from mcp.server.mcpserver import Context, MCPServer
+        FastMCP = None
     except ModuleNotFoundError:
-        from fastmcp import Context, FastMCP
+        MCPServer = None
+        from mcp.server.fastmcp import Context, FastMCP
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-SERVICE_VERSION = "1.2.2"
+SERVICE_VERSION = "1.2.3"
 
 from bond_import import (
     BondImportLedger,
@@ -34,22 +34,17 @@ from calibers import (
     validate_date,
 )
 from db import TICMRepository, _parse_bool
-from ticm_live import LiveTICMClient, MODULES, TICMError, resolve_ticm_credentials
+from ticm_live import LiveTICMClient, MODULES, TICMError, get_hub_http_headers, resolve_ticm_credentials
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 LOG = logging.getLogger("ticm_query.server")
 
 
 def _get_hub_user_id() -> str:
-    try:
-        from fastmcp.server.dependencies import get_http_headers
-
-        headers = get_http_headers() or {}
-        uid = headers.get("x-hub-user-id") or headers.get("X-Hub-User-Id")
-        if uid and str(uid).strip():
-            return str(uid).strip()
-    except Exception:
-        pass
+    headers = get_hub_http_headers()
+    uid = headers.get("x-hub-user-id") or headers.get("X-Hub-User-Id")
+    if uid and str(uid).strip():
+        return str(uid).strip()
     return "anonymous"
 
 

@@ -125,9 +125,20 @@ class TICMAuthError(TICMError):
 def get_hub_http_headers() -> dict[str, str]:
     """安全读取 ACH 网关透传的 HTTP 请求头（离线/单测无请求上下文时返回空字典）。"""
     try:
+        from fastmcp.server.dependencies import get_http_request
+
+        req = get_http_request()
+        if req is not None and getattr(req, "headers", None):
+            return {str(k).lower(): str(v) for k, v in req.headers.items() if v is not None}
+    except Exception:
+        pass
+    try:
         from fastmcp.server.dependencies import get_http_headers
 
-        headers = get_http_headers() or {}
+        try:
+            headers = get_http_headers(include_all=True) or {}
+        except TypeError:
+            headers = get_http_headers() or {}
         return {str(k).lower(): str(v) for k, v in headers.items() if v is not None}
     except Exception:
         return {}
@@ -145,8 +156,8 @@ def get_personal_ticm_credentials() -> tuple[str, str]:
         return "", ""
     if not isinstance(parsed, dict):
         return "", ""
-    uid = str(parsed.get("ticm_userid") or "").strip()
-    pwd = str(parsed.get("ticm_password") or "")
+    uid = str(parsed.get("ticm_userid") or parsed.get("username") or "").strip()
+    pwd = str(parsed.get("ticm_password") or parsed.get("password") or "")
     return uid, pwd
 
 

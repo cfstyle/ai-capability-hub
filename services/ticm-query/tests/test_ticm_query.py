@@ -31,7 +31,7 @@ class TestTicmQueryCore(unittest.TestCase):
     def test_manifest_ach_schema_and_secrets(self) -> None:
         manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["service_id"], "ticm-query")
-        self.assertEqual(manifest["version"], "1.2.2")
+        self.assertEqual(manifest["version"], "1.2.3")
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")
@@ -521,6 +521,23 @@ class TestTicmBondImport(unittest.TestCase):
 
         os.environ["TICM_LEDGER_DB_PATH"] = "/custom/ledger.db"
         self.assertEqual(bond_import.BondImportLedger().db_path, Path("/custom/ledger.db"))
+
+
+
+    def test_fastmcp_import_priority_and_credential_header_compat(self):
+        srv_text = (SERVICE_DIR / "server.py").read_text(encoding="utf-8")
+        self.assertLess(
+            srv_text.index("from fastmcp import Context, FastMCP"),
+            srv_text.index("from mcp.server.fastmcp import Context, FastMCP"),
+            "server.py 必须优先导入独立 fastmcp，避免与 fastmcp.server.dependencies 请求上下文隔离",
+        )
+        manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn(f'SERVICE_VERSION = "{manifest["version"]}"', srv_text)
+
+        from unittest.mock import patch
+        fallback_hdrs = {"x-hub-user-credentials": json.dumps({"username": "u_legacy", "password": "p_legacy"})}
+        with patch.object(ticm_live, "get_hub_http_headers", return_value=fallback_hdrs):
+            self.assertEqual(ticm_live.get_personal_ticm_credentials(), ("u_legacy", "p_legacy"))
 
 
 if __name__ == "__main__":
