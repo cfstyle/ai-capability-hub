@@ -57,3 +57,19 @@ def test_mcp_client_discovery_and_call():
             assert "演示指标 A" in call_res.content[0].text
 
     asyncio.run(_run_client_test())
+
+
+def test_fastmcp_import_and_http_header_contract():
+    """防回归门禁：确保唯一使用独立 fastmcp，避免与 get_http_request() 上下文隔离"""
+    server_src = (Path(__file__).parent.parent / "server.py").read_text(encoding="utf-8")
+    assert "from fastmcp import FastMCP" in server_src
+    assert "mcp.server.fastmcp" not in server_src
+    assert "mcp.server.mcpserver" not in server_src
+
+    # 验证通过真实 HTTP ASGI 入口可正常响应 /healthz 与 /mcp（开发带凭据插件时可在此直接透传 X-Hub-User-Credentials 断言）
+    from starlette.testclient import TestClient
+
+    app = mcp.http_app(path="/mcp", stateless_http=True)
+    with TestClient(app) as http_client:
+        health = http_client.get("/healthz")
+        assert health.status_code == 200

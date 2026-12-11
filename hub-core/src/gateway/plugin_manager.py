@@ -154,13 +154,77 @@ class PluginManager:
                     name.replace("\\", "/") for name in file_list if not name.endswith("/")
                 }
                 has_quickstart = f"{prefix}QUICKSTART.md" in normalized_files
+                py_sources: Dict[str, str] = {}
+                for name in file_list:
+                    norm = name.replace("\\", "/")
+                    if norm.endswith("/") or not norm.endswith(".py"):
+                        continue
+                    rel = norm[len(prefix):] if (prefix and norm.startswith(prefix)) else norm
+                    if rel.startswith("tests/") or "/tests/" in rel:
+                        continue
+                    try:
+                        py_sources[rel] = zf.read(name).decode("utf-8", errors="ignore")
+                    except Exception:
+                        pass
                 return self._inspect_plugin_files(
                     zf.read(manifest_file), zf.read(server_file), prefix,
                     len(normalized_files),
                     has_quickstart=has_quickstart,
+                    py_sources=py_sources,
                 )
         except zipfile.BadZipFile:
             raise PluginValidationError("无效的 ZIP 压缩文件格式")
+
+    @staticmethod
+    def _validate_fastmcp_header_contract(
+        manifest: Dict[str, Any],
+        server_source: str,
+        py_sources: Dict[str, str],
+        warnings: List[str],
+    ) -> None:
+        """静态门禁：拦截 FastMCP 与 mcp.server.* 上下文隔离陷阱及凭据头读取缺陷。"""
+        all_sources = {"server.py": server_source, **py_sources}
+        uses_fastmcp_deps = any(
+            "fastmcp.server.dependencies" in src for src in all_sources.values()
+        )
+        if uses_fastmcp_deps:
+            idx_fastmcp = server_source.find("from fastmcp import")
+            legacy_positions = [
+                pos for pos in (
+                    server_source.find("from mcp.server.fastmcp import"),
+                    server_source.find("from mcp.server.mcpserver import"),
+                )
+                if pos != -1
+            ]
+            if legacy_positions and (idx_fastmcp == -1 or min(legacy_positions) < idx_fastmcp):
+                raise PluginValidationError(
+                    "检测到 FastMCP 上下文隔离隐患：插件调用了 fastmcp.server.dependencies 读取请求头，"
+                    "但 server.py 优先导入了 mcp.server.fastmcp/mcpserver（双包环境下将导致 "
+                    "X-Hub-User-Credentials 与 X-Hub-User-Id 恒为空）。"
+                    "请改为直接使用 'from fastmcp import FastMCP' 并通过 get_http_request().headers 读取请求头。"
+                )
+
+        tools = manifest.get("tools") or []
+        has_cred_tool = any(isinstance(t, dict) and bool(t.get("requires_credentials")) for t in tools)
+        if has_cred_tool:
+            reads_cred_header = any(
+                "x-hub-user-credentials" in src.lower() for src in all_sources.values()
+            )
+            if not reads_cred_header:
+                raise PluginValidationError(
+                    "manifest.json 声明了 requires_credentials=true 的工具，但源码中未检测到读取 "
+                    "X-Hub-User-Credentials 请求头的实现。请按规范通过 get_http_request().headers 读取个人凭据。"
+                )
+
+        uses_bare_get_headers = any(
+            "get_http_headers()" in src and "get_http_request" not in src and "include_all=True" not in src
+            for src in all_sources.values()
+        )
+        if uses_bare_get_headers:
+            warnings.append(
+                "检测到裸调用 get_http_headers()，建议改用 fastmcp.server.dependencies.get_http_request().headers"
+                "（或 get_http_headers(include_all=True)），避免网关自定义请求头被过滤"
+            )
 
     def _inspect_plugin_files(
         self,
@@ -169,6 +233,7 @@ class PluginManager:
         prefix: str,
         file_count: int,
         has_quickstart: bool = False,
+        py_sources: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         try:
             manifest = json.loads(manifest_bytes.decode("utf-8"))
@@ -184,12 +249,14 @@ class PluginManager:
             )
         env_schema = self.parse_env_schema(manifest)
         try:
-            compile(server_bytes.decode("utf-8"), "server.py", "exec")
+            server_source = server_bytes.decode("utf-8")
+            compile(server_source, "server.py", "exec")
         except (SyntaxError, UnicodeError) as exc:
             raise PluginValidationError(f"server.py 存在 Python 语法错误: {exc}") from exc
         warnings: List[str] = []
         if not has_quickstart:
             warnings.append("缺少 QUICKSTART.md（面向业务员工的快速上手教程），建议补充后再发布；老包可继续发布")
+        self._validate_fastmcp_header_contract(manifest, server_source, py_sources or {}, warnings)
         return {
             "valid": True,
             "service_id": service_id,
@@ -216,8 +283,19 @@ class PluginManager:
                 raise PluginValidationError(f"插件目录缺少有效的 {path.name}")
         manifest_bytes, server_bytes = (path.read_bytes() for path in files)
         has_quickstart = (directory / "QUICKSTART.md").is_file()
+        py_sources: Dict[str, str] = {}
+        for py_file in directory.rglob("*.py"):
+            rel = py_file.relative_to(directory).as_posix()
+            if rel.startswith("tests/") or "/tests/" in rel or py_file.is_symlink():
+                continue
+            try:
+                py_sources[rel] = py_file.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                pass
         return self._inspect_plugin_files(
-            manifest_bytes, server_bytes, "", len(files), has_quickstart=has_quickstart
+            manifest_bytes, server_bytes, "", len(files),
+            has_quickstart=has_quickstart,
+            py_sources=py_sources,
         )
 
     def extract_plugin(self, zip_bytes: bytes, target_service_id: str) -> Tuple[Path, Dict[str, Any]]:
