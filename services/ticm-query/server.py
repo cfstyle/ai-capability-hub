@@ -21,7 +21,7 @@ except ModuleNotFoundError as exc:
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-SERVICE_VERSION = "1.2.1"
+SERVICE_VERSION = "1.2.2"
 
 from bond_import import (
     BondImportLedger,
@@ -460,7 +460,7 @@ def prepare_bond_deal_import(
         xlsx_base64: CFETS 导出的成交查询 .xlsx 文件 Base64 字符串。
         pdf_files: 现券成交单 PDF 列表，每项为 {"filename": "...", "content_base64": "..."}。
         raw_texts: 成交单纯文本或纯文本列表（DSH 本地提取或人工粘贴，最省 Token）。
-        deals: 结构化成交单字典列表。
+        deals: 结构化成交单字典列表（支持显式传入并覆盖 29 列中的任意业务默认值，如 投资组合/投资组合*/portfolio、金融资产分类、业务模式、指定为FVTPL、指定原因、申请事由、结算方式、清算类型 等，未传时按默认规则派生）。
         user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
     hub_uid = _get_hub_user_id()

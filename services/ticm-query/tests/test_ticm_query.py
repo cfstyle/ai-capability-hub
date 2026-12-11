@@ -31,7 +31,7 @@ class TestTicmQueryCore(unittest.TestCase):
     def test_manifest_ach_schema_and_secrets(self) -> None:
         manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["service_id"], "ticm-query")
-        self.assertEqual(manifest["version"], "1.2.1")
+        self.assertEqual(manifest["version"], "1.2.2")
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")
@@ -337,6 +337,42 @@ class TestTicmBondImport(unittest.TestCase):
         client.set_token_for("u_bob", "tok_bob")
         self.assertEqual(client.get_token_for("u_alice"), "tok_alice")
         self.assertEqual(client.get_token_for("u_bob"), "tok_bob")
+
+
+    def test_deals_explicit_portfolio_and_accounting_overrides(self) -> None:
+        import bond_import
+        ledger = bond_import.BondImportLedger()
+        prep = bond_import.prepare_bond_deal_import_flow(
+            hub_user_id="emp_override",
+            ledger=ledger,
+            deals=[
+                {
+                    "成交时间": "2026-12-11 15:00:07",
+                    "代码": "2605254",
+                    "本方方向": "买入",
+                    "本方交易员": "陈萌萌",
+                    "对手方": "工银瑞信基金管理有限公司",
+                    "净价": 105.2055,
+                    "券面总额(万)": 3000,
+                    "清算速度": "T+0",
+                    "成交编号": "CBT20261211311543",
+                    "投资组合": "320622900-BOND-江苏如皋农村商业银行股份有限公司-债券投资",
+                    "金融资产分类": "AC",
+                    "业务模式": "收取合同现金流量",
+                    "指定为FVTPL": "否",
+                    "申请事由": "地方债配置买入",
+                }
+            ],
+        )
+        self.assertEqual(prep["status"], "ready")
+        self.assertEqual(prep["ready_count"], 1)
+        row = prep["preview_rows"][0]
+        self.assertEqual(row["投资组合*"], "320622900-BOND-江苏如皋农村商业银行股份有限公司-债券投资")
+        self.assertEqual(row["金融资产分类"], "AC")
+        self.assertEqual(row["业务模式"], "收取合同现金流量")
+        self.assertEqual(row["指定为FVTPL"], "否")
+        self.assertEqual(row["申请事由*"], "地方债配置买入")
+        self.assertEqual(row["对手方*"], "工银瑞信基金管理有限公司")
 
     def test_submit_sppi_retry_freeze_noop_and_token_ownership(self) -> None:
         from unittest.mock import patch

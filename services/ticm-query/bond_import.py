@@ -172,9 +172,30 @@ def _parse_positive_float(raw_val: Any, field_label: str, seq: int) -> float:
     return val
 
 
+OVERRIDE_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
+    "交易场所*": ("交易场所*", "交易场所", "market"),
+    "交易类型*": ("交易类型*", "交易类型", "trade_type"),
+    "是否区间审批*": ("是否区间审批*", "是否区间审批", "range_approval"),
+    "券面下限（万元）": ("券面下限（万元）", "券面下限(万元)", "券面下限"),
+    "券面上限（万元）": ("券面上限（万元）", "券面上限(万元)", "券面上限"),
+    "清算类型*": ("清算类型*", "清算类型", "settle_type"),
+    "净价下限（元/百元面值）": ("净价下限（元/百元面值）", "净价下限"),
+    "净价上限（元/百元面值）": ("净价上限（元/百元面值）", "净价上限"),
+    "结算方式*": ("结算方式*", "结算方式", "settle_method"),
+    "申请事由*": ("申请事由*", "申请事由", "reason"),
+    "投资组合*": ("投资组合*", "投资组合", "投组", "投资组别", "投资账户", "组合", "portfolio"),
+    "指定为FVTPL": ("指定为FVTPL", "FVTPL", "fvtpl"),
+    "业务模式": ("业务模式", "business_model"),
+    "指定原因": ("指定原因", "fvtpl_reason"),
+    "金融资产分类": ("金融资产分类", "资产分类", "account_class", "asset_class"),
+    "卖空券面（万元）": ("卖空券面（万元）", "卖空券面(万元)", "卖空券面"),
+    "费用金额（元）": ("费用金额（元）", "费用金额(元)", "费用金额", "fee"),
+}
+
+
 def _normalize_structured_deal(raw: dict[str, Any]) -> dict[str, Any]:
-    """统一结构化字段别名（兼容中文列名与英文键名）。"""
-    return {
+    """统一结构化字段别名（兼容中文列名与英文键名），并保留所有可选覆盖字段供用户二次确认调整。"""
+    normalized: dict[str, Any] = {
         "成交编号": str(raw.get("成交编号") or raw.get("deal_id") or "").strip(),
         "成交时间": raw.get("成交时间") or raw.get("trade_date") or raw.get("deal_date") or "",
         "代码": str(raw.get("代码") or raw.get("bond_code") or "").strip(),
@@ -191,6 +212,16 @@ def _normalize_structured_deal(raw: dict[str, Any]) -> dict[str, Any]:
         "本方": str(raw.get("本方") or raw.get("our_party") or "").strip(),
         "对手方交易员": str(raw.get("对手方交易员") or raw.get("cp_trader") or "").strip(),
     }
+    overrides: dict[str, Any] = {}
+    for col_name, aliases in OVERRIDE_COLUMN_ALIASES.items():
+        for key in aliases:
+            if key in raw and raw[key] is not None:
+                val = raw[key]
+                overrides[col_name] = val.strip() if isinstance(val, str) else val
+                break
+    if overrides:
+        normalized["_overrides"] = overrides
+    return normalized
 
 
 def _parse_text_deal(text: str, source_name: str = "text") -> dict[str, Any]:
@@ -392,6 +423,24 @@ def convert_to_29col_row(
             "投资组合*": sell_portfolio,
             "卖空券面（万元）": amount_wan,
         })
+
+    # 允许用户/表格显式覆盖任意业务可选字段（含投资组合、金融资产分类、业务模式、FVTPL、申请事由、结算方式等）
+    explicit_overrides = item.get("_overrides") if isinstance(item.get("_overrides"), dict) else {}
+    for col_name, aliases in OVERRIDE_COLUMN_ALIASES.items():
+        if col_name in explicit_overrides:
+            row[col_name] = explicit_overrides[col_name]
+            continue
+        for key in aliases:
+            if key in item and item[key] is not None:
+                val = item[key]
+                if isinstance(val, str):
+                    if val.strip():
+                        row[col_name] = val.strip()
+                        break
+                else:
+                    row[col_name] = val
+                    break
+
     if cp_note:
         row["_cp_note"] = cp_note
     return row, None
