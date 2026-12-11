@@ -83,7 +83,7 @@ def test_mock_mode_all_seven_tools_and_healthz(monkeypatch: pytest.MonkeyPatch) 
     hz_resp = asyncio.run(server.healthz(None))  # type: ignore[arg-type]
     assert hz_resp.status_code == 200
     hz = json.loads(hz_resp.body.decode("utf-8"))
-    assert hz["version"] == "2.0.2"
+    assert hz["version"] == "2.0.3"
     assert hz["mode"] == "mock"
     assert hz["bridge_configured"] is False
     assert hz["overview"]["ok"] is True
@@ -141,7 +141,7 @@ def test_proxy_forwarding_all_tools_headers_and_healthz(monkeypatch: pytest.Monk
 
     hz_resp = asyncio.run(server.healthz(None))  # type: ignore[arg-type]
     hz = json.loads(hz_resp.body.decode("utf-8"))
-    assert hz["version"] == "2.0.2"
+    assert hz["version"] == "2.0.3"
     assert hz["mode"] == "proxy"
     assert hz["bridge_configured"] is True
     assert hz["overview"]["policy_count"] == 307
