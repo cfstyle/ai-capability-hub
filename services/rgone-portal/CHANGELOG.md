@@ -1,5 +1,10 @@
 # 变更日志 (rgone-portal)
 
+## v1.0.3 (2026-12-14)
+
+- 新增 `create_analysis_share` 工具，支持将分析报告、巡检结论与图表生成 RgOne 行内可交互短链（`/s/xxxx`），供浏览或配合小秘书卡片推送。
+- 新增 `RGONE_PUBLIC_URL` 环境变量兜底：显式配置时统一使用该基址拼接 `/s/{short_code}`。
+
 ## v1.0.2 (2026-12-14)
 
 - 补充 `QUICKSTART.md` 快速上手教程与工具路由 Docstring 引导，并统一 `manifest.json` 的 `author` 元数据声明。

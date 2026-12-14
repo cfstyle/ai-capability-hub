@@ -305,7 +305,7 @@ async def create_analysis_share(
     data = resp.json()
     short_code = data.get("short_code", "")
     share_link = data.get("share_url", "")
-    if RGONE_PUBLIC_URL and short_code and ("backend:" in share_link or "127.0.0.1" in share_link):
+    if RGONE_PUBLIC_URL and short_code:
         share_link = f"{RGONE_PUBLIC_URL}/s/{short_code}"
 
     return {

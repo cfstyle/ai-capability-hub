@@ -147,3 +147,127 @@ def test_send_wecom_to_self_valid_emp_no_forwards_exact_touser(monkeypatch: pyte
     assert result["mock"] is False
     assert recorder.call_count == 1
     assert recorder.payloads[0]["touser"] == "06700956"
+
+
+def test_normalize_allowed_hosts_handles_protocol_and_port() -> None:
+    hosts = server._normalize_allowed_hosts("http://one.rg:8001/s, https://10.20.1.2, 10.20.1.3:8080/path")
+    assert hosts == {"one.rg", "10.20.1.2", "10.20.1.3"}
+
+
+def test_build_card_desp_boundary_512_bytes() -> None:
+    fixed_time = datetime(2026, 12, 14, 8, 30, 0, tzinfo=timezone(timedelta(hours=8)))
+    head = server._build_card_desp("标题", "", now_bj=fixed_time)
+    head_bytes = server._utf8_len(head)
+    exact_body = "a" * (512 - head_bytes)
+    exact_out = server._build_card_desp("标题", exact_body, now_bj=fixed_time)
+    assert server._utf8_len(exact_out) == 512
+    assert not exact_out.endswith("…")
+
+    over_body = "a" * (512 - head_bytes + 5)
+    over_out = server._build_card_desp("标题", over_body, now_bj=fixed_time)
+    assert server._utf8_len(over_out) <= 512
+    assert over_out.endswith("…")
+
+
+def test_send_wecom_card_whitelist_dlp_and_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "MOCK_MODE", False)
+    monkeypatch.setattr(server, "get_http_request", lambda: SimpleNamespace(headers={"X-Hub-User-Id": "06700956"}))
+    monkeypatch.setattr(
+        server,
+        "XIAOMISHU_CARD_ALLOWED_HOSTS",
+        server._normalize_allowed_hosts("http://one.rg:8001, 10.20.1.5"),
+    )
+
+    # 非白名单域名拦截
+    bad_url = asyncio.run(
+        server.send_wecom_card_to_self(title="巡检", desp="正常内容", url="https://evil.com/s/1")
+    )
+    assert bad_url["success"] is False
+    assert bad_url["error_code"] == "INVALID_PARAMS"
+
+    # DLP 敏感信息拦截
+    bad_dlp = asyncio.run(
+        server.send_wecom_card_to_self(title="巡检", desp="客户手机 13800138000 异常", url="http://one.rg/s/1")
+    )
+    assert bad_dlp["success"] is False
+    assert bad_dlp["error_code"] == "INVALID_PARAMS"
+    assert "手机号" in bad_dlp["message"]
+
+    # dry_run 通过且不消费频控
+    server._CARD_RATE_RECORDS.clear()
+    server._CARD_DEDUPE_CACHE.clear()
+    dry = asyncio.run(
+        server.send_wecom_card_to_self(
+            title="批处理巡检",
+            desp="昨日全部正常",
+            url="http://one.rg/s/AbCd1234",
+            dry_run=True,
+        )
+    )
+    assert dry["success"] is True
+    assert dry["dry_run"] is True
+    assert dry["payload"]["touser"] == "06700956"
+    assert server._CARD_RATE_RECORDS == {}
+    assert server._CARD_DEDUPE_CACHE == {}
+
+
+def test_send_wecom_card_three_layer_and_quota_accounting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "MOCK_MODE", False)
+    monkeypatch.setattr(server, "XIAOMISHU_CARD_PUSH_URL", "http://gateway.internal/001002")
+    monkeypatch.setattr(server, "XIAOMISHU_CARD_ALLOWED_HOSTS", {"one.rg"})
+    monkeypatch.setattr(server, "get_http_request", lambda: SimpleNamespace(headers={"X-Hub-User-Id": "06700956"}))
+    server._CARD_RATE_RECORDS.clear()
+    server._CARD_DEDUPE_CACHE.clear()
+
+    responses: list[Any] = [
+        httpx.Response(200, json={"flag": False, "remark": "api_id:001002 拒绝访问"}),
+        httpx.Response(200, json={"flag": True, "data": {"errcode": 40003, "errmsg": "invalid user"}}),
+        httpx.Response(200, json={"flag": True, "data": {"errcode": 0, "invaliduser": "06700956"}}),
+        httpx.TimeoutException("Read timed out"),
+    ]
+
+    class _SeqAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def post(self, _url: str, **_kwargs):
+            nxt = responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _SeqAsyncClient)
+
+    # 1. 网关 flag=false 拒绝：不计入去重/频控
+    r1 = asyncio.run(server.send_wecom_card_to_self(title="巡检1", desp="内容A", url="http://one.rg/s/1"))
+    assert r1["success"] is False
+    assert r1["error_code"] == "DOWNSTREAM_ERROR"
+    assert "001002" in r1["message"]
+    assert server._CARD_DEDUPE_CACHE == {}
+
+    # 2. 同内容重试，网关受理但企微 errcode!=0 -> 计入去重，返回 DOWNSTREAM_ERROR
+    r2 = asyncio.run(server.send_wecom_card_to_self(title="巡检1", desp="内容A", url="http://one.rg/s/1"))
+    assert r2["success"] is False
+    assert r2["error_code"] == "DOWNSTREAM_ERROR"
+    assert "40003" in r2["message"]
+    assert len(server._CARD_DEDUPE_CACHE) == 1
+
+    # 3. 不同内容，flag=true 但 invaliduser 非空 -> PARTIAL_DELIVERY
+    r3 = asyncio.run(server.send_wecom_card_to_self(title="巡检2", desp="内容B", url="http://one.rg/s/2"))
+    assert r3["success"] is False
+    assert r3["error_code"] == "PARTIAL_DELIVERY"
+
+    # 4. 超时 -> 计入去重，再次发送同内容触发 RATE_LIMITED
+    r4 = asyncio.run(server.send_wecom_card_to_self(title="巡检3", desp="内容C", url="http://one.rg/s/3"))
+    assert r4["success"] is False
+    assert r4["error_code"] == "DOWNSTREAM_UNAVAILABLE"
+
+    r4_dup = asyncio.run(server.send_wecom_card_to_self(title="巡检3", desp="内容C", url="http://one.rg/s/3"))
+    assert r4_dup["success"] is False
+    assert r4_dup["error_code"] == "RATE_LIMITED"

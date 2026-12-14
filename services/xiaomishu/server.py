@@ -72,12 +72,25 @@ DEFAULT_EMP_NO_PATTERN = r"^[0-9]{6,10}$"
 XIAOMISHU_EMP_NO_PATTERN = os.getenv("XIAOMISHU_EMP_NO_PATTERN", DEFAULT_EMP_NO_PATTERN).strip() or DEFAULT_EMP_NO_PATTERN
 _FORBIDDEN_SEPARATORS = ("|", ",", "，", ";", "；", "、")
 
+def _normalize_allowed_hosts(raw: str) -> set[str]:
+    hosts: set[str] = set()
+    for item in (raw or "").split(","):
+        token = item.strip()
+        if not token:
+            continue
+        if "://" in token:
+            host = (urlparse(token).hostname or "").strip().lower()
+        else:
+            host = token.split("/", 1)[0].split(":", 1)[0].strip().lower()
+        if host:
+            hosts.add(host)
+    return hosts
+
+
 XIAOMISHU_CARD_PUSH_URL = os.getenv("XIAOMISHU_CARD_PUSH_URL", "").strip()
-XIAOMISHU_CARD_ALLOWED_HOSTS = {
-    h.strip().lower()
-    for h in os.getenv("XIAOMISHU_CARD_ALLOWED_HOSTS", "").split(",")
-    if h.strip()
-}
+XIAOMISHU_CARD_ALLOWED_HOSTS = _normalize_allowed_hosts(
+    os.getenv("XIAOMISHU_CARD_ALLOWED_HOSTS", "one.rg")
+)
 XIAOMISHU_CARD_DAILY_LIMIT = _env_int("XIAOMISHU_CARD_DAILY_LIMIT", 20)
 XIAOMISHU_CARD_HOURLY_LIMIT = _env_int("XIAOMISHU_CARD_HOURLY_LIMIT", 5)
 
@@ -112,6 +125,8 @@ async def healthz(_request: Request) -> JSONResponse:
             "version": SERVICE_VERSION,
             "mock_mode": MOCK_MODE,
             "upstream_configured": bool(XIAOMISHU_PUSH_URL),
+            "card_upstream_configured": bool(XIAOMISHU_CARD_PUSH_URL),
+            "card_allowed_hosts": sorted(XIAOMISHU_CARD_ALLOWED_HOSTS),
             "content_type": XIAOMISHU_API_CONTENT_TYPE,
             "msg_source": XIAOMISHU_MSG_SOURCE,
             "timestamp": datetime.now(BEIJING_TZ).isoformat(),
@@ -436,10 +451,13 @@ def _build_card_desp(title: str, desp: str, now_bj: Optional[datetime] = None) -
     ts = (now_bj or datetime.now(BEIJING_TZ)).strftime("%Y-%m-%d %H:%M:%S")
     source = XIAOMISHU_MSG_SOURCE or "RgOne"
     head = f"时间: {ts}\n标题: {title}\n来源: {source}\n-----------详情如下-----------\n"
+    clean_desp = desp.strip()
+    if _utf8_len(head + clean_desp) <= 512:
+        return head + clean_desp
     if _utf8_len(head) >= 512:
         return head[:160]
     out = ""
-    for ch in desp.strip():
+    for ch in clean_desp:
         if _utf8_len(head + out + ch + "…") > 512:
             out += "…"
             break
@@ -472,6 +490,7 @@ def _check_card_dlp(text: str) -> Optional[str]:
 
 
 def _check_card_rate_and_dedupe(emp_no: str, title: str, desp: str) -> Optional[str]:
+    """只读检查去重与频控，不写入记账状态。"""
     now_ts = datetime.now(timezone.utc).timestamp()
     dedupe_key = hashlib.sha256(f"{emp_no}|{title}|{desp}".encode("utf-8")).hexdigest()
     # 清理过期去重记录
@@ -486,11 +505,17 @@ def _check_card_rate_and_dedupe(emp_no: str, title: str, desp: str) -> Optional[
         return f"已触发每小时 {XIAOMISHU_CARD_HOURLY_LIMIT} 条卡片推送上限，请稍后再试。"
     if len(records) >= XIAOMISHU_CARD_DAILY_LIMIT:
         return f"已触发每日 {XIAOMISHU_CARD_DAILY_LIMIT} 条卡片推送上限，请明日再试。"
+    return None
 
+
+def _record_card_rate_and_dedupe(emp_no: str, title: str, desp: str) -> None:
+    """在确认发起实际网关请求后写入去重与频控记账。"""
+    now_ts = datetime.now(timezone.utc).timestamp()
+    dedupe_key = hashlib.sha256(f"{emp_no}|{title}|{desp}".encode("utf-8")).hexdigest()
+    records = [ts for ts in _CARD_RATE_RECORDS.get(emp_no, []) if now_ts - ts < 86400]
     records.append(now_ts)
     _CARD_RATE_RECORDS[emp_no] = records
     _CARD_DEDUPE_CACHE[dedupe_key] = now_ts
-    return None
 
 
 def _map_card_gateway_remark(remark: str) -> str:
@@ -523,6 +548,7 @@ async def send_wecom_card_to_self(
 
     适用场景：定时巡检结论提醒、指标简报推送、AI 分析报告通知。若需要让员工点开卡片查看完整图表与长报告，请先调用 create_analysis_share 生成短链，再将返回的 share_url 作为本工具的 url 参数。
     触发关键词：小秘书卡片、发卡片给我、推送报告卡片、定时巡检通知、带链接发小秘书。
+    工具优先级：当用户需要将分析结论、巡检结果或报告以带跳转链接的卡片形式推送到企业微信小秘书时，**优先调用本工具**。
 
     Args:
         title: 卡片标题（必填，一句话纯文本，不超过 40 字，不要换行）。
@@ -589,11 +615,11 @@ async def send_wecom_card_to_self(
     if dry_run:
         return {"success": True, "dry_run": True, "payload": body, "message": "本地校验通过（dry_run 未实际发送）。"}
 
-    limit_msg = _check_card_rate_and_dedupe(emp_no, clean_title, clean_desp)
-    if limit_msg:
-        return {"success": False, "error_code": "RATE_LIMITED", "message": limit_msg}
-
     if MOCK_MODE:
+        limit_msg = _check_card_rate_and_dedupe(emp_no, clean_title, clean_desp)
+        if limit_msg:
+            return {"success": False, "error_code": "RATE_LIMITED", "message": limit_msg}
+        _record_card_rate_and_dedupe(emp_no, clean_title, clean_desp)
         mock_msg_id = f"mock-xms-card-{uuid.uuid4().hex[:12]}"
         logger.info("[MOCK] 小秘书卡片推送成功: touser=%s, title=%s, msg_id=%s", touser, clean_title, mock_msg_id)
         return {"success": True, "mock": True, "data": {"msg_id": mock_msg_id, **body}, "message": f"[模拟模式] 已向本人（{touser}）推送小秘书卡片。"}
@@ -604,6 +630,10 @@ async def send_wecom_card_to_self(
             "error_code": "DOWNSTREAM_UNAVAILABLE",
             "message": "尚未配置小秘书卡片网关地址（XIAOMISHU_CARD_PUSH_URL），请在后台补充后重启服务。",
         }
+
+    limit_msg = _check_card_rate_and_dedupe(emp_no, clean_title, clean_desp)
+    if limit_msg:
+        return {"success": False, "error_code": "RATE_LIMITED", "message": limit_msg}
 
     request_kwargs: dict[str, Any] = {"json": body}
     extra_headers = _build_extra_headers()
@@ -616,6 +646,8 @@ async def send_wecom_card_to_self(
         async with httpx.AsyncClient(trust_env=False, timeout=timeout_sec) as client:
             resp = await client.post(XIAOMISHU_CARD_PUSH_URL, **request_kwargs)
     except httpx.TimeoutException:
+        # 超时结果未知，记入去重与频控防止短时间内重复打扰
+        _record_card_rate_and_dedupe(emp_no, clean_title, clean_desp)
         return {"success": False, "error_code": "DOWNSTREAM_UNAVAILABLE", "message": "小秘书卡片网关超时，结果未知且未自动重试（避免重复打扰）。"}
     except httpx.RequestError as exc:
         logger.error("调用小秘书卡片网关网络异常: touser=%s, err=%s", touser, exc)
@@ -629,10 +661,13 @@ async def send_wecom_card_to_self(
     except ValueError:
         return {"success": False, "error_code": "DOWNSTREAM_ERROR", "message": "小秘书卡片网关返回非 JSON 响应。"}
 
-    # L1：网关信封 flag
+    # L1：网关信封 flag（被网关拒绝不记入去重/频控）
     if env.get("flag") is not True:
         reason = _map_card_gateway_remark(str(env.get("remark") or ""))
         return {"success": False, "error_code": "DOWNSTREAM_ERROR", "message": f"小秘书卡片推送被拒绝：{reason}"}
+
+    # 网关已受理投递，记入去重与频控
+    _record_card_rate_and_dedupe(emp_no, clean_title, clean_desp)
 
     # L2 / L3：上游企微 errcode 与 invaliduser
     upstream = env.get("data") if isinstance(env.get("data"), dict) else {}
