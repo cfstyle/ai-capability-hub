@@ -74,6 +74,11 @@ class HubConfig(BaseSettings):
         default="ai-capability-hub",
         description="Hub 自签 MCP Token 签发者标识 (iss)",
     )
+    ide_token_expire_days: int = Field(
+        default=0,
+        ge=0,
+        description="ide-client 长效 MCP Token 有效期（天，0 表示永久有效，仅受停用/离职水位线吊销；正整数表示按 iat 起算天数）",
+    )
     trust_rgone_admin_jwt: bool = Field(
         default=True,
         description="是否信任 RgOne 管理员 JWT 映射为 hub:admin",

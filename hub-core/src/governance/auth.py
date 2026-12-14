@@ -109,6 +109,16 @@ def _get_auth_settings() -> Dict[str, Any]:
     if hub_env == "production" and (not mcp_secret or mcp_secret == DEV_MCP_JWT_DEFAULT):
         raise ValueError("HUB_MCP_JWT_SECRET must be set to a non-default secret in production")
 
+    ide_days_env = os.getenv("HUB_IDE_TOKEN_EXPIRE_DAYS")
+    default_ide_days = max(0, int(getattr(cfg, "ide_token_expire_days", 0) or 0))
+    if ide_days_env is not None and ide_days_env.strip():
+        try:
+            ide_token_expire_days = max(0, int(ide_days_env.strip()))
+        except ValueError:
+            ide_token_expire_days = default_ide_days
+    else:
+        ide_token_expire_days = default_ide_days
+
     return {
         "hub_env": hub_env,
         "mcp_secret": mcp_secret,
@@ -116,6 +126,7 @@ def _get_auth_settings() -> Dict[str, Any]:
         "hub_issuer": hub_issuer,
         "rgone_issuer": rgone_issuer,
         "trust_rgone_admin": trust_rgone_admin,
+        "ide_token_expire_days": ide_token_expire_days,
     }
 
 
@@ -130,24 +141,29 @@ def create_access_token(
     user_id: str,
     client_id: str = "ide-client",
     scopes: Optional[List[str]] = None,
-    expires_delta_days: int = 30,
+    expires_delta_days: Optional[int] = None,
 ) -> str:
     """为指定用户和客户端签发带 iss 标识的 Hub JWT 访问令牌"""
     if scopes is None:
         scopes = USER_SCOPES.copy()
 
     auth_cfg = _get_auth_settings()
+    if expires_delta_days is None:
+        ttl_days = auth_cfg["ide_token_expire_days"] if client_id == "ide-client" else 30
+    else:
+        ttl_days = expires_delta_days
+
     now = datetime.now(timezone.utc)
     iat = int(now.timestamp())
-    exp = int((now + timedelta(days=expires_delta_days)).timestamp())
-    payload = {
+    payload: Dict[str, Any] = {
         "sub": user_id,
         "iss": auth_cfg["hub_issuer"],
         "client_id": client_id,
         "scopes": scopes,
-        "exp": exp,
         "iat": iat,
     }
+    if ttl_days > 0:
+        payload["exp"] = int((now + timedelta(days=ttl_days)).timestamp())
     encoded = jwt.encode(payload, auth_cfg["mcp_secret"], algorithm=_JWT_ALGORITHM)
     if isinstance(encoded, bytes):
         return encoded.decode("utf-8")
@@ -174,16 +190,34 @@ def verify_token(token: str) -> TokenPayload:
                 token,
                 auth_cfg["mcp_secret"],
                 algorithms=[_JWT_ALGORITHM],
+                options={"verify_exp": False},
             )
             sub = str(payload.get("sub") or "").strip()
             if not sub:
                 raise ValueError("Missing token subject (sub)")
+            cid = str(payload.get("client_id") or "")
+            raw_exp = int(payload.get("exp") or 0)
+            raw_iat = int(payload.get("iat") or 0)
+            now_ts = int(datetime.now(timezone.utc).timestamp())
+            ide_days = auth_cfg["ide_token_expire_days"]
+            if cid == "ide-client" and raw_iat > 0:
+                if ide_days == 0:
+                    # 0 表示永久有效（仍严格校验签名与停用/离职吊销水位线），历史 30 天老 Token 同步无感永久有效
+                    effective_exp = 2147483647
+                else:
+                    effective_exp = max(raw_exp, raw_iat + ide_days * 86400)
+                    if now_ts > effective_exp:
+                        raise ValueError("Token has expired")
+            else:
+                effective_exp = raw_exp
+                if raw_exp <= 0 or now_ts > raw_exp:
+                    raise ValueError("Token has expired")
             return TokenPayload(
                 sub=sub,
-                client_id=str(payload.get("client_id") or ""),
+                client_id=cid,
                 scopes=list(payload.get("scopes") or []),
-                exp=int(payload.get("exp") or 0),
-                iat=int(payload.get("iat") or 0),
+                exp=effective_exp,
+                iat=raw_iat,
                 iss=iss,
                 name=str(payload.get("name") or ""),
             )
