@@ -145,7 +145,8 @@ def test_xiaomishu_publish_and_self_message_in_mock_mode(isolated_hub):
     package = buffer.getvalue()
     inspected = plugin_manager.inspect_plugin_zip(package)
     assert inspected["valid"] and inspected["service_id"] == "xiaomishu"
-    assert inspected["version"] == "1.0.2"
+    expected_version = json.loads((plugin_directory / "manifest.json").read_text(encoding="utf-8"))["version"]
+    assert inspected["version"] == expected_version
     assert inspected["env_schema"]
     assert inspected["tools"][0]["requires_credentials"] is False
 

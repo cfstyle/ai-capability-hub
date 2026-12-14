@@ -1,6 +1,6 @@
-# daas-query v2.2.0（星环 DAAS 口径血缘与只读查询 MCP）
+# daas-query v2.3.2（星环 DAAS 口径血缘与只读查询 MCP）
 
-基于共享引擎 (`engine.py`)、策略治理模块 (`policy.py` + `rules/*.json`) 与 FastMCP (`streamable-http`) 构建的纯 Python 代理服务，直接运行于 ACH 共享底座 `mcp-runner:latest` 托管进程中（无需独立 JRE 容器），统一对接 `sp-manager-backend` 的 9 个内部只读 MCP 桥接接口。
+基于共享引擎 (`engine.py`)、策略治理模块 (`policy.py` + `rules/*.json` 动态受众发现，支持 `tech` / `executive` / `branch` / `hr` 等模式，并衍生一核多壳服务 `daas-hr`) 与独立 `FastMCP` (`streamable-http`) 构建的纯 Python 代理服务，直接运行于 ACH 共享底座 `mcp-runner:latest` 托管进程中（无需独立 JRE 容器），统一对接 `sp-manager-backend` 的 9 个内部只读 MCP 桥接接口（全部工具均支持传入 `user_question` 审计提问字段）。
 
 ## 9 个 L1 受控只读工具
 

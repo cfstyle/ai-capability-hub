@@ -1,5 +1,10 @@
 # 变更日志 (daas-query)
 
+## v2.3.2 (2026-12-14)
+
+- **严格对齐 ACH 插件开发红线**：移除 `mcp.server.fastmcp` / `mcp.server.mcpserver` 回退分支，唯一使用独立 `from fastmcp import Context, FastMCP`。
+- **元数据与依赖对齐**：`manifest.json` 补齐 `manifest_version` 与 `author` 声明，`requirements.txt` 对齐 `fastmcp>=2.0.0`，并同步 `user_question` 审计文档说明。
+
 ## v2.3.1 (2026-12-09)
 
 - **审计提问留痕增强**：为 `search_golden_sql`、`search_sp_catalog`、`trace_sp_lineage`、`get_sp_detail`、`diagnose_sp_changes` 补充可选参数 `user_question: str = ""`（`execute_readonly_query` 已内置），引导大模型传入用户原始提问供网关合规审计留痕。

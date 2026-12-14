@@ -222,7 +222,9 @@ async def ticm__portfolio_summary() -> dict:
 1. **密码失效或登录失败**：若下游业务系统认证失败，插件必须返回结构化错误 `{"success": False, "error_code": "INVALID_CREDENTIALS", "message": "业务系统用户名或密码错误"}`。
 2. **改密与解绑即时失效**：当用户在门户修改密码或点击解绑时，Hub 会自动递增该用户的 `credential_version`。下次调用时请求头携带更新后的版本号，微服务因本地 `session_key` 不匹配自动清空旧会话并重新认证，杜绝旧 Session 残留。
 
-### 4.5 开发者凭据安全红线
+### 4.5 开发者凭据与框架安全红线
 1. ❌ **严禁把密码声明为工具函数的输入参数**：AI 会在提示词中向终端用户索要明文密码，或将密码记录在对话日志中。
 2. ❌ **严禁在 `manifest.json`、源码或配置文件中写入真实凭据**。
 3. ❌ **严禁用全局静态变量共享下游 Session**：必须按调用者工号严格隔离。
+4. ❌ **严禁混用 `mcp.server.fastmcp` / `mcp.server.mcpserver` 与 `fastmcp.server.dependencies`**：共享底座同时装有 `fastmcp` 与官方 `mcp`，`server.py` 必须唯一使用 `from fastmcp import FastMCP`，并统一通过 `get_http_request().headers` 读取 `X-Hub-User-Id` / `X-Hub-User-Credentials`（管理端上传 ZIP 时将自动静态拦截混用包）。
+5. ❌ **严禁工具函数手动 `json.dumps` 返回字符串**：必须直接返回结构化 `dict`，确保网关审计与错误码识别链路正常工作。

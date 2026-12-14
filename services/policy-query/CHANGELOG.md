@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.0.4 (2026-12-14)
+- **严格对齐 ACH 插件开发红线**：移除 `mcp.server.fastmcp` / `mcp.server.mcpserver` 回退分支，唯一使用独立 `from fastmcp import Context, FastMCP`。
+- **元数据对齐**：补齐 `manifest.json` 的 `manifest_version` 字段并同步版本号至 `2.0.4`。
+
 ## v2.0.3 (2026-12-11)
 - **修复 FastMCP 框架导入顺序与请求头读取**：`server.py` 改为优先导入独立 `fastmcp`（避免命中 `mcp.server.fastmcp` 导致与 `fastmcp.server.dependencies` 上下文隔离），`_get_hub_user_id()` 优先读取 `get_http_request().headers` 并兼容回退 `get_http_headers(include_all=True)`。
 - **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `2.0.3`。

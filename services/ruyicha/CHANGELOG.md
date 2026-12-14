@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.4 (2026-12-14)
+- **严格对齐 ACH 插件开发红线**：移除 `mcp.server.fastmcp` / `mcp.server.mcpserver` 回退分支，唯一使用独立 `from fastmcp import Context, FastMCP`。
+- **元数据与依赖对齐**：`manifest.json` 补齐 `manifest_version` 与统一 `author`，`requirements.txt` 显式声明 `fastmcp>=2.0.0`，版本号升至 `1.1.4`。
+
 ## v1.1.3 (2026-12-09)
 - **审计提问留痕支持**：为 7 个核心企业尽调查询工具新增可选参数 `user_question: str = ""`，引导大模型传入用户原始提问供网关合规审计留痕，不影响原有查询逻辑。
 - **版本对齐**：`manifest.json` 与 `server.py` `SERVICE_VERSION` 统一升级至 `1.1.3`。

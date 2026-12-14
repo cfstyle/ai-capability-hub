@@ -3,7 +3,7 @@
 > 企业级 AI 业务能力中心 — MCP 聚合网关
 
 [![Version](https://img.shields.io/badge/version-0.2.2-blue.svg)]()
-[![Status](https://img.shields.io/badge/status-P0%20阶段-orange.svg)]()
+[![Status](https://img.shields.io/badge/status-生产就绪-success.svg)]()
 
 ## 简介
 
@@ -34,14 +34,12 @@ AI Capability Hub 是面向企业的 AI 业务能力聚合平台。它基于 [Mo
 │   └─────────────────┘ │
 └──────────┬────────────┘
            │ MCP (Streamable HTTP)
-     ┌─────┴──────┐
-     ▼            ▼
-┌─────────┐  ┌──────────┐
-│ TICM    │  │ Message  │
-│ MCP     │  │ MCP      │
-│ Server  │  │ Server   │
-└─────────┘  └──────────┘
- 债券资管       内部消息
+     ┌─────┴──────────────┬────────────────┐
+     ▼                    ▼                ▼
+┌──────────┐        ┌───────────┐    ┌───────────┐
+│ 数据查询  │        │ 金融/制度  │    │ 协同通知   │
+│ daas/db  │        │ ticm/policy│    │ xiaomishu │
+└──────────┘        └───────────┘    └───────────┘
 ```
 
 ## 快速开始
@@ -54,30 +52,22 @@ AI Capability Hub 是面向企业的 AI 业务能力聚合平台。它基于 [Mo
 conda activate py311
 ```
 
-**1. 启动 TICM Mock MCP Server（端口 8081）：**
+**1. 启动任意内置业务 MCP 服务（以 `xiaomishu` / `echarts-viz` 为例）：**
 ```bash
-python services/ticm-mcp/server.py
+python services/xiaomishu/server.py
 ```
-> 健康检查：访问 `http://127.0.0.1:8081/healthz` 验证是否正常。
+> 健康检查：访问 `http://127.0.0.1:8090/healthz` 验证是否正常（所有内置业务服务均托管于 `services/` 下，也可由 `hub-core` 进程管理器自动拉起）。
 
-**2. 启动 Message Mock MCP Server（端口 8082，需 Node.js 18+）：**
-```bash
-cd services/message-mcp
-npm install
-npm start
-```
-> 健康检查：访问 `http://127.0.0.1:8082/healthz` 验证是否正常。
-
-**3. 启动 Hub Core 聚合网关（端口 8080）：**
+**2. 启动 Hub Core 聚合网关（端口 8080）：**
 ```bash
 cd hub-core
 uvicorn src.main:app --host 127.0.0.1 --port 8080 --reload
 ```
 > 健康检查：访问 `http://127.0.0.1:8080/healthz`
 
-**4. 运行单元测试：**
+**3. 运行单元测试：**
 ```bash
-pytest hub-core/tests
+cd hub-core && pytest tests -q
 ```
 
 ---
@@ -107,14 +97,7 @@ docker-compose ps
 curl http://localhost:8080/healthz
 ```
 
-如需打包拷贝至隔离内网环境部署（前端已合并至 `RgOne/frontend`，不再需要导出 `hub-admin` 镜像）：
-```bash
-docker save \
-  mcp-runner:latest \
-  ai-capability-hub-hub-core:latest \
-  ai-capability-hub-message-mcp:latest \
-  | gzip > ai-capability-hub-images.tar.gz
-```
+如需增量同步至隔离内网环境（前端已合并至 `RgOne/frontend`），请使用 `bash scripts/export-offline.sh code`（纯代码 `< 300KB`）或 `bash scripts/export-offline.sh all linux/amd64`（含 `mcp-runner:latest` 与 `ai-capability-hub-hub-core:latest`）。详见 [升级手册](docs/UPGRADE_GUIDE.md)。
 
 ## 项目结构
 
@@ -131,15 +114,10 @@ ai-capability-hub/
 │   ├── tests/                 # 测试
 │   ├── Dockerfile
 │   └── requirements.txt
-├── services/
-│   ├── ticm-mcp/              # Mock: 债券资管 MCP Server (Python)
-│   │   ├── server.py
-│   │   ├── Dockerfile
-│   │   └── requirements.txt
-│   └── message-mcp/           # Mock: 内部消息 MCP Server (Node.js)
-│       ├── server.js
-│       ├── Dockerfile
-│       └── package.json
+├── services/                  # 官方内置业务 MCP 服务（均基于 FastMCP + mcp-runner）
+│   ├── builtin-services.json  # 9 大内置服务清单（xiaomishu/echarts-viz/db-query/daas-query/daas-hr/rgone-portal/ruyicha/ticm-query/policy-query）
+│   ├── python-mcp-demo/       # 标准插件脚手架与红线规范
+│   └── <service-id>/          # 各业务服务（server.py + manifest.json + QUICKSTART.md + tests/）
 ├── docs/                      # 项目文档
 ├── docker-compose.yml         # 生产编排
 ├── docker-compose.dev.yml     # 开发覆盖
@@ -161,20 +139,12 @@ pip install -r requirements.txt
 uvicorn src.main:app --host 0.0.0.0 --port 8080 --reload
 ```
 
-**TICM Mock Server（Python）：**
+**业务 MCP 服务本地调试：**
 
 ```bash
-cd services/ticm-mcp
+cd services/xiaomishu
 pip install -r requirements.txt
 python server.py
-```
-
-**Message Mock Server（Node.js）：**
-
-```bash
-cd services/message-mcp
-npm install
-npm start
 ```
 
 ### 运行测试
@@ -184,28 +154,21 @@ cd hub-core
 pytest tests/ -v
 ```
 
-## Mock MCP Server 说明
+## 内置业务 MCP 服务概览
 
-P0 阶段提供两个独立的 Mock MCP Server，用于验证 Hub 聚合能力：
+平台在 `services/builtin-services.json` 中内置了 9 个开箱即用的业务 MCP 服务，统一运行在 `mcp-runner:latest` 共享底座上，支持进程托管、热插拔与权限分级（L0/L1/L2）：
 
-| 服务 | 端口 | 语言 | 提供的 Tools |
-|------|------|------|-------------|
-| TICM MCP | 8081 | Python | `ticm__portfolio_summary`, `ticm__bond_detail` |
-| Message MCP | 8082 | Node.js | `message__send_notification`, `message__list_pending` |
-
-> **注意：** Mock Server 返回的数据均为模拟数据，`data_status` 字段标记为 `"MOCK"`。
+- 数据分析与查询：`db-query`、`daas-query`、`daas-hr`、`echarts-viz`
+- 金融、尽调与制度：`ticm-query`、`ruyicha`、`policy-query`
+- 协同与办公通知：`xiaomishu`、`rgone-portal`
 
 ## 当前状态
 
-**版本：** V0.2.2 — P0 阶段（技术验证）
+**版本：** V0.2.2+ — 生产协同阶段
 
-P0 聚焦验证以下关键技术点：
-
-- [x] Hub Core 项目骨架搭建
-- [x] Mock MCP Server 实现（TICM + Message）
-- [x] FastMCP `create_proxy` + `mount` 聚合机制验证
-- [x] 服务动态注册 / 发现
-- [x] 基础治理（风险分级、调用日志）
+- [x] Hub Core 聚合网关与治理中间件（L0/L1/L2 权限、个人凭据隔离与脱敏审计）
+- [x] 9 个官方内置业务 MCP 服务上线与标准化门禁
+- [x] 与 RgOne 统一门户、90 天免登、个人工作台与增量升级流程联调通过
 
 ## 相关文档
 
@@ -227,9 +190,9 @@ Compose 默认启用 `HUB_AUTO_SYNC_BUILTIN_SERVICES=true`。本地直接运行 
 
 需要手动热发布时，执行 `python scripts/package-mcp.py --builtin` 或 `python scripts/package-mcp.py echarts-viz`，将 `dist/` 中的 ZIP 上传到 RgOne 的 MCP 服务治理页面。
 
-新装或升级后，设置 `ACH_URL` 和已有的 `HUB_ADMIN_API_KEY`，再检查两个白名单服务是否已托管上线。未启用管理密钥的环境可使用 RgOne 管理员 JWT，并将请求头替换为 `Authorization: Bearer ...`。
+新装或升级后，设置 `ACH_URL` 和已有的 `HUB_ADMIN_API_KEY`，再核验 `services/builtin-services.json` 中启用的 9 个内置服务是否全部托管上线。未启用管理密钥的环境可使用 RgOne 管理员 JWT，并将请求头替换为 `Authorization: Bearer ...`。
 
 ```sh
 curl -fsS -H "X-Admin-Key: ${HUB_ADMIN_API_KEY}" "${ACH_URL%/}/api/v1/services" |
-python -c 'import json,sys; services={s["id"]:s for s in json.load(sys.stdin)}; assert all(services[s]["status"]=="active" and services[s]["runtime_mode"]=="managed_process" for s in ("xiaomishu","echarts-viz")); print("Builtin MCP services active")'
+python -c 'import json,sys; expected={x["service_id"] for x in json.load(open("services/builtin-services.json", encoding="utf-8"))["services"] if x.get("enabled")}; services={s["id"]:s for s in json.load(sys.stdin)}; missing=[sid for sid in sorted(expected) if sid not in services or services[sid]["status"]!="active" or services[sid]["runtime_mode"]!="managed_process"]; assert not missing, f"Inactive builtin services: {missing}"; print(f"All {len(expected)} builtin MCP services active")'
 ```

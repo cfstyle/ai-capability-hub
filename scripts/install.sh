@@ -199,7 +199,8 @@ PY
     elif command -v sqlite3 >/dev/null 2>&1; then
         sqlite3 data/hub.db ".backup '$db_backup'"
     else
-        cp -p -- data/hub.db "$db_backup"
+        cp -- data/hub.db "$db_backup"
+        touch -- "$db_backup" 2>/dev/null || true
     fi
     echo "[ACH] 已备份数据库: data/hub.db -> $db_backup"
 

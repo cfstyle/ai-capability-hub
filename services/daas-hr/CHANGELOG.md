@@ -1,5 +1,10 @@
 # 变更日志 (daas-hr)
 
+## v1.0.2 (2026-12-14)
+
+- **严格对齐 ACH 插件开发红线**：随共享引擎 `daas-query`（`v2.3.2`）移除 `mcp.server.*` 回退导入并对齐 `fastmcp>=2.0.0` 依赖声明。
+- **元数据对齐**：`manifest.json` 补齐 `manifest_version` 与 `author` 声明，版本号升至 `1.0.2`。
+
 ## v1.0.1 (2026-12-09)
 
 - **审计提问留痕增强**：随共享引擎 `daas-query`（`v2.3.1`）同步为 `search_golden_sql`、`search_sp_catalog`、`trace_sp_lineage`、`get_sp_detail`、`diagnose_sp_changes` 补充可选参数 `user_question: str = ""`，供网关合规审计留痕。
