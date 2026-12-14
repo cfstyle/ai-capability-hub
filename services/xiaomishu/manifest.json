@@ -2,7 +2,7 @@
   "manifest_version": "1.0.0",
   "service_id": "xiaomishu",
   "name": "企业微信小秘书",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "description": "通过行内企业微信“小秘书”应用向当前登录员工本人发送即时工作通知，报文格式与 RgOne 内网小秘书网关完全对齐，自动附带北京时间与来源标识（默认：RgOne）。",
   "author": "信息科技部",
   "entrypoint": "server.py",
@@ -96,6 +96,26 @@
       "default": "",
       "placeholder": "{\"Authorization\": \"Bearer xxx\"}",
       "description": "可选：若内网推送网关需要额外鉴权 Header 时填写，后台加密存储且脱敏展示"
+    },
+    {
+      "key": "XIAOMISHU_CARD_PUSH_URL",
+      "label": "卡片网关推送地址（001002）",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "http://<APP_HOST>/rgapi/gateway/<APP_ID>/001002",
+      "description": "rgapi 网关 001002 小秘书发卡片接口完整 URL"
+    },
+    {
+      "key": "XIAOMISHU_CARD_ALLOWED_HOSTS",
+      "label": "卡片跳转域名白名单",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "one.rg",
+      "placeholder": "one.rg,10.20.x.x（多个用英文逗号分隔）",
+      "description": "允许写入小秘书卡片 url / picurl 的行内域名或 IP 白名单，防止钓鱼链接"
     }
   ],
   "tools": [
@@ -105,6 +125,13 @@
       "risk_level": "L2",
       "requires_credentials": false,
       "requires_confirmation": true
+    },
+    {
+      "name": "send_wecom_card_to_self",
+      "description": "通过企业微信小秘书向当前登录员工本人推送带跳转链接的卡片消息（默认锁定本人与域名白名单）",
+      "risk_level": "L2",
+      "requires_credentials": false,
+      "requires_confirmation": false
     }
   ],
   "usage_examples": [

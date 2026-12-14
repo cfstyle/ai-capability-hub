@@ -2,7 +2,7 @@
   "manifest_version": "1.0.0",
   "service_id": "rgone-portal",
   "name": "RgOne 案例投稿",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "在 DeepSeek Harness 对话中将最佳实践、工作流或排障实录一键投稿至 RgOne 案例广场，提交后进入管理员审核发布队列。",
   "author": "信息科技部",
   "entrypoint": "server.py",
@@ -23,6 +23,16 @@
       "default": "http://backend:8000",
       "placeholder": "http://backend:8000（跨机部署填 http://宿主机IP:8000）",
       "description": "RgOne 后端服务内网基础地址。同机通过 Docker 共享网络 rgone-shared-net 互通时默认 http://backend:8000；跨机部署填 http://宿主机IP:8000；本地联调可设为 http://127.0.0.1:8000"
+    },
+    {
+      "key": "RGONE_PUBLIC_URL",
+      "label": "RgOne 对外访问基址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "http://one.rg",
+      "description": "可选兜底：当 RgOne 未配置 RGONE_PUBLIC_URL 时，用于把内网短链域名替换为行内统一对外访问地址"
     },
     {
       "key": "RGONE_INTERNAL_SECRET",
@@ -52,6 +62,13 @@
       "risk_level": "L2",
       "requires_credentials": false,
       "requires_confirmation": true
+    },
+    {
+      "name": "create_analysis_share",
+      "description": "将 AI 分析结论或巡检报告生成 RgOne 行内可交互短链（/s/xxxx），供浏览或配合小秘书卡片推送",
+      "risk_level": "L2",
+      "requires_credentials": false,
+      "requires_confirmation": false
     }
   ],
   "usage_examples": [

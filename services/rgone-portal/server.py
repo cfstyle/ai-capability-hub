@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "rgone-portal")
-SERVICE_VERSION = "1.0.2"
+SERVICE_VERSION = "1.0.3"
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8093"))
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -30,6 +30,7 @@ RGONE_BASE_URL = (
     or os.getenv("RGONE_BASE_URL")
     or "http://backend:8000"
 ).strip().rstrip("/")
+RGONE_PUBLIC_URL = os.getenv("RGONE_PUBLIC_URL", "").strip().rstrip("/")
 RGONE_INTERNAL_SECRET = os.getenv("RGONE_INTERNAL_SECRET", "").strip()
 MOCK_MODE = _env_bool("MOCK_MODE", False)
 MOCK_DEFAULT_USER = os.getenv("MOCK_DEFAULT_USER", "100001").strip()
@@ -196,6 +197,124 @@ async def submit_article_to_square(
         "title": data.get("title", clean_title),
         "review_status": data.get("review_status", "pending"),
         "message": f"《{data.get('title', clean_title)}》已提交待管理员审核（文章 ID：{data.get('id')}），审核通过后将在案例广场公开展示。",
+    }
+
+
+@mcp.tool()
+async def create_analysis_share(
+    title: str,
+    markdown: str,
+    question: str = "",
+    description: str = "",
+    access_scope: str = "intranet",
+    charts: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """
+    将本次分析报告、巡检结论或排查结果生成行内可交互短链接（/s/xxxx），方便在浏览器打开或通过企业微信小秘书卡片推送给本人。
+
+    适用场景：定时任务执行完成后生成报告短链、将长篇数据分析结论沉淀为可分享网页链接、发送小秘书卡片前先生成详情跳转链接。
+    触发关键词：生成短链、分享链接、生成报告链接、分析快照、分享分析结果、发到小秘书。
+    工具优先级：当用户希望把分析结果生成短链接，或需要将完整报告附带在企业微信小秘书通知中时，**优先调用本工具**。
+
+    Args:
+        title: 报告或分享标题（必填，不超过 128 字）。
+        markdown: Markdown 格式的分析正文内容（必填，注意脱敏处理敏感客户信息）。
+        question: 可选的原始提问或定时任务指令描述（不超过 8000 字）。
+        description: 可选的导读或口径说明（1-2 句话，不超过 500 字）。
+        access_scope: 访问权限，默认 "intranet"（行内免登只读）；可选 "login"（需工号登录后查看）。
+        charts: 可选的 ECharts 图表列表，每项形如 {"id": "chart-1", "title": "图表标题", "option": {...}}。
+    """
+    clean_title = (title or "").strip()
+    clean_markdown = (markdown or "").strip()
+    clean_charts = charts if isinstance(charts, list) else []
+    if not clean_title:
+        return {"success": False, "error_code": "INVALID_PARAMS", "message": "分享标题 title 不能为空。"}
+    if not clean_markdown and not clean_charts:
+        return {"success": False, "error_code": "INVALID_PARAMS", "message": "正文 markdown 与图表 charts 不能同时为空。"}
+
+    scope = (access_scope or "intranet").strip().lower()
+    if scope not in {"intranet", "login"}:
+        scope = "intranet"
+
+    emp_no = _resolve_current_user()
+    if not emp_no:
+        return {
+            "success": False,
+            "error_code": "INVALID_CREDENTIALS",
+            "message": "未识别到当前登录员工工号（请求头缺少 X-Hub-User-Id），无法创建分析分享。",
+        }
+
+    if MOCK_MODE:
+        mock_code = "Mock8AbC"
+        origin = RGONE_PUBLIC_URL or "http://one.rg"
+        return {
+            "success": True,
+            "mock": True,
+            "short_code": mock_code,
+            "share_url": f"{origin}/s/{mock_code}",
+            "title": clean_title[:128],
+            "access_scope": scope,
+            "message": f"[模拟模式] 已生成分析短链：{origin}/s/{mock_code}",
+        }
+
+    if not RGONE_INTERNAL_SECRET:
+        return {
+            "success": False,
+            "error_code": "DOWNSTREAM_UNAVAILABLE",
+            "message": "未配置 RGONE_INTERNAL_SECRET，请在管理后台补充与 RgOne CAPABILITY_HUB_INTERNAL_SECRET 一致的密钥。",
+        }
+
+    url = f"{RGONE_BASE_URL}/api/v1/shares/internal/create"
+    payload = {
+        "emp_no": emp_no,
+        "title": clean_title[:128],
+        "description": (description or "").strip()[:500],
+        "access_scope": scope,
+        "payload": {
+            "question": (question or "").strip()[:8000],
+            "markdown": clean_markdown,
+            "charts": clean_charts,
+            "used_services": [],
+        },
+    }
+
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=10.0) as client:
+            resp = await client.post(
+                url,
+                json=payload,
+                headers={"X-Internal-Secret": RGONE_INTERNAL_SECRET},
+            )
+    except httpx.TimeoutException:
+        return {"success": False, "error_code": "DOWNSTREAM_UNAVAILABLE", "message": "连接 RgOne 生成短链接口超时。"}
+    except httpx.RequestError as exc:
+        logger.error("生成分析短链网络异常: %s", exc)
+        return {"success": False, "error_code": "DOWNSTREAM_UNAVAILABLE", "message": "无法连接 RgOne 门户后端服务。"}
+
+    if resp.status_code in {401, 403}:
+        return {"success": False, "error_code": "INVALID_CREDENTIALS", "message": f"RgOne 内部鉴权被拒绝（HTTP {resp.status_code}）。"}
+
+    if not (200 <= resp.status_code < 300):
+        detail = ""
+        try:
+            detail = str(resp.json().get("detail") or "")
+        except Exception:
+            detail = resp.text[:200]
+        return {"success": False, "error_code": "DOWNSTREAM_ERROR", "message": f"生成分享短链失败（HTTP {resp.status_code}）：{detail or '门户返回异常'}"}
+
+    data = resp.json()
+    short_code = data.get("short_code", "")
+    share_link = data.get("share_url", "")
+    if RGONE_PUBLIC_URL and short_code and ("backend:" in share_link or "127.0.0.1" in share_link):
+        share_link = f"{RGONE_PUBLIC_URL}/s/{short_code}"
+
+    return {
+        "success": True,
+        "short_code": short_code,
+        "share_url": share_link,
+        "title": data.get("title", clean_title),
+        "access_scope": data.get("access_scope", scope),
+        "message": f"已生成分析成果短链：{share_link}",
     }
 
 
