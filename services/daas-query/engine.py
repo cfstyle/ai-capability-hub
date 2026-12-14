@@ -21,14 +21,7 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-try:
-    from mcp.server.mcpserver import Context, MCPServer
-except ModuleNotFoundError as exc:
-    if exc.name != "mcp.server.mcpserver":
-        raise
-    from mcp.server.fastmcp import Context, FastMCP
-
-    MCPServer = None
+from fastmcp import Context, FastMCP
 
 from policy import (
     annotate_restricted_tables,
@@ -43,7 +36,7 @@ from policy import (
     resolve_user_context,
 )
 
-SERVICE_VERSION = "2.3.1"
+SERVICE_VERSION = "2.3.2"
 MCP_SERVICE_VERSION = os.getenv("MCP_SERVICE_VERSION", "").strip() or SERVICE_VERSION
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8000"))
@@ -633,10 +626,7 @@ def _emit_query_archive(
 # FastMCP 服务定义与 9 个 L1 只读工具
 # ---------------------------------------------------------------------------
 
-if MCPServer is None:
-    mcp = FastMCP(name=MCP_SERVICE_NAME, host=MCP_HOST, port=MCP_PORT)
-else:
-    mcp = MCPServer(name=MCP_SERVICE_NAME)
+mcp = FastMCP(name=MCP_SERVICE_NAME)
 
 
 @mcp.custom_route("/healthz", methods=["GET"])
@@ -1262,7 +1252,4 @@ async def execute_readonly_query(
 
 def run_server() -> None:
     """启动 MCP streamable-http 服务入口（供 server.py 及衍生业务版复用）。"""
-    if MCPServer is None:
-        mcp.run(transport="streamable-http")
-    else:
-        mcp.run(transport="streamable-http", host=MCP_HOST, port=MCP_PORT)
+    mcp.run(transport="streamable-http", host=MCP_HOST, port=MCP_PORT)

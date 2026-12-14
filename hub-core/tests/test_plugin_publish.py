@@ -304,3 +304,40 @@ def test_publish_plugin_stops_existing_before_extract(tmp_path, monkeypatch):
     assert not (services_dir / service_id / "legacy_helper.py").exists()
     assert (services_dir / service_id / "new_module.py").is_file()
     assert [p.name for p in services_dir.iterdir()] == [service_id]
+
+
+def test_inspect_rejects_mcp_server_fallback_anywhere(tmp_path):
+    """静态门禁应通过 AST 拦截任何子模块或回退分支中的 mcp.server.fastmcp / mcpserver 导入"""
+    from src.gateway.plugin_manager import PluginManager, PluginValidationError
+
+    pm = PluginManager(services_dir=tmp_path)
+    manifest = {"service_id": "strict-fastmcp-test", "name": "Strict Test", "version": "1.0.0", "tools": []}
+
+    fallback_zip = _create_mock_zip(
+        manifest,
+        server_code=(
+            "try:\n"
+            "    from fastmcp import FastMCP\n"
+            "except ImportError:\n"
+            "    from mcp.server.fastmcp import FastMCP\n"
+            "mcp = FastMCP('strict')\n"
+        ),
+    )
+    with pytest.raises(PluginValidationError, match="mcp\\.server\\.fastmcp"):
+        pm.inspect_plugin_zip(fallback_zip)
+
+    submodule_zip = _create_mock_zip(
+        manifest,
+        server_code="from fastmcp import FastMCP\nmcp = FastMCP('strict')\n",
+        extra_files={"engine.py": "from mcp.server.mcpserver import MCPServer\n"},
+    )
+    with pytest.raises(PluginValidationError, match="engine\\.py"):
+        pm.inspect_plugin_zip(submodule_zip)
+
+    comment_only_zip = _create_mock_zip(
+        manifest,
+        server_code="# 禁止 mcp.server.fastmcp\nfrom fastmcp import FastMCP\nmcp = FastMCP('strict')\n",
+        extra_files={"QUICKSTART.md": "# demo\n"},
+    )
+    res = pm.inspect_plugin_zip(comment_only_zip)
+    assert res["valid"] is True

@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.4 (2026-12-14)
+
+- **严格对齐 ACH 插件开发红线**：移除 `mcp.server.fastmcp` / `mcp.server.mcpserver` 回退分支，唯一使用独立 `from fastmcp import FastMCP`；全部 12 个 `@mcp.tool()` 工具由同步 `def -> str` + `_dumps(...)` 改造为 `async def -> dict[str, Any]`（通过 `asyncio.to_thread` 卸载阻塞 I/O，直接返回结构化字典）。
+
 ## v1.2.3 (2026-12-11)
 
 - **修复个人凭据头读取为空导致写入误报 `INVALID_CREDENTIALS`**：`server.py` 调整为优先导入独立 `fastmcp`（与 `db-query` / `rgone-portal` / `xiaomishu` 保持一致），避免命中 `mcp.server.fastmcp` 导致与 `fastmcp.server.dependencies` 请求上下文隔离；`ticm_live.get_hub_http_headers()` 优先使用 `get_http_request().headers` 并回退 `get_http_headers(include_all=True)`；`get_personal_ticm_credentials()` 兼容 `ticm_userid`/`ticm_password` 与 `username`/`password` 两种键名。

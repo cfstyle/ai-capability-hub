@@ -2,26 +2,18 @@
 """TICM 金融市场资金业务 MCP 服务入口（ACH 标准 Streamable HTTP + /healthz）。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 from typing import Any
 
-try:
-    from fastmcp import Context, FastMCP
-    MCPServer = None
-except ModuleNotFoundError:
-    try:
-        from mcp.server.mcpserver import Context, MCPServer
-        FastMCP = None
-    except ModuleNotFoundError:
-        MCPServer = None
-        from mcp.server.fastmcp import Context, FastMCP
+from fastmcp import FastMCP
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-SERVICE_VERSION = "1.2.3"
+SERVICE_VERSION = "1.2.4"
 
 from bond_import import (
     BondImportLedger,
@@ -48,17 +40,14 @@ def _get_hub_user_id() -> str:
     return "anonymous"
 
 
-if MCPServer is not None:
-    mcp = MCPServer("ticm-query")
-else:
-    mcp = FastMCP(
-        name="ticm-query",
-        instructions=(
-            "省联社统一版 TICM 金融市场资金业务只读查询服务。"
-            "支持本行 MySQL 固化口径（投资余额表、visible/template 两套浮盈汇总、投资收益明细、交易台账、单券溯源、批次新鲜度）"
-            "及原厂 TICM 实时穿透查询。回答金额与浮盈时务必注明单位与口径。"
-        ),
-    )
+mcp = FastMCP(
+    name="ticm-query",
+    instructions=(
+        "省联社统一版 TICM 金融市场资金业务查询与受控现券导入服务。"
+        "支持本行 MySQL 固化口径（投资余额表、visible/template 两套浮盈汇总、投资收益明细、交易台账、单券溯源、批次新鲜度）、"
+        "原厂 TICM 实时穿透查询以及 L2 两阶段银行间现券成交单解析与导入。回答金额与浮盈时务必注明单位与口径。"
+    ),
+)
 
 _repo = TICMRepository()
 _live = LiveTICMClient()
@@ -69,14 +58,10 @@ def _live_enabled() -> bool:
     return _parse_bool(os.getenv("ENABLE_LIVE_TICM"), False)
 
 
-def _dumps(data: dict[str, Any]) -> str:
-    return json.dumps(data, ensure_ascii=False, indent=2)
-
-
-def _handle_error(source: str, exc: Exception) -> str:
+def _handle_error(source: str, exc: Exception) -> dict[str, Any]:
     code = getattr(exc, "error_code", type(exc).__name__)
     LOG.warning("tool_error user=%s source=%s code=%s msg=%s", _get_hub_user_id(), source, code, str(exc))
-    return _dumps(build_envelope(success=False, source=source, error=str(exc), error_code=str(code)))
+    return build_envelope(success=False, source=source, error=str(exc), error_code=str(code))
 
 
 # ---------------------------------------------------------------- MCP Resources
@@ -89,7 +74,7 @@ def resource_units_and_formulas() -> str:
 @mcp.resource("ticm://calibers/active-profile")
 def resource_active_profile() -> str:
     """声明当前服务运行模式、数据源配置与实时穿透开关状态。"""
-    return _dumps({
+    return json.dumps({
         "service_id": "ticm-query",
         "version": SERVICE_VERSION,
         "profile": _repo.profile,
@@ -97,12 +82,12 @@ def resource_active_profile() -> str:
         "db_configured": _repo.db_configured,
         "live_ticm_enabled": _live_enabled(),
         "live_ticm_config": _live.config_summary(),
-    })
+    }, ensure_ascii=False, indent=2)
 
 
 # ---------------------------------------------------------------- 1~6: 本行固化口径工具
 @mcp.tool()
-def check_data_freshness(business_date: str = "") -> str:
+async def check_data_freshness(business_date: str = "") -> dict[str, Any]:
     """检查指定日期（留空查最新可用日）的 8 个 TICM 采集模块状态与三张快照表最新日期，识别是否为下午临时报表（B3 边界）。
 
     Args:
@@ -110,13 +95,13 @@ def check_data_freshness(business_date: str = "") -> str:
     """
     LOG.info("check_data_freshness user=%s date=%s", _get_hub_user_id(), business_date or "latest")
     try:
-        return _dumps(_repo.check_data_freshness(business_date or None))
+        return await asyncio.to_thread(_repo.check_data_freshness, business_date or None)
     except Exception as exc:
         return _handle_error("rugao_mysql", exc)
 
 
 @mcp.tool()
-def query_bond_balance(
+async def query_bond_balance(
     etl_dt: str = "",
     group_by: str = "",
     asset_class: str = "",
@@ -128,7 +113,7 @@ def query_bond_balance(
     limit: int = 50,
     offset: int = 0,
     user_question: str = "",
-) -> str:
+) -> dict[str, Any]:
     """查询债券与其他投资余额表（report_inv_his）。推荐优先传 group_by 做服务端汇总，明细查询自动分页。
 
     Args:
@@ -146,26 +131,25 @@ def query_bond_balance(
     """
     LOG.info("query_bond_balance user=%s dt=%s group_by=%s", _get_hub_user_id(), etl_dt or "latest", group_by)
     try:
-        return _dumps(
-            _repo.query_bond_balance(
-                etl_dt=etl_dt or None,
-                group_by=group_by or None,
-                asset_class=asset_class or None,
-                secsubtype=secsubtype or None,
-                trader=trader or None,
-                rating=rating or None,
-                issuer_keyword=issuer_keyword or None,
-                secid=secid or None,
-                limit=limit,
-                offset=offset,
-            )
+        return await asyncio.to_thread(
+            _repo.query_bond_balance,
+            etl_dt=etl_dt or None,
+            group_by=group_by or None,
+            asset_class=asset_class or None,
+            secsubtype=secsubtype or None,
+            trader=trader or None,
+            rating=rating or None,
+            issuer_keyword=issuer_keyword or None,
+            secid=secid or None,
+            limit=limit,
+            offset=offset,
         )
     except Exception as exc:
         return _handle_error("rugao_mysql", exc)
 
 
 @mcp.tool()
-def query_balance_summary(caliber: str = "visible", etl_dt: str = "", user_question: str = "") -> str:
+async def query_balance_summary(caliber: str = "visible", etl_dt: str = "", user_question: str = "") -> dict[str, Any]:
     """查询按记账品种与金融资产分类的余额汇总表，强制区分 visible 与 template 两套浮盈公式。
 
     Args:
@@ -175,13 +159,13 @@ def query_balance_summary(caliber: str = "visible", etl_dt: str = "", user_quest
     """
     LOG.info("query_balance_summary user=%s caliber=%s dt=%s", _get_hub_user_id(), caliber, etl_dt or "latest")
     try:
-        return _dumps(_repo.query_balance_summary(caliber=caliber, etl_dt=etl_dt or None))
+        return await asyncio.to_thread(_repo.query_balance_summary, caliber=caliber, etl_dt=etl_dt or None)
     except Exception as exc:
         return _handle_error("rugao_mysql", exc)
 
 
 @mcp.tool()
-def query_investment_income(
+async def query_investment_income(
     year: str = "",
     start_date: str = "",
     end_date: str = "",
@@ -193,7 +177,7 @@ def query_investment_income(
     limit: int = 50,
     offset: int = 0,
     user_question: str = "",
-) -> str:
+) -> dict[str, Any]:
     """查询年度投资收益明细与分类汇总（inv_detail，已透明衔接 2026-11-08 切换前后数据并保留人工计税填报行）。
 
     Args:
@@ -211,26 +195,25 @@ def query_investment_income(
     """
     LOG.info("query_investment_income user=%s year=%s group_by=%s", _get_hub_user_id(), year or "latest", group_by)
     try:
-        return _dumps(
-            _repo.query_investment_income(
-                year=year or None,
-                start_date=start_date or None,
-                end_date=end_date or None,
-                group_by=group_by or None,
-                secid=secid or None,
-                secsubtype=secsubtype or None,
-                abstract=abstract or None,
-                acctype=acctype or None,
-                limit=limit,
-                offset=offset,
-            )
+        return await asyncio.to_thread(
+            _repo.query_investment_income,
+            year=year or None,
+            start_date=start_date or None,
+            end_date=end_date or None,
+            group_by=group_by or None,
+            secid=secid or None,
+            secsubtype=secsubtype or None,
+            abstract=abstract or None,
+            acctype=acctype or None,
+            limit=limit,
+            offset=offset,
         )
     except Exception as exc:
         return _handle_error("rugao_mysql", exc)
 
 
 @mcp.tool()
-def query_trade_ledger(
+async def query_trade_ledger(
     view: str = "summary",
     etl_dt: str = "",
     trader: str = "",
@@ -238,7 +221,7 @@ def query_trade_ledger(
     limit: int = 50,
     offset: int = 0,
     user_question: str = "",
-) -> str:
+) -> dict[str, Any]:
     """查询年度债券交易台账（买入/卖出配对流水、心得备注与新系统批次资本利得 profit_amt）或按交易员汇总业绩。
 
     Args:
@@ -252,22 +235,21 @@ def query_trade_ledger(
     """
     LOG.info("query_trade_ledger user=%s view=%s dt=%s trader=%s", _get_hub_user_id(), view, etl_dt or "latest", trader)
     try:
-        return _dumps(
-            _repo.query_trade_ledger(
-                view=view,
-                etl_dt=etl_dt or None,
-                trader=trader or None,
-                secid=secid or None,
-                limit=limit,
-                offset=offset,
-            )
+        return await asyncio.to_thread(
+            _repo.query_trade_ledger,
+            view=view,
+            etl_dt=etl_dt or None,
+            trader=trader or None,
+            secid=secid or None,
+            limit=limit,
+            offset=offset,
         )
     except Exception as exc:
         return _handle_error("rugao_mysql", exc)
 
 
 @mcp.tool()
-def trace_bond_lifecycle(secid: str = "", tradeid: str = "", etl_dt: str = "", user_question: str = "") -> str:
+async def trace_bond_lifecycle(secid: str = "", tradeid: str = "", etl_dt: str = "", user_question: str = "") -> dict[str, Any]:
     """按债券代码或业务编码串联持仓快照、买卖流水、卖出配对、科目分录（显式标出 flag=2 抹账行）与计提摊销记录。
 
     Args:
@@ -278,14 +260,14 @@ def trace_bond_lifecycle(secid: str = "", tradeid: str = "", etl_dt: str = "", u
     """
     LOG.info("trace_bond_lifecycle user=%s secid=%s tradeid=%s", _get_hub_user_id(), secid, tradeid)
     try:
-        return _dumps(_repo.trace_bond_lifecycle(secid=secid or None, tradeid=tradeid or None, etl_dt=etl_dt or None))
+        return await asyncio.to_thread(_repo.trace_bond_lifecycle, secid=secid or None, tradeid=tradeid or None, etl_dt=etl_dt or None)
     except Exception as exc:
         return _handle_error("rugao_mysql", exc)
 
 
 # ---------------------------------------------------------------- 7~9: 跨行通用 / 原厂实时穿透工具
 @mcp.tool()
-def ticm_connection_status(probe_login: bool = False) -> str:
+async def ticm_connection_status(probe_login: bool = False) -> dict[str, Any]:
     """检查原厂 TICM 实时接口配置状态，并可按需探活登录（绝不返回 Token、密码或签名密钥）。
 
     Args:
@@ -294,38 +276,34 @@ def ticm_connection_status(probe_login: bool = False) -> str:
     LOG.info("ticm_connection_status user=%s probe=%s", _get_hub_user_id(), probe_login)
     cfg = _live.config_summary()
     if _repo.mock_mode:
-        return _dumps(
-            build_envelope(
-                source="mock_live_ticm",
-                summary={"mock_mode": True, "live_ticm_enabled": _live_enabled(), "login_ok": True, **cfg},
-            )
+        return build_envelope(
+            source="mock_live_ticm",
+            summary={"mock_mode": True, "live_ticm_enabled": _live_enabled(), "login_ok": True, **cfg},
         )
     if not _live_enabled():
-        return _dumps(
-            build_envelope(
-                source="live_ticm",
-                summary={"live_ticm_enabled": False, "login_ok": False, **cfg},
-                warnings=["ENABLE_LIVE_TICM=false，如需盘中实时穿透请在服务环境变量中开启。"],
-            )
+        return build_envelope(
+            source="live_ticm",
+            summary={"live_ticm_enabled": False, "login_ok": False, **cfg},
+            warnings=["ENABLE_LIVE_TICM=false，如需盘中实时穿透请在服务环境变量中开启。"],
         )
     uid, pwd = resolve_ticm_credentials(require_personal=False)
     login_ok = bool(_live.get_token_for(uid))
     if probe_login:
         try:
-            login_ok = _live.login(userid=uid, password=pwd)
+            login_ok = await asyncio.to_thread(_live.login, userid=uid, password=pwd)
         except Exception as exc:
             return _handle_error("live_ticm", exc)
-    return _dumps(build_envelope(source="live_ticm", summary={"live_ticm_enabled": True, "login_ok": login_ok, **cfg}))
+    return build_envelope(source="live_ticm", summary={"live_ticm_enabled": True, "login_ok": login_ok, **cfg})
 
 
 @mcp.tool()
-def ticm_live_positions(
+async def ticm_live_positions(
     module: str = "bond_invest",
     query_date: str = "",
     bond_code: str = "",
     limit: int = 50,
     user_question: str = "",
-) -> str:
+) -> dict[str, Any]:
     """实时穿透原厂 TICM 接口拉取截至 query_date 的债券投资明细（bond_invest）或其他投资明细（other_invest）。
 
     Args:
@@ -343,19 +321,18 @@ def ticm_live_positions(
     try:
         q_dt = validate_date(query_date, "query_date") if query_date else _repo._latest_date()
         if _repo.mock_mode:
-            return _dumps(
-                build_envelope(
-                    source="mock_live_ticm_provisional",
-                    as_of_date=q_dt,
-                    warnings=["MOCK_MODE 已开启，返回模拟盘中原厂接口结构；生产请设 MOCK_MODE=false 且 ENABLE_LIVE_TICM=true。"],
-                    summary={"module": mod, "total": 1, "returned": 1},
-                    rows=[{"bondCode": bond_code or "240011", "bondName": "24附息国债11", "queryDate": q_dt, "note": "raw_ticm_units"}],
-                )
+            return build_envelope(
+                source="mock_live_ticm_provisional",
+                as_of_date=q_dt,
+                warnings=["MOCK_MODE 已开启，返回模拟盘中原厂接口结构；生产请设 MOCK_MODE=false 且 ENABLE_LIVE_TICM=true。"],
+                summary={"module": mod, "total": 1, "returned": 1},
+                rows=[{"bondCode": bond_code or "240011", "bondName": "24附息国债11", "queryDate": q_dt, "note": "raw_ticm_units"}],
             )
         if not _live_enabled():
             raise TICMError("原厂实时穿透未开启（ENABLE_LIVE_TICM=false），请改用本地固化口径工具或开启实时开关。", error_code="LIVE_DISABLED")
         uid, pwd = resolve_ticm_credentials(require_personal=False)
-        rows, meta = _live.fetch_module(
+        rows, meta = await asyncio.to_thread(
+            _live.fetch_module,
             mod,
             start_date=q_dt,
             end_date=q_dt,
@@ -364,28 +341,26 @@ def ticm_live_positions(
             userid=uid,
             password=pwd,
         )
-        return _dumps(
-            build_envelope(
-                source="live_ticm_provisional",
-                as_of_date=q_dt,
-                warnings=["实时穿透返回原厂原始字段名与原始单位（如利率可能为小数），未经过本行报表换算。"],
-                summary={**meta, "returned": min(len(rows), safe_limit)},
-                rows=rows[:safe_limit],
-            )
+        return build_envelope(
+            source="live_ticm_provisional",
+            as_of_date=q_dt,
+            warnings=["实时穿透返回原厂原始字段名与原始单位（如利率可能为小数），未经过本行报表换算。"],
+            summary={**meta, "returned": min(len(rows), safe_limit)},
+            rows=rows[:safe_limit],
         )
     except Exception as exc:
         return _handle_error("live_ticm_provisional", exc)
 
 
 @mcp.tool()
-def ticm_live_query(
+async def ticm_live_query(
     module: str,
     start_date: str,
     end_date: str,
     bond_code: str = "",
     limit: int = 50,
     user_question: str = "",
-) -> str:
+) -> dict[str, Any]:
     """实时穿透原厂 TICM 接口拉取区间类业务数据，强制限制日期跨度并执行 accrual 排序防重护栏。
 
     Args:
@@ -405,19 +380,18 @@ def ticm_live_query(
         s_dt = validate_date(start_date, "start_date")
         e_dt = validate_date(end_date, "end_date")
         if _repo.mock_mode:
-            return _dumps(
-                build_envelope(
-                    source="mock_live_ticm_provisional",
-                    as_of_date=e_dt,
-                    warnings=["MOCK_MODE 已开启，返回模拟原厂区间查询结构。"],
-                    summary={"module": mod, "range": [s_dt, e_dt], "total": 1, "returned": 1},
-                    rows=[{"module": mod, "bondCode": bond_code or "240210", "startDate": s_dt, "endDate": e_dt}],
-                )
+            return build_envelope(
+                source="mock_live_ticm_provisional",
+                as_of_date=e_dt,
+                warnings=["MOCK_MODE 已开启，返回模拟原厂区间查询结构。"],
+                summary={"module": mod, "range": [s_dt, e_dt], "total": 1, "returned": 1},
+                rows=[{"module": mod, "bondCode": bond_code or "240210", "startDate": s_dt, "endDate": e_dt}],
             )
         if not _live_enabled():
             raise TICMError("原厂实时穿透未开启（ENABLE_LIVE_TICM=false）。", error_code="LIVE_DISABLED")
         uid, pwd = resolve_ticm_credentials(require_personal=False)
-        rows, meta = _live.fetch_module(
+        rows, meta = await asyncio.to_thread(
+            _live.fetch_module,
             mod,
             start_date=s_dt,
             end_date=e_dt,
@@ -426,14 +400,12 @@ def ticm_live_query(
             userid=uid,
             password=pwd,
         )
-        return _dumps(
-            build_envelope(
-                source="live_ticm_provisional",
-                as_of_date=e_dt,
-                warnings=["实时穿透返回原厂原始字段名与单位；bond_sell_detail 按结算日 settleDate 筛选，bond_trade 按成交日 DEAL_DATE 筛选。"],
-                summary={**meta, "range": [s_dt, e_dt], "returned": min(len(rows), safe_limit)},
-                rows=rows[:safe_limit],
-            )
+        return build_envelope(
+            source="live_ticm_provisional",
+            as_of_date=e_dt,
+            warnings=["实时穿透返回原厂原始字段名与单位；bond_sell_detail 按结算日 settleDate 筛选，bond_trade 按成交日 DEAL_DATE 筛选。"],
+            summary={**meta, "range": [s_dt, e_dt], "returned": min(len(rows), safe_limit)},
+            rows=rows[:safe_limit],
         )
     except Exception as exc:
         return _handle_error("live_ticm_provisional", exc)
@@ -441,13 +413,13 @@ def ticm_live_query(
 
 # ---------------------------------------------------------------- 10~12: 银行间现券成交单导入（受控 L2）
 @mcp.tool()
-def prepare_bond_deal_import(
+async def prepare_bond_deal_import(
     xlsx_base64: str = "",
     pdf_files: list[dict[str, Any]] | None = None,
     raw_texts: list[str] | str | None = None,
     deals: list[dict[str, Any]] | None = None,
     user_question: str = "",
-) -> str:
+) -> dict[str, Any]:
     """【L2 只读预览】解析银行间现券成交单（支持 xlsx_base64 / pdf_files / raw_texts / deals 四种入口），
     完成对手方全称规范化、29 列转换及防重台账比对，返回预览表与 10 分钟有效的一次性 confirm_token。
 
@@ -461,7 +433,8 @@ def prepare_bond_deal_import(
     hub_uid = _get_hub_user_id()
     LOG.info("prepare_bond_deal_import user=%s", hub_uid)
     try:
-        res = prepare_bond_deal_import_flow(
+        return await asyncio.to_thread(
+            prepare_bond_deal_import_flow,
             hub_user_id=hub_uid,
             ledger=_ledger,
             xlsx_base64=xlsx_base64,
@@ -469,17 +442,16 @@ def prepare_bond_deal_import(
             raw_texts=raw_texts,
             deals=deals,
         )
-        return _dumps(res)
     except Exception as exc:
         return _handle_error("bond_import", exc)
 
 
 @mcp.tool()
-def submit_bond_deal_import(
+async def submit_bond_deal_import(
     confirm_token: str,
     explicit_confirm: bool = False,
     user_question: str = "",
-) -> str:
+) -> dict[str, Any]:
     """【L2 写入确认】使用本人绑定的 TICM 账号口令将 prepare_bond_deal_import 生成的 29 列成交单上传至资金系统。
     必须显式传入 explicit_confirm=True，严禁兜底公共账号；支持 SPPI 失败自动剔除重试与结果不明冻结保护。
 
@@ -491,7 +463,8 @@ def submit_bond_deal_import(
     hub_uid = _get_hub_user_id()
     LOG.info("submit_bond_deal_import user=%s explicit_confirm=%s", hub_uid, explicit_confirm)
     try:
-        res = submit_bond_deal_import_flow(
+        return await asyncio.to_thread(
+            submit_bond_deal_import_flow,
             hub_user_id=hub_uid,
             ledger=_ledger,
             live_client=_live,
@@ -499,17 +472,16 @@ def submit_bond_deal_import(
             explicit_confirm=explicit_confirm,
             mock_mode=_repo.mock_mode,
         )
-        return _dumps(res)
     except Exception as exc:
         return _handle_error("bond_import", exc)
 
 
 @mcp.tool()
-def query_bond_import_ledger(
+async def query_bond_import_ledger(
     status: str = "",
     days: int = 7,
     user_question: str = "",
-) -> str:
+) -> dict[str, Any]:
     """【L2 台账查询】查询本人当日或近期银行间现券成交单导入台账状态（imported / hold / manual）。
 
     Args:
@@ -520,14 +492,14 @@ def query_bond_import_ledger(
     hub_uid = _get_hub_user_id()
     LOG.info("query_bond_import_ledger user=%s status=%s days=%s", hub_uid, status, days)
     try:
-        items = _ledger.query_records(hub_user_id=hub_uid, status=status, days=days)
-        return _dumps({
+        items = await asyncio.to_thread(_ledger.query_records, hub_user_id=hub_uid, status=status, days=days)
+        return {
             "ok": True,
             "success": True,
             "hub_user_id": hub_uid,
             "count": len(items),
             "items": items,
-        })
+        }
     except Exception as exc:
         return _handle_error("bond_import_ledger", exc)
 

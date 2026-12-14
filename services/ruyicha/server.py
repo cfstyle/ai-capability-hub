@@ -22,14 +22,7 @@ _SERVICE_DIR = str(Path(__file__).resolve().parent)
 if _SERVICE_DIR not in sys.path:
     sys.path.insert(0, _SERVICE_DIR)
 
-try:
-    from mcp.server.mcpserver import Context, MCPServer
-except ModuleNotFoundError as exc:
-    if exc.name != "mcp.server.mcpserver":
-        raise
-    from mcp.server.fastmcp import Context, FastMCP
-
-    MCPServer = None
+from fastmcp import Context, FastMCP
 
 from client import RateLimitExceeded, RuyichaClient, get_runtime_settings  # noqa: E402
 from dlp import sanitize_output  # noqa: E402
@@ -53,7 +46,7 @@ from normalizer import (  # noqa: E402
     validate_and_clean_keyword,
 )
 
-SERVICE_VERSION = "1.1.3"
+SERVICE_VERSION = "1.1.4"
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8000"))
 MCP_SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "ruyicha")
@@ -64,10 +57,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(MCP_SERVICE_NAME)
 
-if MCPServer is not None:
-    mcp = MCPServer(MCP_SERVICE_NAME)
-else:
-    mcp = FastMCP(MCP_SERVICE_NAME)
+mcp = FastMCP(MCP_SERVICE_NAME)
 
 _CLIENT = RuyichaClient()
 _CUSTOM_HTTP_TRANSPORT = None
@@ -961,10 +951,7 @@ async def get_enterprise_graph(
 
 
 def run_server() -> None:
-    if MCPServer is None:
-        mcp.run(transport="streamable-http")
-    else:
-        mcp.run(transport="streamable-http", host=MCP_HOST, port=MCP_PORT)
+    mcp.run(transport="streamable-http", host=MCP_HOST, port=MCP_PORT)
 
 
 if __name__ == "__main__":

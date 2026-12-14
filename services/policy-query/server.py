@@ -16,19 +16,10 @@ import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-try:
-    from fastmcp import Context, FastMCP
-    MCPServer = None
-except ModuleNotFoundError:
-    try:
-        from mcp.server.mcpserver import Context, MCPServer
-        FastMCP = None
-    except ModuleNotFoundError:
-        MCPServer = None
-        from mcp.server.fastmcp import Context, FastMCP
+from fastmcp import Context, FastMCP
 
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "policy-query")
-SERVICE_VERSION = "2.0.3"
+SERVICE_VERSION = "2.0.4"
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -367,16 +358,13 @@ def _mock_response(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
     return _error_payload("NOT_FOUND", f"未知 mock 端点: {endpoint}")
 
 
-if MCPServer is not None:
-    mcp = MCPServer(SERVICE_NAME)
-else:
-    mcp = FastMCP(
-        name=SERVICE_NAME,
-        instructions=(
-            "全行内部制度、部门职责、红线禁止事项、外规引用及制度原文条款只读查询服务（极薄代理对接 smart-extraction）。"
-            "回答时务必附带依据制度名称、文号与具体条款位置。"
-        ),
-    )
+mcp = FastMCP(
+    name=SERVICE_NAME,
+    instructions=(
+        "全行内部制度、部门职责、红线禁止事项、外规引用及制度原文条款只读查询服务（极薄代理对接 smart-extraction）。"
+        "回答时务必附带依据制度名称、文号与具体条款位置。"
+    ),
+)
 
 
 @mcp.resource("policy://catalog/overview")

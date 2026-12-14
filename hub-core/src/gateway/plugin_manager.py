@@ -182,27 +182,33 @@ class PluginManager:
         py_sources: Dict[str, str],
         warnings: List[str],
     ) -> None:
-        """静态门禁：拦截 FastMCP 与 mcp.server.* 上下文隔离陷阱及凭据头读取缺陷。"""
+        """静态门禁：通过 AST 扫描全部源码，严禁混用 mcp.server.* 并校验凭据头读取实现。"""
+        import ast
+
         all_sources = {"server.py": server_source, **py_sources}
-        uses_fastmcp_deps = any(
-            "fastmcp.server.dependencies" in src for src in all_sources.values()
-        )
-        if uses_fastmcp_deps:
-            idx_fastmcp = server_source.find("from fastmcp import")
-            legacy_positions = [
-                pos for pos in (
-                    server_source.find("from mcp.server.fastmcp import"),
-                    server_source.find("from mcp.server.mcpserver import"),
-                )
-                if pos != -1
-            ]
-            if legacy_positions and (idx_fastmcp == -1 or min(legacy_positions) < idx_fastmcp):
-                raise PluginValidationError(
-                    "检测到 FastMCP 上下文隔离隐患：插件调用了 fastmcp.server.dependencies 读取请求头，"
-                    "但 server.py 优先导入了 mcp.server.fastmcp/mcpserver（双包环境下将导致 "
-                    "X-Hub-User-Credentials 与 X-Hub-User-Id 恒为空）。"
-                    "请改为直接使用 'from fastmcp import FastMCP' 并通过 get_http_request().headers 读取请求头。"
-                )
+        forbidden_prefixes = ("mcp.server.fastmcp", "mcp.server.mcpserver")
+        for filename, src in all_sources.items():
+            try:
+                tree = ast.parse(src, filename=filename)
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    mod = node.module.strip()
+                    if any(mod == p or mod.startswith(f"{p}.") for p in forbidden_prefixes):
+                        raise PluginValidationError(
+                            f"检测到违规导入（{filename}）：严禁引入 {mod}。"
+                            "共享底座同时装有 fastmcp 与官方 mcp，混用会导致请求上下文隔离与请求头丢失。"
+                            "请唯一使用 'from fastmcp import FastMCP' 并通过 fastmcp.server.dependencies.get_http_request().headers 读取请求头。"
+                        )
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        mod = (alias.name or "").strip()
+                        if any(mod == p or mod.startswith(f"{p}.") for p in forbidden_prefixes):
+                            raise PluginValidationError(
+                                f"检测到违规导入（{filename}）：严禁引入 {mod}。"
+                                "请唯一使用 'from fastmcp import FastMCP'。"
+                            )
 
         tools = manifest.get("tools") or []
         has_cred_tool = any(isinstance(t, dict) and bool(t.get("requires_credentials")) for t in tools)
