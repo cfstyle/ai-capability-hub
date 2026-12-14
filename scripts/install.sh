@@ -202,6 +202,52 @@ PY
         cp -p -- data/hub.db "$db_backup"
     fi
     echo "[ACH] 已备份数据库: data/hub.db -> $db_backup"
+
+    local keep_count="${HUB_DB_BACKUP_KEEP:-10}"
+    if [[ ! "$keep_count" =~ ^[0-9]+$ ]]; then
+        echo "[ACH] 警告: HUB_DB_BACKUP_KEEP=${keep_count} 非法，已回退为默认值 10" >&2
+        keep_count=10
+    fi
+    if (( keep_count > 0 )); then
+        if [[ -n "$py_bin" ]]; then
+            "$py_bin" - "$keep_count" "$db_backup" <<'PY'
+import glob, os, sys
+
+keep = int(sys.argv[1])
+current = os.path.abspath(sys.argv[2])
+candidates = [
+    os.path.abspath(p)
+    for p in glob.glob("data/hub.db.bak.*")
+    if os.path.isfile(p) and not p.endswith(".tmp")
+]
+candidates.sort(key=lambda p: (os.path.getmtime(p), p), reverse=True)
+to_delete = [p for p in candidates[keep:] if p != current]
+removed = 0
+for p in to_delete:
+    try:
+        os.remove(p)
+        removed += 1
+    except OSError as exc:
+        print(f"[ACH] 警告: 清理旧备份失败 ({p}): {exc}", file=sys.stderr)
+if removed > 0:
+    print(f"[ACH] 已清理旧数据库备份 {removed} 份（保留最近 {keep} 份）")
+PY
+        else
+            local removed=0
+            local idx=0
+            local f=""
+            while IFS= read -r f; do
+                [[ -z "$f" || "$f" == *.tmp || ! -f "$f" ]] && continue
+                idx=$((idx + 1))
+                if (( idx > keep_count )) && [[ "$f" != "$db_backup" ]]; then
+                    rm -f -- "$f" && removed=$((removed + 1))
+                fi
+            done < <(ls -1t data/hub.db.bak.* 2>/dev/null || true)
+            if (( removed > 0 )); then
+                echo "[ACH] 已清理旧数据库备份 ${removed} 份（保留最近 ${keep_count} 份）"
+            fi
+        fi
+    fi
 }
 
 sync_dir_clean() {
