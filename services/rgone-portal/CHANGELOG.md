@@ -1,5 +1,9 @@
 # 变更日志 (rgone-portal)
 
+## v1.0.4 (2026-12-14)
+
+- 在 `create_analysis_share` 的工具 Docstring 与参数说明中补充 `[[RGONE_CHART:<chart.id>]]` 图文穿插指引与文末兜底说明。
+
 ## v1.0.3 (2026-12-14)
 
 - 新增 `create_analysis_share` 工具，支持将分析报告、巡检结论与图表生成 RgOne 行内可交互短链（`/s/xxxx`），供浏览或配合小秘书卡片推送。

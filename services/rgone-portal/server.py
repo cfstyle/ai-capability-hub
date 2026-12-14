@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "rgone-portal")
-SERVICE_VERSION = "1.0.3"
+SERVICE_VERSION = "1.0.4"
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8093"))
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -215,14 +215,15 @@ async def create_analysis_share(
     适用场景：定时任务执行完成后生成报告短链、将长篇数据分析结论沉淀为可分享网页链接、发送小秘书卡片前先生成详情跳转链接。
     触发关键词：生成短链、分享链接、生成报告链接、分析快照、分享分析结果、发到小秘书。
     工具优先级：当用户希望把分析结果生成短链接，或需要将完整报告附带在企业微信小秘书通知中时，**优先调用本工具**。
+    图文穿插指引：当同时传入 charts 时，请在 markdown 对应章节正文下方单独一行写入 [[RGONE_CHART:<chart.id>]] 实现图文穿插；未写占位符的图表将统一展示在报告文末。
 
     Args:
         title: 报告或分享标题（必填，不超过 128 字）。
-        markdown: Markdown 格式的分析正文内容（必填，注意脱敏处理敏感客户信息）。
+        markdown: Markdown 格式的分析正文内容（必填，注意脱敏处理敏感客户信息；如需图文穿插，在对应章节正文下方单独一行写入 [[RGONE_CHART:<chart.id>]]）。
         question: 可选的原始提问或定时任务指令描述（不超过 8000 字）。
         description: 可选的导读或口径说明（1-2 句话，不超过 500 字）。
         access_scope: 访问权限，默认 "intranet"（行内免登只读）；可选 "login"（需工号登录后查看）。
-        charts: 可选的 ECharts 图表列表，每项形如 {"id": "chart-1", "title": "图表标题", "option": {...}}。
+        charts: 可选的 ECharts 图表列表，每项形如 {"id": "chart-1", "title": "图表标题", "option": {...}}；未在 markdown 中引用占位符的图表将统一展示在报告文末。
     """
     clean_title = (title or "").strip()
     clean_markdown = (markdown or "").strip()
