@@ -341,3 +341,236 @@ def test_inspect_rejects_mcp_server_fallback_anywhere(tmp_path):
     )
     res = pm.inspect_plugin_zip(comment_only_zip)
     assert res["valid"] is True
+
+
+def _build_minimal_wheel(pkg_name: str, version: str, module_code: str) -> tuple[str, bytes]:
+    """构造一个真实可被 pip install 安装的纯 Python .whl 压缩包。"""
+    import base64
+    import hashlib
+
+    dist_name = pkg_name.replace("-", "_")
+    wheel_filename = f"{dist_name}-{version}-py3-none-any.whl"
+    dist_info = f"{dist_name}-{version}.dist-info"
+    files = {
+        f"{dist_name}/__init__.py": module_code.encode("utf-8"),
+        f"{dist_info}/METADATA": (
+            f"Metadata-Version: 2.1\nName: {pkg_name}\nVersion: {version}\n"
+        ).encode("utf-8"),
+        f"{dist_info}/WHEEL": (
+            "Wheel-Version: 1.0\nGenerator: test-helper\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        ).encode("utf-8"),
+    }
+    record_lines = []
+    for rel_path, content in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode("ascii")
+        record_lines.append(f"{rel_path},sha256={digest},{len(content)}")
+    record_lines.append(f"{dist_info}/RECORD,,")
+    files[f"{dist_info}/RECORD"] = ("\n".join(record_lines) + "\n").encode("utf-8")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for rel_path, content in files.items():
+            zf.writestr(rel_path, content)
+    return wheel_filename, buf.getvalue()
+
+
+def test_inspect_missing_dependencies_and_publish_block(client: TestClient, tmp_path, monkeypatch):
+    """缺库 ZIP 预检应返回 missing_dependencies、recommended_pack_cmd 与告警，且发布接口直接拦截"""
+    from src.gateway.plugin_manager import plugin_manager
+
+    monkeypatch.setattr(plugin_manager, "public_wheels_dir", tmp_path / "empty_wheels")
+    monkeypatch.setattr(plugin_manager, "shared_packages_dir", tmp_path / "empty_shared")
+
+    manifest = {
+        "manifest_version": "1.0.0",
+        "service_id": "missing-dep-demo",
+        "name": "缺库插件测试",
+        "version": "1.0.0",
+        "tools": [],
+    }
+    server_py = "from fastmcp import FastMCP\nmcp = FastMCP('missing')\n"
+    zip_bytes = _create_mock_zip(
+        manifest,
+        server_py,
+        extra_files={
+            "QUICKSTART.md": "# demo\n> q1\n> q2\n> q3\n",
+            "requirements.txt": "httpx>=0.27.0\nnonexistent_custom_pkg>=1.2.3\n",
+        },
+    )
+
+    resp = client.post(
+        "/api/v1/plugins/inspect",
+        files={"file": ("missing-dep.zip", zip_bytes, "application/zip")},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["valid"] is True
+    assert data["missing_dependencies"] == ["nonexistent-custom-pkg"]
+    assert data["bundled_wheels"] == []
+    assert "python3 pack.py" in data["recommended_pack_cmd"]
+    assert "nonexistent_custom_pkg>=1.2.3" in data["recommended_pack_cmd"]
+    assert any("nonexistent-custom-pkg" in w for w in data["warnings"])
+
+    pub_resp = client.post(
+        "/api/v1/plugins/publish",
+        files={"file": ("missing-dep.zip", zip_bytes, "application/zip")},
+    )
+    assert pub_resp.status_code == 400
+    assert "nonexistent-custom-pkg" in pub_resp.json()["detail"]
+
+
+def test_bundled_wheel_inspect_extract_to_deps_and_start_process(tmp_path):
+    """自带 wheels/ 的 ZIP 应预检通过、离线安装至 .deps/ 并通过 PYTHONPATH 成功启动服务"""
+    import asyncio
+    import httpx
+    from src.gateway.plugin_manager import PluginManager
+
+    pm = PluginManager(services_dir=tmp_path / "services")
+    pm.public_wheels_dir = tmp_path / "public_wheels"
+    pm.shared_packages_dir = tmp_path / "shared_packages"
+
+    whl_name, whl_bytes = _build_minimal_wheel(
+        "demo-extra-lib",
+        "1.0.0",
+        'GREETING = "hello-from-private-deps"\n',
+    )
+    manifest = {
+        "manifest_version": "1.0.0",
+        "service_id": "bundled-wheel-demo",
+        "name": "自带离线包插件",
+        "version": "1.0.0",
+        "tools": [],
+    }
+    server_py = (
+        "import os\n"
+        "import demo_extra_lib\n"
+        "from fastmcp import FastMCP\n"
+        "from starlette.responses import JSONResponse\n"
+        "mcp = FastMCP('bundled')\n"
+        "@mcp.custom_route('/healthz', methods=['GET'])\n"
+        "async def healthz(request):\n"
+        "    return JSONResponse({'status': 'healthy', 'greeting': demo_extra_lib.GREETING})\n"
+        "if __name__ == '__main__':\n"
+        "    mcp.run(transport='streamable-http', host=os.getenv('MCP_HOST', '127.0.0.1'), port=int(os.getenv('MCP_PORT', '8000')))\n"
+    )
+    zip_bytes = _create_mock_zip(
+        manifest,
+        server_py,
+        extra_files={
+            "QUICKSTART.md": "# demo\n> q1\n> q2\n> q3\n",
+            "requirements.txt": "demo_extra_lib>=1.0.0\n",
+            f"wheels/{whl_name}": whl_bytes,
+        },
+    )
+
+    info = pm.inspect_plugin_zip(zip_bytes)
+    assert info["valid"] is True
+    assert info["missing_dependencies"] == []
+    assert info["bundled_wheels"] == [whl_name]
+    assert info["recommended_pack_cmd"] == ""
+
+    service_dir, _ = pm.extract_plugin(zip_bytes, "bundled-wheel-demo")
+    assert (service_dir / ".deps" / "demo_extra_lib" / "__init__.py").is_file()
+
+    async def _run():
+        endpoint, _pid = await pm.start_service_process("bundled-wheel-demo", service_dir)
+        try:
+            health = httpx.get(endpoint.replace("/mcp", "/healthz"), trust_env=False, timeout=5)
+            assert health.status_code == 200
+            assert health.json() == {"status": "healthy", "greeting": "hello-from-private-deps"}
+        finally:
+            pm.stop_service("bundled-wheel-demo")
+
+    asyncio.run(_run())
+
+
+def test_start_service_exit_surfaces_redacted_exception_summary_with_secrets(tmp_path):
+    """即使 contains_secrets=True，启动探测窗口内缺库退出也应透出脱敏后的异常摘要"""
+    import asyncio
+    from src.gateway.plugin_manager import PluginManager
+
+    pm = PluginManager(services_dir=tmp_path / "services")
+    service_dir = pm.services_dir / "crash-secret-demo"
+    service_dir.mkdir(parents=True)
+    secret_val = "super-sensitive-token-987654"
+    (service_dir / "manifest.json").write_text(
+        json.dumps({"service_id": "crash-secret-demo", "name": "Crash Demo", "version": "1.0.0", "tools": []}),
+        encoding="utf-8",
+    )
+    (service_dir / "server.py").write_text(
+        "import os, sys\n"
+        "print('booting with API_SECRET=' + os.environ.get('API_SECRET', ''), file=sys.stderr, flush=True)\n"
+        "import missing_nonexistent_runtime_pkg\n",
+        encoding="utf-8",
+    )
+
+    async def _start():
+        await pm.start_service_process(
+            "crash-secret-demo",
+            service_dir,
+            env_values={"API_SECRET": secret_val},
+            env_keys={"API_SECRET"},
+            contains_secrets=True,
+        )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(_start())
+    msg = str(exc_info.value)
+    assert "ModuleNotFoundError: No module named 'missing_nonexistent_runtime_pkg'" in msg
+    assert secret_val not in msg
+    assert not (service_dir / "service.log").exists()
+
+    # 若敏感值直接出现在最后一行异常信息中，同样必须脱敏
+    (service_dir / "server.py").write_text(
+        "import os\n"
+        "raise RuntimeError('connect failed using ' + os.environ['API_SECRET'])\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError) as exc_info_2:
+        asyncio.run(_start())
+    msg_2 = str(exc_info_2.value)
+    assert "RuntimeError: connect failed using ***" in msg_2
+    assert secret_val not in msg_2
+
+
+def test_demo_pack_script_output_passes_inspect(tmp_path):
+    """验证 services/python-mcp-demo/pack.py 产出的标准 ZIP 可通过 inspect_plugin_zip 预检"""
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+    from src.gateway.plugin_manager import PluginManager
+
+    repo_demo = Path(__file__).resolve().parents[2] / "services" / "python-mcp-demo"
+    work_demo = tmp_path / "python-mcp-demo"
+    shutil.copytree(
+        repo_demo,
+        work_demo,
+        ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "dist", "*.log", "*.pyc"),
+    )
+
+    proc = subprocess.run(
+        [sys.executable, "pack.py"],
+        cwd=str(work_demo),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"pack.py failed:\n{proc.stdout}\n{proc.stderr}"
+
+    zip_path = work_demo / "dist" / "python-mcp-demo-v1.0.0.zip"
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path) as zf:
+        names = set(zf.namelist())
+        assert "python-mcp-demo/manifest.json" in names
+        assert "python-mcp-demo/server.py" in names
+        assert "python-mcp-demo/QUICKSTART.md" in names
+        assert "python-mcp-demo/pack.py" not in names
+
+    pm = PluginManager(services_dir=tmp_path / "services")
+    info = pm.inspect_plugin_zip(zip_path.read_bytes())
+    assert info["valid"] is True
+    assert info["service_id"] == "python-mcp-demo"
+    assert info["missing_dependencies"] == []
+    assert info["bundled_wheels"] == []
+    assert info["warnings"] == []

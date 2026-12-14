@@ -364,7 +364,9 @@ async def restart_managed_service(
     except Exception as exc:
         logger.warning("Managed plugin %s restart failed during %s (%s)", service.id, phase, type(exc).__name__)
         await asyncio.to_thread(plugin_manager.stop_service, service.id)
-        return await degraded("插件启动或工具发现失败，配置已保留，可调整后重试")
+        detail = str(exc).strip() if phase == "start" and isinstance(exc, RuntimeError) and str(exc).startswith("插件进程启动后退出") else ""
+        msg = f"{detail}（配置已保留，可调整后重试）" if detail else "插件启动或工具发现失败，配置已保留，可调整后重试"
+        return await degraded(msg)
 
 
 async def sync_builtin_services(store: RegistryStore, aggregator: HubAggregator, config: HubConfig) -> Dict[str, Any]:
@@ -547,6 +549,11 @@ async def publish_plugin(
         inspect_info = plugin_manager.inspect_plugin_zip(content)
     except PluginValidationError as pve:
         raise HTTPException(status_code=400, detail=str(pve))
+
+    if inspect_info.get("missing_dependencies"):
+        missing = ", ".join(inspect_info["missing_dependencies"])
+        pack_cmd = inspect_info.get("recommended_pack_cmd") or "python3 pack.py"
+        raise HTTPException(status_code=400, detail=f"插件缺少运行依赖: {missing}。请执行: {pack_cmd}")
 
     target_service_id = service_id.strip() if service_id else inspect_info["service_id"]
     service_name = name.strip() if name else inspect_info["name"]

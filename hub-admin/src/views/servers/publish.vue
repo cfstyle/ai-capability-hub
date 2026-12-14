@@ -79,6 +79,9 @@
                 <span class="file-size type-meta text-secondary">({{ formatFileSize(selectedFile.size) }})</span>
               </div>
               <p v-if="inspecting" class="type-meta text-primary is-inspecting">正在执行安全合规与代码语法预检...</p>
+              <p v-else-if="inspectResult?.valid && hasMissingDependencies" class="type-meta text-error">
+                预检拦截：检测到 {{ inspectResult.missing_dependencies?.length || 0 }} 个缺失依赖，请补充离线依赖包后再发布
+              </p>
               <p v-else-if="inspectResult?.valid" class="type-meta text-success">
                 预检通过：共 {{ inspectResult.file_count }} 个文件，检测到 {{ inspectResult.tools?.length || 0 }} 个能力工具声明
               </p>
@@ -94,6 +97,53 @@
             >
               更换文件
             </button>
+          </div>
+        </div>
+
+        <!-- 预检告警与依赖提示区 -->
+        <div v-if="inspectResult?.valid && !inspecting" class="inspect-alerts">
+          <!-- 橙色提醒横幅：warnings（如缺 QUICKSTART.md） -->
+          <div v-if="displayWarnings.length" class="alert-banner alert-warning">
+            <AlertTriangle :size="18" class="alert-icon" />
+            <div class="alert-body">
+              <div class="alert-title type-body-sm">规范提醒</div>
+              <ul class="alert-list type-body-xs">
+                <li v-for="(warn, idx) in displayWarnings" :key="idx">{{ warn }}</li>
+              </ul>
+            </div>
+          </div>
+
+          <!-- 蓝色提示：随包离线 wheels -->
+          <div v-if="inspectResult.bundled_wheels?.length" class="alert-banner alert-info">
+            <Package :size="18" class="alert-icon" />
+            <div class="alert-body type-body-xs">
+              <strong>离线依赖就绪：</strong>将自动离线安装随包依赖：
+              <code class="mono-code">{{ inspectResult.bundled_wheels.join('、') }}</code>
+            </div>
+          </div>
+
+          <!-- 红色缺库卡片：缺失依赖拦截与一键复制打包命令 -->
+          <div v-if="hasMissingDependencies" class="alert-banner alert-error">
+            <AlertCircle :size="18" class="alert-icon" />
+            <div class="alert-body">
+              <div class="alert-title type-body-sm">
+                运行环境缺少以下依赖，已拦截发布：
+              </div>
+              <div class="missing-deps-tags">
+                <code v-for="dep in inspectResult.missing_dependencies" :key="dep" class="missing-dep-tag">{{ dep }}</code>
+              </div>
+              <p class="type-body-xs alert-hint">
+                请将该命令回传给插件开发者，在插件目录执行补齐离线 wheels 后重新上传：
+              </p>
+              <div v-if="inspectResult.recommended_pack_cmd" class="cmd-copy-row">
+                <code class="cmd-code">{{ inspectResult.recommended_pack_cmd }}</code>
+                <MdButton variant="outlined" size="sm" @click="copyPackCommand">
+                  <Check v-if="copiedCmd" :size="14" />
+                  <Copy v-else :size="14" />
+                  <span>{{ copiedCmd ? '已复制' : '复制命令' }}</span>
+                </MdButton>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -203,17 +253,21 @@
         <!-- 提交发布动作 -->
         <div class="publish-action-bar">
           <div class="action-summary type-body-sm text-secondary">
-            点击发布后，系统将自动解压落地代码、自适应分配端口并执行健康探测，挂载入网关。
+            {{
+              hasMissingDependencies
+                ? '存在缺失运行依赖，请先按上方提示补齐离线 wheels 包后再确认发布。'
+                : '点击发布后，系统将自动解压落地代码、自适应分配端口并执行健康探测，挂载入网关。'
+            }}
           </div>
           <MdButton
             variant="tonal"
             size="md"
-            :disabled="publishing || inspecting"
+            :disabled="publishing || inspecting || hasMissingDependencies"
             @click="handlePublish"
           >
             <Play v-if="!publishing" :size="18" />
             <RefreshCw v-else :size="18" class="is-spinning" />
-            <span>{{ publishing ? '正在部署上线...' : '立即发布并上线' }}</span>
+            <span>{{ publishing ? '正在部署上线...' : '确认发布' }}</span>
           </MdButton>
         </div>
       </MdCard>
@@ -239,7 +293,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   ArrowLeft,
@@ -251,6 +305,11 @@ import {
   Wrench,
   Play,
   RefreshCw,
+  AlertTriangle,
+  AlertCircle,
+  Package,
+  Copy,
+  Check,
 } from 'lucide-vue-next'
 import MdCard from '@/components/m3/MdCard.vue'
 import MdButton from '@/components/m3/MdButton.vue'
@@ -278,6 +337,14 @@ const inspectError = ref('')
 
 const publishing = ref(false)
 const downloadingTemplate = ref(false)
+const copiedCmd = ref(false)
+
+const hasMissingDependencies = computed(() => (inspectResult.value?.missing_dependencies?.length || 0) > 0)
+const displayWarnings = computed(() => {
+  const list = inspectResult.value?.warnings || []
+  if (!hasMissingDependencies.value) return list
+  return list.filter((w) => !w.includes('缺失运行依赖'))
+})
 
 const showGuideModal = ref(false)
 const loadingGuide = ref(false)
@@ -333,7 +400,11 @@ async function processFile(file: File) {
     publishForm.name = res.name || ''
     publishForm.owner = res.author || ''
     publishForm.description = res.description || ''
-    toast.success(`插件包校验通过：${res.name} (含 ${res.tools?.length || 0} 个工具)`)
+    if (res.missing_dependencies?.length) {
+      toast.warning(`检测到 ${res.missing_dependencies.length} 个缺失依赖，请按提示补齐离线包后再发布`)
+    } else {
+      toast.success(`插件包校验通过：${res.name} (含 ${res.tools?.length || 0} 个工具)`)
+    }
   } catch (err: any) {
     inspectError.value = err?.response?.data?.detail || err?.message || '插件包校验失败'
     toast.error(inspectError.value)
@@ -342,9 +413,40 @@ async function processFile(file: File) {
   }
 }
 
+async function copyPackCommand() {
+  const cmd = inspectResult.value?.recommended_pack_cmd
+  if (!cmd) return
+  try {
+    await navigator.clipboard.writeText(cmd)
+    copiedCmd.value = true
+    toast.success('已复制打包命令，可直接回传给插件开发者')
+    setTimeout(() => {
+      copiedCmd.value = false
+    }, 2000)
+  } catch {
+    const textarea = document.createElement('textarea')
+    textarea.value = cmd
+    textarea.style.position = 'fixed'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.select()
+    document.execCommand('copy')
+    document.body.removeChild(textarea)
+    copiedCmd.value = true
+    toast.success('已复制打包命令')
+    setTimeout(() => {
+      copiedCmd.value = false
+    }, 2000)
+  }
+}
+
 async function handlePublish() {
   if (!selectedFile.value || !inspectResult.value) {
     toast.warning('请先上传并校验合规的插件发布包')
+    return
+  }
+  if (hasMissingDependencies.value) {
+    toast.error('存在缺失运行依赖，请先按提示补齐离线 wheels 包后再发布')
     return
   }
   if (!publishForm.service_id.trim()) {
@@ -610,6 +712,102 @@ onMounted(async () => {
   border-radius: 8px;
   background: var(--md-sys-color-surface-container);
   color: var(--md-sys-color-on-surface-variant);
+}
+
+.inspect-alerts {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.alert-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+}
+
+.alert-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.alert-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.alert-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.alert-list {
+  margin: 0;
+  padding-left: 18px;
+  line-height: 1.5;
+}
+
+.alert-warning {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #b45309;
+}
+
+.alert-info {
+  background: rgba(59, 130, 246, 0.1);
+  border-color: rgba(59, 130, 246, 0.35);
+  color: #1d4ed8;
+}
+
+.alert-error {
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #b91c1c;
+}
+
+.missing-deps-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.missing-dep-tag {
+  font-family: monospace;
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(185, 28, 28, 0.12);
+  color: #991b1b;
+  font-weight: 600;
+}
+
+.alert-hint {
+  margin: 4px 0 8px;
+  opacity: 0.9;
+}
+
+.cmd-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cmd-code {
+  flex: 1;
+  min-width: 240px;
+  font-family: monospace;
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.06);
+  color: var(--md-sys-color-on-surface);
+  word-break: break-all;
 }
 
 .mono-code {

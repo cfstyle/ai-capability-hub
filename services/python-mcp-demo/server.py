@@ -50,6 +50,10 @@ async def get_demo_data(
 ) -> Dict[str, Any]:
     """查询演示数据列表或单条明细。
 
+    - 适用场景：查询示例指标列表或按 item_id 获取单条演示指标明细、状态与数值。
+    - 触发关键词：演示数据、demo数据、示例指标、查指标、item_001。
+    - 优先调用：当用户询问演示指标或示例数据时，优先调用本工具获取实时内存数据，禁止自行编造示例结果。
+
     Args:
         item_id: 可选的条目唯一ID（如 "item_001"）。若指定则返回单条详情。
         status_filter: 可选的状态过滤条件 ("active", "pending", "disabled")。
@@ -94,6 +98,10 @@ async def process_demo_task(
     payload: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """执行业务写操作或运维动作。
+
+    - 适用场景：对指定示例条目执行状态变更（update_status）或按倍率重新核算数值（calculate）。
+    - 触发关键词：更新演示状态、修改指标状态、重新核算、demo计算、process_demo_task。
+    - 优先调用：当用户要求修改示例数据状态或重新核算指标数值时，优先调用本工具完成结构化写入与校验。
 
     Args:
         action_type: 动作类型，可选："update_status"（更新状态）、"calculate"（重新核算）。

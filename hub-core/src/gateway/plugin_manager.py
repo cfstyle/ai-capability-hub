@@ -9,20 +9,23 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata as importlib_metadata
 import io
 import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -34,6 +37,13 @@ logger = logging.getLogger(__name__)
 SERVICE_ID_REGEX = re.compile(r"^[a-z][a-z0-9_-]{1,62}$")
 _ENV_SCHEMA_ADAPTER = TypeAdapter(List[EnvFieldSchema])
 STARTUP_TIMEOUT_SECONDS = 30
+_REQ_NAME_SPLIT_RE = re.compile(r"[\s\[<>=!~@;]")
+_PEP503_RE = re.compile(r"[-_.]+")
+_STARTUP_LOG_BUFFER_BYTES = 2048
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(password|passwd|pwd|secret|token|api_key|apikey|credential|credentials|authorization)\b(\s*[:=]\s*)([^\s,;\"']+)"
+)
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]+")
 
 
 class PluginValidationError(Exception):
@@ -58,6 +68,8 @@ class PluginManager:
                 self.services_dir = Path(__file__).resolve().parent.parent.parent.parent / "services"
 
         self.services_dir.mkdir(parents=True, exist_ok=True)
+        self.shared_packages_dir = Path(os.getenv("HUB_SHARED_PACKAGES_DIR", "/shared-packages"))
+        self.public_wheels_dir = Path(os.getenv("HUB_WHEELS_DIR", "/wheels"))
         self._running_processes: Dict[str, subprocess.Popen] = {}
         self._service_locks: Dict[str, asyncio.Lock] = {}
         self._reserved_ports: set[int] = set()
@@ -154,6 +166,13 @@ class PluginManager:
                     name.replace("\\", "/") for name in file_list if not name.endswith("/")
                 }
                 has_quickstart = f"{prefix}QUICKSTART.md" in normalized_files
+                req_key = f"{prefix}requirements.txt"
+                requirements_bytes = zf.read(req_key) if req_key in normalized_files else None
+                zip_wheels = sorted(
+                    Path(norm).name
+                    for norm in normalized_files
+                    if norm.startswith(f"{prefix}wheels/") and norm.lower().endswith(".whl")
+                )
                 py_sources: Dict[str, str] = {}
                 for name in file_list:
                     norm = name.replace("\\", "/")
@@ -171,6 +190,8 @@ class PluginManager:
                     len(normalized_files),
                     has_quickstart=has_quickstart,
                     py_sources=py_sources,
+                    requirements_bytes=requirements_bytes,
+                    zip_wheels=zip_wheels,
                 )
         except zipfile.BadZipFile:
             raise PluginValidationError("无效的 ZIP 压缩文件格式")
@@ -232,6 +253,152 @@ class PluginManager:
                 "（或 get_http_headers(include_all=True)），避免网关自定义请求头被过滤"
             )
 
+    @staticmethod
+    def _normalize_pkg_name(name: str) -> str:
+        return _PEP503_RE.sub("-", name.strip()).lower()
+
+    @classmethod
+    def _parse_requirements_specs(cls, req_text: str) -> List[Tuple[str, str]]:
+        """解析 requirements.txt，返回去重后的 [(原始声明, 规范化包名), ...]。"""
+        parsed: List[Tuple[str, str]] = []
+        seen: Set[str] = set()
+        for raw in req_text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if " #" in line:
+                line = line.split(" #", 1)[0].strip()
+            if not line or line.startswith("-"):
+                continue
+            no_marker = line.split(";", 1)[0].strip()
+            if not no_marker:
+                continue
+            pkg = _REQ_NAME_SPLIT_RE.split(no_marker, maxsplit=1)[0].strip()
+            norm = cls._normalize_pkg_name(pkg) if pkg else ""
+            if norm and norm not in seen:
+                seen.add(norm)
+                parsed.append((line, norm))
+        return parsed
+
+    def _installed_packages(self) -> Set[str]:
+        """结合 importlib.metadata 与 /shared-packages 检测运行环境已安装 Python 包。"""
+        search_paths: List[str] = []
+        seen_paths: Set[str] = set()
+        candidates: List[str] = [p for p in sys.path if p]
+        if self.shared_packages_dir.is_dir():
+            candidates.append(str(self.shared_packages_dir))
+        for item in candidates:
+            if item not in seen_paths:
+                seen_paths.add(item)
+                search_paths.append(item)
+
+        installed: Set[str] = set()
+        try:
+            for dist in importlib_metadata.distributions(path=search_paths):
+                name = dist.metadata.get("Name") if dist.metadata else None
+                if not name:
+                    name = getattr(dist, "name", None)
+                if isinstance(name, str) and name.strip():
+                    installed.add(self._normalize_pkg_name(name))
+        except Exception as exc:
+            logger.warning("Failed to scan installed distributions: %s", exc)
+        return installed
+
+    @classmethod
+    def _wheel_packages(cls, wheel_names: Iterable[str]) -> Set[str]:
+        pkgs: Set[str] = set()
+        for whl in wheel_names:
+            stem = Path(whl).name
+            if "-" in stem and stem.lower().endswith(".whl"):
+                pkgs.add(cls._normalize_pkg_name(stem.split("-", 1)[0]))
+        return pkgs
+
+    @staticmethod
+    def _redact_secrets(text: str, env_values: Optional[Dict[str, str]]) -> str:
+        redacted = text
+        if env_values:
+            secret_vals = sorted(
+                {str(v) for v in env_values.values() if isinstance(v, str) and len(v) >= 2},
+                key=len,
+                reverse=True,
+            )
+            for val in secret_vals:
+                redacted = redacted.replace(val, "***")
+        redacted = _BEARER_RE.sub("Bearer ***", redacted)
+        redacted = _SECRET_KV_RE.sub(r"\1\2***", redacted)
+        return redacted
+
+    def _install_offline_dependencies(
+        self,
+        staging_dir: Path,
+        parsed_reqs: List[Tuple[str, str]],
+        installed: Set[str],
+    ) -> None:
+        """将底座外额外依赖离线安装到插件私有 <service_dir>/.deps 目录。"""
+        extra_reqs = [(raw, norm) for raw, norm in parsed_reqs if norm not in installed]
+        if not extra_reqs:
+            return
+
+        staging_wheels_dir = staging_dir / "wheels"
+        bundled_whls = sorted(staging_wheels_dir.glob("*.whl")) if staging_wheels_dir.is_dir() else []
+        bundled_pkgs = self._wheel_packages(p.name for p in bundled_whls)
+        public_whls = sorted(self.public_wheels_dir.glob("*.whl")) if self.public_wheels_dir.is_dir() else []
+        public_pkgs = self._wheel_packages(p.name for p in public_whls)
+
+        missing = [norm for _, norm in extra_reqs if norm not in bundled_pkgs and norm not in public_pkgs]
+        if missing:
+            raise PluginValidationError(
+                f"缺少运行依赖（既不在运行环境也不在离线 wheels 目录中）: {', '.join(missing)}"
+            )
+
+        deps_dir = staging_dir / ".deps"
+        deps_dir.mkdir(parents=True, exist_ok=True)
+        base_cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-index",
+            "--no-cache-dir",
+            "--target",
+            str(deps_dir),
+        ]
+        if staging_wheels_dir.is_dir():
+            base_cmd.extend(["--find-links", str(staging_wheels_dir)])
+        if self.public_wheels_dir.is_dir():
+            base_cmd.extend(["--find-links", str(self.public_wheels_dir)])
+
+        if bundled_whls:
+            res = subprocess.run(
+                [*base_cmd, "--no-deps", *[str(p) for p in bundled_whls]],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or "").strip()
+                raise PluginValidationError(f"随包离线依赖安装失败: {err[:300]}")
+
+        remaining_specs = [raw for raw, norm in extra_reqs if norm not in bundled_pkgs]
+        if remaining_specs:
+            res = subprocess.run(
+                [*base_cmd, *remaining_specs],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if res.returncode != 0:
+                # 底座已预装传递依赖时回退 --no-deps 安装
+                res_nodeps = subprocess.run(
+                    [*base_cmd, "--no-deps", *remaining_specs],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if res_nodeps.returncode != 0:
+                    err = (res_nodeps.stderr or res_nodeps.stdout or res.stderr or "").strip()
+                    raise PluginValidationError(f"公共离线依赖安装失败: {err[:300]}")
+
     def _inspect_plugin_files(
         self,
         manifest_bytes: bytes,
@@ -240,6 +407,8 @@ class PluginManager:
         file_count: int,
         has_quickstart: bool = False,
         py_sources: Optional[Dict[str, str]] = None,
+        requirements_bytes: Optional[bytes] = None,
+        zip_wheels: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         try:
             manifest = json.loads(manifest_bytes.decode("utf-8"))
@@ -263,6 +432,41 @@ class PluginManager:
         if not has_quickstart:
             warnings.append("缺少 QUICKSTART.md（面向业务员工的快速上手教程），建议补充后再发布；老包可继续发布")
         self._validate_fastmcp_header_contract(manifest, server_source, py_sources or {}, warnings)
+
+        bundled_wheels = sorted(zip_wheels or [])
+        missing_dependencies: List[str] = []
+        missing_specs: List[str] = []
+        if requirements_bytes is not None:
+            req_text = requirements_bytes.decode("utf-8", errors="ignore")
+            parsed_reqs = self._parse_requirements_specs(req_text)
+            if parsed_reqs:
+                installed = self._installed_packages()
+                zip_wheel_pkgs = self._wheel_packages(bundled_wheels)
+                public_wheels = (
+                    [p.name for p in self.public_wheels_dir.glob("*.whl")]
+                    if self.public_wheels_dir.is_dir()
+                    else []
+                )
+                public_wheel_pkgs = self._wheel_packages(public_wheels)
+                available_pkgs = installed | zip_wheel_pkgs | public_wheel_pkgs
+                for raw_spec, norm_name in parsed_reqs:
+                    if norm_name not in available_pkgs:
+                        missing_dependencies.append(norm_name)
+                        missing_specs.append(raw_spec)
+
+        recommended_pack_cmd = ""
+        if missing_dependencies:
+            warnings.append(
+                f"检测到缺失运行依赖（既不在运行环境也不在离线 wheels 目录中）: {', '.join(missing_dependencies)}"
+            )
+            quoted_specs = " ".join(shlex.quote(spec) for spec in missing_specs)
+            recommended_pack_cmd = (
+                "python3 pack.py  # 或手动补齐离线包: "
+                "pip download --only-binary=:all: --python-version 3.11 "
+                "--platform manylinux2014_x86_64 --platform any -d wheels/ "
+                f"{quoted_specs}"
+            )
+
         return {
             "valid": True,
             "service_id": service_id,
@@ -277,6 +481,9 @@ class PluginManager:
             "manifest": manifest,
             "env_schema": [field.model_dump(mode="json") for field in env_schema],
             "warnings": warnings,
+            "missing_dependencies": missing_dependencies,
+            "bundled_wheels": bundled_wheels,
+            "recommended_pack_cmd": recommended_pack_cmd,
         }
 
     def inspect_plugin_dir(self, service_dir: Path) -> Dict[str, Any]:
@@ -289,10 +496,18 @@ class PluginManager:
                 raise PluginValidationError(f"插件目录缺少有效的 {path.name}")
         manifest_bytes, server_bytes = (path.read_bytes() for path in files)
         has_quickstart = (directory / "QUICKSTART.md").is_file()
+        req_file = directory / "requirements.txt"
+        requirements_bytes = req_file.read_bytes() if req_file.is_file() and not req_file.is_symlink() else None
+        wheels_dir = directory / "wheels"
+        zip_wheels = (
+            sorted(p.name for p in wheels_dir.glob("*.whl") if p.is_file() and not p.is_symlink())
+            if wheels_dir.is_dir() and not wheels_dir.is_symlink()
+            else []
+        )
         py_sources: Dict[str, str] = {}
         for py_file in directory.rglob("*.py"):
             rel = py_file.relative_to(directory).as_posix()
-            if rel.startswith("tests/") or "/tests/" in rel or py_file.is_symlink():
+            if rel.startswith(("tests/", ".deps/")) or "/tests/" in rel or py_file.is_symlink():
                 continue
             try:
                 py_sources[rel] = py_file.read_text(encoding="utf-8", errors="ignore")
@@ -302,10 +517,12 @@ class PluginManager:
             manifest_bytes, server_bytes, "", len(files),
             has_quickstart=has_quickstart,
             py_sources=py_sources,
+            requirements_bytes=requirements_bytes,
+            zip_wheels=zip_wheels,
         )
 
     def extract_plugin(self, zip_bytes: bytes, target_service_id: str) -> Tuple[Path, Dict[str, Any]]:
-        """在隐藏临时目录解压并校验插件，随后原子替换目标目录，彻底清除旧版本残留文件"""
+        """在隐藏临时目录解压并校验插件，按需离线安装 .deps 后原子替换目标目录"""
         inspect_info = self.inspect_plugin_zip(zip_bytes)
         prefix = inspect_info["prefix"]
 
@@ -330,12 +547,26 @@ class PluginManager:
                     if not rel_name or rel_name.endswith("/"):
                         continue
 
+                    if rel_name == ".deps" or rel_name.startswith(".deps/"):
+                        raise PluginValidationError("插件包包含保留的运行时路径")
                     dest_file = staging_dir / rel_name
                     if not dest_file.resolve().is_relative_to(staging_resolved) or dest_file.name in {".pid", "service.log"}:
                         raise PluginValidationError("插件包包含保留的运行时路径")
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(member) as src, open(dest_file, "wb") as dst:
                         dst.write(src.read())
+
+            req_file = staging_dir / "requirements.txt"
+            if req_file.is_file():
+                parsed_reqs = self._parse_requirements_specs(
+                    req_file.read_text(encoding="utf-8", errors="ignore")
+                )
+                if parsed_reqs:
+                    self._install_offline_dependencies(
+                        staging_dir,
+                        parsed_reqs,
+                        self._installed_packages(),
+                    )
 
             try:
                 if target_dir.exists():
@@ -385,21 +616,56 @@ class PluginManager:
         env["PYTHONUNBUFFERED"] = "1"
         env["FASTMCP_CHECK_FOR_UPDATES"] = "off"
 
+        deps_dir = service_dir / ".deps"
+        if deps_dir.is_symlink():
+            raise PluginValidationError("插件依赖目录路径无效")
+        python_paths: List[str] = [str(deps_dir.resolve())]
+        shared_dir = self.shared_packages_dir
+        python_paths.append(str(shared_dir.resolve()) if shared_dir.exists() else str(shared_dir))
+        if env.get("PYTHONPATH"):
+            python_paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(python_paths)
+
         self._reserved_ports.add(port)
         health_url = f"http://127.0.0.1:{port}/healthz"
         endpoint_url = f"http://127.0.0.1:{port}/mcp"
         log_file = None
+        tail_buf = bytearray()
+        buf_lock = threading.Lock()
+        log_active = False
+        reader_thread: Optional[threading.Thread] = None
+
         try:
             if not contains_secrets:
                 log_path = service_dir / "service.log"
                 if log_path.is_symlink():
                     raise PluginValidationError("插件日志路径无效")
                 log_file = log_path.open("w", encoding="utf-8")
+                log_active = True
+
             proc = subprocess.Popen(
                 [sys.executable, "-u", str(server_py.resolve())], cwd=str(service_dir), env=env,
-                stdout=log_file if log_file is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
+
+            def _drain_output() -> None:
+                assert proc.stdout is not None
+                try:
+                    for chunk in iter(proc.stdout.readline, b""):
+                        with buf_lock:
+                            if log_active and log_file is not None:
+                                log_file.write(chunk.decode("utf-8", errors="replace"))
+                                log_file.flush()
+                            tail_buf.extend(chunk)
+                            if len(tail_buf) > _STARTUP_LOG_BUFFER_BYTES:
+                                del tail_buf[:-_STARTUP_LOG_BUFFER_BYTES]
+                except Exception:
+                    pass
+
+            reader_thread = threading.Thread(target=_drain_output, daemon=True)
+            reader_thread.start()
+
             self._running_processes[service_id] = proc
             pid_file = service_dir / ".pid"
             if pid_file.is_symlink():
@@ -409,6 +675,15 @@ class PluginManager:
             async with httpx.AsyncClient(trust_env=False) as client:
                 while time.monotonic() < deadline:
                     if proc.poll() is not None:
+                        if reader_thread is not None:
+                            await asyncio.to_thread(reader_thread.join, 1.0)
+                        with buf_lock:
+                            raw_tail = bytes(tail_buf).decode("utf-8", errors="replace")
+                        redacted_tail = self._redact_secrets(raw_tail, env_values)
+                        lines = [line.strip() for line in redacted_tail.splitlines() if line.strip()]
+                        summary = lines[-1][:300] if lines else ""
+                        if summary:
+                            raise RuntimeError(f"插件进程启动后退出: {summary}")
                         raise RuntimeError("插件进程启动后退出")
                     try:
                         response = await client.get(health_url, timeout=1.0)
@@ -423,8 +698,11 @@ class PluginManager:
             raise
         finally:
             self._reserved_ports.discard(port)
-            if log_file is not None:
-                log_file.close()
+            with buf_lock:
+                log_active = False
+                if log_file is not None:
+                    log_file.close()
+                    log_file = None
 
     def stop_service(self, service_id: str) -> None:
         """停止指定的子服务进程"""
@@ -438,6 +716,11 @@ class PluginManager:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=2)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         # A persisted PID may have been reused by an unrelated process.
         try:
             (self.service_directory(service_id) / ".pid").unlink(missing_ok=True)
@@ -465,9 +748,13 @@ class PluginManager:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(demo_dir):
                 # 排除缓存和临时文件
-                dirs[:] = [d for d in dirs if d not in ["__pycache__", ".pytest_cache", ".git"]]
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in ["__pycache__", ".pytest_cache", ".git", ".venv", "venv", "dist", ".mypy_cache", ".ruff_cache"]
+                ]
                 for f in files:
-                    if f.endswith((".pyc", ".pyo", ".log")):
+                    low = f.lower()
+                    if f.endswith((".pyc", ".pyo", ".log")) or ((low == ".env" or low.startswith(".env.")) and low != ".env.example"):
                         continue
                     full_path = Path(root) / f
                     rel_path = full_path.relative_to(demo_dir)

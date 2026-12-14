@@ -57,6 +57,8 @@ order-service.zip
 ├── server.py                  # [必须] 核心入口文件 (FastMCP 服务定义)
 ├── QUICKSTART.md              # [推荐] 面向业务员工的快速上手教程（工作台与能力详情优先展示）
 ├── requirements.txt           # [可选] 额外第三方依赖
+├── wheels/                    # [按需] 仅存放底座外额外依赖的离线 .whl，由 pack.py 自动生成
+├── pack.py                    # [脚手架内置] 零依赖标准打包脚本，打包时自动排除
 ├── README.md                  # [推荐] 开发者技术说明与架构文档
 ├── agent.md                   # [推荐] 辅助 AI 迭代开发的上下文指令
 └── tests/                     # [推荐] 自动化测试用例
@@ -92,8 +94,9 @@ order-service.zip
 2. **核心契约文件完整性**：必须同时包含 `manifest.json` 与 `server.py`，任一缺失立即返回 400。
 3. **元数据合规检查**：解析 `manifest.json`，校验 `service_id` 正则规则与 JSON 格式。
 4. **入口语法预编译检查**：对 `server.py` 执行 `compile(code, 'server.py', 'exec')` 语法检测，若有 Python 语法错误直接拦截并提示具体错误行。
-5. **动态端口探活与工具发现**：分配端口启动服务进程，在 10 秒内轮询 `/healthz` 存活检测；通过后主动发起 MCP 协议连接 `/mcp` 执行 `tools/list` 提取工具清单并持久化基线快照。
-6. **文档完整性友好提示**：若压缩包内缺少 `QUICKSTART.md`，预检接口会在 `warnings` 中返回友好提示警告，但不阻断老包发布。
+5. **依赖差集校验与离线安装保障**：解析 ZIP 内 `requirements.txt`，结合运行环境（`importlib.metadata` + `/shared-packages`）、ZIP 内 `wheels/*.whl` 与公共 `/wheels/*.whl` 计算差集。若存在缺失依赖，预检接口返回 `missing_dependencies`、`recommended_pack_cmd` 并列出缺失包名（前端拦截发布并支持一键复制打包命令，老包无 `requirements.txt` 或不缺库时保持兼容可正常发布）；若依赖由随包 `wheels/` 或公共 `/wheels/` 提供，预检返回 `bundled_wheels` 提示，并在发布解压期自动执行 `pip install --no-index --find-links=... --target=<service_dir>/.deps` 离线安装到插件私有 `.deps/` 目录（通过 `PYTHONPATH` 隔离注入，不污染 `/shared-packages`）。
+6. **动态端口探活与工具发现**：分配端口启动服务进程，在启动探测窗口内轮询 `/healthz` 存活检测（若子进程异常退出，将提取脱敏后的最后一行异常摘要透传给前端定位）；通过后主动发起 MCP 协议连接 `/mcp` 执行 `tools/list` 提取工具清单并持久化基线快照。
+7. **文档完整性友好提示**：若压缩包内缺少 `QUICKSTART.md`，预检接口会在 `warnings` 中返回友好提示警告，但不阻断老包发布。
 
 ### 2.4 工具描述与路由优先级规范 (`@mcp.tool()`)
 为确保大模型（如 DSH）在对话中优先、准确地路由到 MCP 专业工具，而非退化为通用本地脚本或外部方案，所有 `@mcp.tool()` 函数的 docstring **必须**清晰写明以下三项要素：

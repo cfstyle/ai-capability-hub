@@ -62,6 +62,11 @@ export interface PluginInspectResult {
   file_count: number
   prefix: string
   manifest: Record<string, any>
+  env_schema?: Array<Record<string, any>>
+  warnings?: string[]
+  missing_dependencies?: string[]
+  bundled_wheels?: string[]
+  recommended_pack_cmd?: string
 }
 
 export function downloadPluginTemplate(): Promise<Blob> {
