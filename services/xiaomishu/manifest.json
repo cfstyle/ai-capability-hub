@@ -2,7 +2,7 @@
   "manifest_version": "1.0.0",
   "service_id": "xiaomishu",
   "name": "企业微信小秘书",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "通过行内企业微信“小秘书”应用向当前登录员工本人发送即时工作通知，报文格式与 RgOne 内网小秘书网关完全对齐，自动附带北京时间与来源标识（默认：RgOne）。",
   "author": "信息科技部",
   "entrypoint": "server.py",
@@ -116,6 +116,16 @@
       "default": "one.rg",
       "placeholder": "one.rg,10.20.x.x（多个用英文逗号分隔）",
       "description": "允许写入小秘书卡片 url / picurl 的行内域名或 IP 白名单，防止钓鱼链接"
+    },
+    {
+      "key": "XIAOMISHU_CARD_DEFAULT_PICURL",
+      "label": "卡片默认兜底封面图",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "https://zy.rgrcb.com:9540/card-covers/default.jpg",
+      "description": "可选：非 /s/ 短链卡片未显式传入 picurl 时的兜底封面图地址（同样受 XIAOMISHU_CARD_ALLOWED_HOSTS 白名单校验，默认留空）"
     }
   ],
   "tools": [

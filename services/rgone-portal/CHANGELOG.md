@@ -1,5 +1,9 @@
 # 变更日志 (rgone-portal)
 
+## v1.0.5 (2026-12-15)
+
+- `create_analysis_share` 返回字典新增 `cover_url` 字段（`{share_url}/cover.jpg`），并在 Docstring 中补充与 `xiaomishu` 卡片推送联动的参数说明。
+
 ## v1.0.4 (2026-12-14)
 
 - 在 `create_analysis_share` 的工具 Docstring 与参数说明中补充 `[[RGONE_CHART:<chart.id>]]` 图文穿插指引与文末兜底说明。

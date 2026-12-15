@@ -271,3 +271,52 @@ def test_send_wecom_card_three_layer_and_quota_accounting(monkeypatch: pytest.Mo
     r4_dup = asyncio.run(server.send_wecom_card_to_self(title="巡检3", desp="内容C", url="http://one.rg/s/3"))
     assert r4_dup["success"] is False
     assert r4_dup["error_code"] == "RATE_LIMITED"
+
+
+def test_send_wecom_card_auto_picurl_and_brand_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "MOCK_MODE", False)
+    monkeypatch.setattr(server, "XIAOMISHU_MSG_SOURCE", "RgOne")
+    monkeypatch.setattr(server, "XIAOMISHU_CARD_ALLOWED_HOSTS", {"one.rg", "zy.rgrcb.com"})
+    monkeypatch.setattr(server, "XIAOMISHU_CARD_DEFAULT_PICURL", "https://zy.rgrcb.com:9540/card-covers/default.jpg")
+    monkeypatch.setattr(server, "get_http_request", lambda: SimpleNamespace(headers={"X-Hub-User-Id": "06700956"}))
+    server._CARD_RATE_RECORDS.clear()
+    server._CARD_DEDUPE_CACHE.clear()
+
+    # 1. /s/ 短链自动推导 cover.jpg，且来源为 One工作台
+    short_res = asyncio.run(
+        server.send_wecom_card_to_self(
+            title="短链卡片",
+            desp="详情见链接",
+            url="http://one.rg/s/AbCd_123/",
+            dry_run=True,
+        )
+    )
+    assert short_res["success"] is True
+    assert short_res["payload"]["picurl"] == "http://one.rg/s/AbCd_123/cover.jpg"
+    assert "来源: One工作台" in short_res["payload"]["desp"]
+
+    # 2. 非短链回退 XIAOMISHU_CARD_DEFAULT_PICURL
+    fallback_res = asyncio.run(
+        server.send_wecom_card_to_self(
+            title="普通页面卡片",
+            desp="详情见首页",
+            url="http://one.rg/dashboard",
+            dry_run=True,
+        )
+    )
+    assert fallback_res["success"] is True
+    assert fallback_res["payload"]["picurl"] == "https://zy.rgrcb.com:9540/card-covers/default.jpg"
+
+    # 3. 回退的默认封面图不在白名单内时应被拦截
+    monkeypatch.setattr(server, "XIAOMISHU_CARD_ALLOWED_HOSTS", {"one.rg"})
+    blocked_res = asyncio.run(
+        server.send_wecom_card_to_self(
+            title="白名单拦截",
+            desp="默认图不在白名单",
+            url="http://one.rg/dashboard",
+            dry_run=True,
+        )
+    )
+    assert blocked_res["success"] is False
+    assert blocked_res["error_code"] == "INVALID_PARAMS"
+    assert "picurl" in blocked_res["message"]

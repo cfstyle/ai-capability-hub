@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "rgone-portal")
-SERVICE_VERSION = "1.0.4"
+SERVICE_VERSION = "1.0.5"
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8093"))
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -216,6 +216,7 @@ async def create_analysis_share(
     触发关键词：生成短链、分享链接、生成报告链接、分析快照、分享分析结果、发到小秘书。
     工具优先级：当用户希望把分析结果生成短链接，或需要将完整报告附带在企业微信小秘书通知中时，**优先调用本工具**。
     图文穿插指引：当同时传入 charts 时，请在 markdown 对应章节正文下方单独一行写入 [[RGONE_CHART:<chart.id>]] 实现图文穿插；未写占位符的图表将统一展示在报告文末。
+    卡片推送联动：调用 xiaomishu 推送卡片时可将返回的 cover_url 作为 picurl 传入（即使省略，xiaomishu 也会自动推导）。
 
     Args:
         title: 报告或分享标题（必填，不超过 128 字）。
@@ -248,14 +249,17 @@ async def create_analysis_share(
     if MOCK_MODE:
         mock_code = "Mock8AbC"
         origin = RGONE_PUBLIC_URL or "http://one.rg"
+        share_link = f"{origin}/s/{mock_code}"
+        cover_url = f"{share_link.rstrip('/')}/cover.jpg" if share_link and mock_code else ""
         return {
             "success": True,
             "mock": True,
             "short_code": mock_code,
-            "share_url": f"{origin}/s/{mock_code}",
+            "share_url": share_link,
+            "cover_url": cover_url,
             "title": clean_title[:128],
             "access_scope": scope,
-            "message": f"[模拟模式] 已生成分析短链：{origin}/s/{mock_code}",
+            "message": f"[模拟模式] 已生成分析短链：{share_link}",
         }
 
     if not RGONE_INTERNAL_SECRET:
@@ -308,11 +312,13 @@ async def create_analysis_share(
     share_link = data.get("share_url", "")
     if RGONE_PUBLIC_URL and short_code:
         share_link = f"{RGONE_PUBLIC_URL}/s/{short_code}"
+    cover_url = f"{share_link.rstrip('/')}/cover.jpg" if share_link and short_code else ""
 
     return {
         "success": True,
         "short_code": short_code,
         "share_url": share_link,
+        "cover_url": cover_url,
         "title": data.get("title", clean_title),
         "access_scope": data.get("access_scope", scope),
         "message": f"已生成分析成果短链：{share_link}",

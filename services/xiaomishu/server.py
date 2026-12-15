@@ -20,7 +20,7 @@ from starlette.responses import JSONResponse
 # 基础运行配置（由 Hub PluginManager 环境变量注入或使用默认值）
 # =============================================================================
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "xiaomishu")
-SERVICE_VERSION = "1.1.0"
+SERVICE_VERSION = "1.1.1"
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8090"))
 
@@ -91,11 +91,13 @@ XIAOMISHU_CARD_PUSH_URL = os.getenv("XIAOMISHU_CARD_PUSH_URL", "").strip()
 XIAOMISHU_CARD_ALLOWED_HOSTS = _normalize_allowed_hosts(
     os.getenv("XIAOMISHU_CARD_ALLOWED_HOSTS", "one.rg")
 )
+XIAOMISHU_CARD_DEFAULT_PICURL = os.getenv("XIAOMISHU_CARD_DEFAULT_PICURL", "").strip()
 XIAOMISHU_CARD_DAILY_LIMIT = _env_int("XIAOMISHU_CARD_DAILY_LIMIT", 20)
 XIAOMISHU_CARD_HOURLY_LIMIT = _env_int("XIAOMISHU_CARD_HOURLY_LIMIT", 5)
 
 _CARD_KEYS = ("touser", "title", "desp", "url", "picurl", "btntxt")
 _CARD_EMP_RE = re.compile(r"^\d{8}$")
+_SHORT_SHARE_URL_RE = re.compile(r"^https?://[^/]+/s/[A-Za-z0-9_-]+/?$")
 _CARD_RATE_RECORDS: dict[str, list[float]] = {}
 _CARD_DEDUPE_CACHE: dict[str, float] = {}
 _DLP_PATTERNS = (
@@ -449,7 +451,7 @@ def _utf8_len(text: str) -> int:
 
 def _build_card_desp(title: str, desp: str, now_bj: Optional[datetime] = None) -> str:
     ts = (now_bj or datetime.now(BEIJING_TZ)).strftime("%Y-%m-%d %H:%M:%S")
-    source = XIAOMISHU_MSG_SOURCE or "RgOne"
+    source = "One工作台" if not XIAOMISHU_MSG_SOURCE or XIAOMISHU_MSG_SOURCE == "RgOne" else XIAOMISHU_MSG_SOURCE
     head = f"时间: {ts}\n标题: {title}\n来源: {source}\n-----------详情如下-----------\n"
     clean_desp = desp.strip()
     if _utf8_len(head + clean_desp) <= 512:
@@ -555,7 +557,7 @@ async def send_wecom_card_to_self(
         desp: 卡片摘要正文（必填，纯文本，支持 \\n 换行，建议不超过 140 字以适配企微 512 字节限制，勿用 Markdown 语法）。
         url: 点击卡片跳转的行内地址（必填，必须为 http/https 且在白名单域名内，例如 create_analysis_share 返回的 share_url）。
         btntxt: 按钮文案，默认「查看详情」，不超过 5 个汉字。
-        picurl: 可选卡片配图地址（须在白名单域名内；不填则走纯文字卡片 textcard）。
+        picurl: 可选卡片配图地址（须在白名单域名内；未传时，若 url 为 /s/ 短链则自动推导 {url}/cover.jpg，否则回退 XIAOMISHU_CARD_DEFAULT_PICURL）。
         dry_run: 为 true 时仅做本地校验并返回最终请求体预览，不实际推送。
     """
     emp_no = _resolve_current_user()
@@ -574,6 +576,14 @@ async def send_wecom_card_to_self(
     clean_desp = (desp or "").strip()
     clean_btn = re.sub(r"[\r\n]+", "", (btntxt or "查看详情").strip()) or "查看详情"
 
+    clean_url = (url or "").strip()
+    effective_picurl = (picurl or "").strip()
+    if not effective_picurl:
+        if clean_url and _SHORT_SHARE_URL_RE.fullmatch(clean_url):
+            effective_picurl = f"{clean_url.rstrip('/')}/cover.jpg"
+        elif XIAOMISHU_CARD_DEFAULT_PICURL:
+            effective_picurl = XIAOMISHU_CARD_DEFAULT_PICURL
+
     errs: list[str] = []
     if not clean_title:
         errs.append("title 不能为空")
@@ -583,13 +593,13 @@ async def send_wecom_card_to_self(
         errs.append("desp 不能为空")
     elif len(clean_desp) > 2000:
         errs.append("desp 超过 2000 字符")
-    if not (url or "").strip():
+    if not clean_url:
         errs.append("url 不能为空")
     else:
-        url_err = _validate_card_url("url", url)
+        url_err = _validate_card_url("url", clean_url)
         if url_err:
             errs.append(url_err)
-    pic_err = _validate_card_url("picurl", picurl)
+    pic_err = _validate_card_url("picurl", effective_picurl)
     if pic_err:
         errs.append(pic_err)
 
@@ -605,11 +615,11 @@ async def send_wecom_card_to_self(
         "touser": touser,
         "title": clean_title,
         "desp": final_desp,
-        "url": url.strip(),
+        "url": clean_url,
         "btntxt": clean_btn[:16],
     }
-    if picurl and picurl.strip():
-        body["picurl"] = picurl.strip()
+    if effective_picurl:
+        body["picurl"] = effective_picurl
     body = {k: v for k, v in body.items() if k in _CARD_KEYS}
 
     if dry_run:

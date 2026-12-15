@@ -1,5 +1,11 @@
 # 变更日志 (xiaomishu)
 
+## v1.1.1 (2026-12-15)
+
+- 新增可选环境变量 `XIAOMISHU_CARD_DEFAULT_PICURL`（默认空），用于非 `/s/` 短链卡片的兜底封面图。
+- `send_wecom_card_to_self` 未传入 `picurl` 时自动补全封面图：`/s/` 短链自动推导 `{url}/cover.jpg`，其余链接回退 `XIAOMISHU_CARD_DEFAULT_PICURL`，补全后同样经过 `_validate_card_url` 域名白名单校验。
+- `_build_card_desp` 中默认来源标识统一调整为 `来源: One工作台`，保持对外品牌口径一致。
+
 ## v1.1.0 (2026-12-14)
 
 - 新增 `send_wecom_card_to_self` 工具，支持通过 `001002` 卡片接口向当前登录员工本人发送带跳转链接的卡片消息。

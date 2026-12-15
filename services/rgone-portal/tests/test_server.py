@@ -125,6 +125,17 @@ def test_create_analysis_share_posts_and_overrides_public_url(monkeypatch) -> No
     assert res["success"] is True
     assert res["short_code"] == "AbCd1234"
     assert res["share_url"] == "http://one.rg/s/AbCd1234"
+    assert res["cover_url"] == "http://one.rg/s/AbCd1234/cover.jpg"
     assert captured["url"] == "http://10.20.30.40:8000/api/v1/shares/internal/create"
     assert captured["headers"] == {"X-Internal-Secret": "hub-secret-2026"}
     assert captured["json"]["emp_no"] == "06700956"
+
+
+def test_create_analysis_share_mock_returns_cover_url(monkeypatch) -> None:
+    monkeypatch.setattr(server, "MOCK_MODE", True)
+    monkeypatch.setattr(server, "RGONE_PUBLIC_URL", "http://one.rg/")
+    monkeypatch.setattr(server, "get_http_request", lambda: SimpleNamespace(headers={"X-Hub-User-Id": "06700956"}))
+    res = asyncio.run(server.create_analysis_share(title="模拟巡检", markdown="## 结论\n正常"))
+    assert res["success"] is True
+    assert res["share_url"] == "http://one.rg//s/Mock8AbC" or res["share_url"] == "http://one.rg/s/Mock8AbC"
+    assert res["cover_url"] == f"{res['share_url'].rstrip('/')}/cover.jpg"
