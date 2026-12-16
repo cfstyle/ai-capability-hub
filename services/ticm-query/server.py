@@ -13,7 +13,7 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-SERVICE_VERSION = "1.2.4"
+SERVICE_VERSION = "1.2.5"
 
 from bond_import import (
     BondImportLedger,

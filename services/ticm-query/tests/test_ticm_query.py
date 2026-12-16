@@ -31,7 +31,7 @@ class TestTicmQueryCore(unittest.TestCase):
     def test_manifest_ach_schema_and_secrets(self) -> None:
         manifest = json.loads((SERVICE_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["service_id"], "ticm-query")
-        self.assertEqual(manifest["version"], "1.2.4")
+        self.assertEqual(manifest["version"], "1.2.5")
         self.assertEqual(manifest["entrypoint"], "server.py")
         self.assertEqual(manifest["transport"], "streamable-http")
         self.assertEqual(manifest["health_check"], "/healthz")
@@ -44,6 +44,9 @@ class TestTicmQueryCore(unittest.TestCase):
         self.assertEqual(len(l2_tools), 3)
         for tool in l1_tools:
             self.assertFalse(tool["requires_confirmation"])
+        prepare_tool = next(t for t in l2_tools if t["name"] == "prepare_bond_deal_import")
+        self.assertFalse(prepare_tool["requires_confirmation"])
+        self.assertTrue(prepare_tool["requires_credentials"])
         submit_tool = next(t for t in l2_tools if t["name"] == "submit_bond_deal_import")
         self.assertTrue(submit_tool["requires_confirmation"])
         self.assertTrue(submit_tool["requires_credentials"])

@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.5 (2026-12-16)
+
+- **修复 `prepare_bond_deal_import` 凭据头透传缺失问题**：将 `manifest.json` 中 `prepare_bond_deal_import` 的 `requires_credentials` 由 `false` 改为 `true`（与 `submit_bond_deal_import` 保持一致），确保网关在预览阶段即透传 `X-Hub-User-Credentials` 请求头，避免自动化/定时任务预览阶段始终返回 `has_personal_credential=false` 并可让未绑定用户提前获知。
+
 ## v1.2.4 (2026-12-14)
 
 - **严格对齐 ACH 插件开发红线**：移除 `mcp.server.fastmcp` / `mcp.server.mcpserver` 回退分支，唯一使用独立 `from fastmcp import FastMCP`；全部 12 个 `@mcp.tool()` 工具由同步 `def -> str` + `_dumps(...)` 改造为 `async def -> dict[str, Any]`（通过 `asyncio.to_thread` 卸载阻塞 I/O，直接返回结构化字典）。

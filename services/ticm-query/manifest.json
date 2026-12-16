@@ -2,7 +2,7 @@
   "manifest_version": "1.0.0",
   "service_id": "ticm-query",
   "name": "TICM 金融市场资金业务查询",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "author": "信息科技部",
   "description": "面向金融市场部的省联社统一版 TICM 资金业务查询与受控现券导入服务（双引擎：本行 MySQL 固化报表口径 + 原厂 TICM 实时穿透）。覆盖投资余额表、两套浮盈汇总（visible/template）、投资收益明细、交易台账、单券全生命周期溯源、跑批新鲜度、盘中实时查询，以及 L2 两阶段银行间现券成交单解析与导入。",
   "entrypoint": "server.py",
@@ -300,7 +300,7 @@
       "description": "【L2 只读预览】解析银行间现券成交单（xlsx_base64 / pdf_files / raw_texts / deals），完成对手方全称规范化、29 列转换及防重台账比对，返回预览表与 10 分钟有效 confirm_token。",
       "risk_level": "L2",
       "requires_confirmation": false,
-      "requires_credentials": false
+      "requires_credentials": true
     },
     {
       "name": "submit_bond_deal_import",
