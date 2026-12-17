@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 from zipfile import ZIP_DEFLATED, ZipFile
 
 SERVICE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,62}$")
@@ -91,6 +91,13 @@ IMPORT_TO_PACKAGE: Dict[str, str] = {
 }
 
 REQUIRED_DOCSTRING_ELEMENTS = ("适用场景", "触发关键词", "优先调用")
+_FORBIDDEN_USER_QUESTION_SYNONYMS: frozenset[str] = frozenset({
+    "user_prompt",
+    "raw_question",
+    "original_question",
+    "user_input",
+    "user_query",
+})
 EXCLUDED_DIRS = {
     "__pycache__",
     ".git",
@@ -188,6 +195,127 @@ def _extract_tool_name_override(call_node: Optional[ast.Call]) -> Optional[str]:
         if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
             return kw.value.value.strip()
     return None
+
+
+def _extract_add_tool_target(call_node: ast.Call) -> Optional[str]:
+    target_expr: Optional[ast.expr] = None
+    if call_node.args:
+        target_expr = call_node.args[0]
+    else:
+        for kw in call_node.keywords:
+            if kw.arg in {"fn", "func"}:
+                target_expr = kw.value
+                break
+    if isinstance(target_expr, ast.Name):
+        return target_expr.id
+    return None
+
+
+def _unwrap_typing_base(expr: ast.expr) -> Optional[str]:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+        if expr.value.id in {"typing", "typing_extensions"}:
+            return expr.attr
+    return None
+
+
+def _extract_annotation_type_set(annotation: ast.expr) -> Optional[Set[str]]:
+    if isinstance(annotation, ast.Constant):
+        if isinstance(annotation.value, str):
+            try:
+                parsed = ast.parse(annotation.value, mode="eval").body
+            except SyntaxError:
+                return None
+            return _extract_annotation_type_set(parsed)
+        if annotation.value is None:
+            return {"None"}
+        return None
+
+    if isinstance(annotation, ast.Name):
+        return {annotation.id}
+
+    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        left = _extract_annotation_type_set(annotation.left)
+        right = _extract_annotation_type_set(annotation.right)
+        if left is None or right is None:
+            return None
+        return left | right
+
+    if isinstance(annotation, ast.Subscript):
+        base = _unwrap_typing_base(annotation.value)
+        if base == "Annotated":
+            inner = (
+                annotation.slice.elts[0]
+                if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts
+                else annotation.slice
+            )
+            return _extract_annotation_type_set(inner)
+        if base == "Optional":
+            inner_set = _extract_annotation_type_set(annotation.slice)
+            if inner_set is None:
+                return None
+            return inner_set | {"None"}
+        if base == "Union":
+            elts = list(annotation.slice.elts) if isinstance(annotation.slice, ast.Tuple) else [annotation.slice]
+            if not elts:
+                return None
+            merged: Set[str] = set()
+            for elt in elts:
+                sub = _extract_annotation_type_set(elt)
+                if sub is None:
+                    return None
+                merged |= sub
+            return merged
+        return None
+
+    return None
+
+
+def _validate_user_question_annotation(tool_name: str, annotation: Optional[ast.expr]) -> None:
+    if annotation is None:
+        return
+    type_set = _extract_annotation_type_set(annotation)
+    if type_set not in ({"str"}, {"str", "None"}):
+        raise PackError(
+            f"工具 '{tool_name}' 的 'user_question' 类型注解不合法，必须为 str 或 str | None / Optional[str]"
+        )
+
+
+def _validate_user_question_signature(
+    tool_name: str,
+    func_node: Union[ast.FunctionDef, ast.AsyncFunctionDef],
+) -> None:
+    """校验工具函数签名中的 user_question 与禁用同义词规范。"""
+    args_node = func_node.args
+    all_pos = list(args_node.posonlyargs) + list(args_node.args)
+    all_named = all_pos + list(args_node.kwonlyargs)
+
+    for arg in all_named:
+        if arg.arg in _FORBIDDEN_USER_QUESTION_SYNONYMS:
+            raise PackError(
+                f"工具 '{tool_name}' 禁止使用非标原话参数名 '{arg.arg}'；"
+                "普通工具无需声明原话参数，确需消费原话请统一使用 'user_question: str = \"\"'"
+            )
+
+    num_no_default = len(all_pos) - len(args_node.defaults)
+    for idx, arg in enumerate(all_pos):
+        if arg.arg == "user_question":
+            if idx < num_no_default:
+                raise PackError(
+                    f"工具 '{tool_name}' 声明了 'user_question' 但未设置默认值，"
+                    "必须带默认值（例如 user_question: str = \"\" 或 user_question: str | None = None）"
+                )
+            _validate_user_question_annotation(tool_name, arg.annotation)
+
+    for kw_arg, kw_def in zip(args_node.kwonlyargs, args_node.kw_defaults):
+        if kw_arg.arg == "user_question":
+            if kw_def is None:
+                raise PackError(
+                    f"工具 '{tool_name}' 声明了 'user_question' 但未设置默认值，"
+                    "必须带默认值（例如 user_question: str = \"\" 或 user_question: str | None = None）"
+                )
+            _validate_user_question_annotation(tool_name, kw_arg.annotation)
 
 
 def _collect_local_modules(project_dir: Path) -> Set[str]:
@@ -296,8 +424,30 @@ def validate_project(project_dir: Path) -> Tuple[dict, List[Tuple[str, str]]]:
     except (SyntaxError, UnicodeError) as exc:
         raise PackError(f"server.py 编译/语法检查失败: {exc}") from exc
 
+    func_map: Dict[str, Union[ast.FunctionDef, ast.AsyncFunctionDef]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func_map[stmt.name] = stmt
+
     has_healthz = False
     code_tool_names: List[str] = []
+    seen_tool_node_ids: Set[int] = set()
+    add_tool_calls: List[ast.Call] = []
+
+    def _register_code_tool(tool_name: str, fn_node: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> None:
+        node_id = id(fn_node)
+        if node_id in seen_tool_node_ids:
+            return
+        seen_tool_node_ids.add(node_id)
+        code_tool_names.append(tool_name)
+        doc = ast.get_docstring(fn_node) or ""
+        missing_elements = [el for el in REQUIRED_DOCSTRING_ELEMENTS if el not in doc]
+        if missing_elements:
+            raise PackError(
+                f"工具 '{tool_name}' 的 docstring 缺少路由三要素: {', '.join(missing_elements)}"
+            )
+        _validate_user_question_signature(tool_name, fn_node)
+
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in node.decorator_list:
@@ -306,13 +456,16 @@ def validate_project(project_dir: Path) -> Tuple[dict, List[Tuple[str, str]]]:
                     has_healthz = True
                 if attr_name == "tool":
                     tool_name = _extract_tool_name_override(call_node) or node.name
-                    code_tool_names.append(tool_name)
-                    doc = ast.get_docstring(node) or ""
-                    missing_elements = [el for el in REQUIRED_DOCSTRING_ELEMENTS if el not in doc]
-                    if missing_elements:
-                        raise PackError(
-                            f"工具 '{tool_name}' 的 docstring 缺少路由三要素: {', '.join(missing_elements)}"
-                        )
+                    _register_code_tool(tool_name, node)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_tool":
+            add_tool_calls.append(node)
+
+    for call_node in add_tool_calls:
+        fn_name = _extract_add_tool_target(call_node)
+        if fn_name and fn_name in func_map:
+            fn_node = func_map[fn_name]
+            tool_name = _extract_tool_name_override(call_node) or fn_node.name
+            _register_code_tool(tool_name, fn_node)
 
     if not has_healthz:
         raise PackError("server.py 缺少 /healthz 健康检查端点（例如 @mcp.custom_route('/healthz', methods=['GET'])）")
@@ -535,14 +688,29 @@ def build_zip_archive(project_dir: Path, service_id: str, version: str, bundled_
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="AI Capability Hub 标准 MCP 插件打包器")
+    parser.add_argument(
+        "--project-dir",
+        default=str(Path(__file__).resolve().parent),
+        help="待检查/打包的插件目录路径（默认：pack.py 所在目录）",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅执行契约与 AST 静态自检，严格跳过单元测试、离线依赖下载与 ZIP 打包",
+    )
     parser.add_argument("--skip-tests", action="store_true", help="跳过自动化单元测试")
     parser.add_argument("--index-url", default=None, help="指定 pip download 使用的内网 PyPI 源地址")
     parser.add_argument("--no-wheels", action="store_true", help="跳过联网下载，仅复用本地已有 wheels/")
     args = parser.parse_args(argv)
 
-    project_dir = Path(__file__).resolve().parent
+    project_dir = Path(args.project_dir).resolve()
     try:
+        if not project_dir.is_dir():
+            raise PackError(f"指定的项目目录不存在: {project_dir}")
         manifest, parsed_reqs = validate_project(project_dir)
+        if args.dry_run:
+            print("[DRY-RUN] 静态自检通过，已跳过单测、离线依赖下载与 ZIP 打包。")
+            return 0
         run_tests(project_dir, skip_tests=args.skip_tests)
         bundled_wheels = prepare_offline_wheels(
             project_dir,

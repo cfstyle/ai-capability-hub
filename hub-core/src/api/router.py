@@ -216,7 +216,7 @@ async def discover_tools(endpoint_url: str, service_id: str) -> List[RegisteredT
                 name = t.name
                 desc = t.description or ""
                 # fastmcp 4.x / MCP SDK v2
-                schema = getattr(t, "input_schema", {}) or getattr(t, "parameters", {}) or {}
+                schema = getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or getattr(t, "parameters", None) or {}
                 if hasattr(schema, "model_dump"):
                     schema = schema.model_dump()
                 elif hasattr(schema, "dict"):

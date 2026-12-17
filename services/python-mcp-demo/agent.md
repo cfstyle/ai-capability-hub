@@ -12,6 +12,7 @@
 1. **`server.py`（实现层）**：
    - **唯一框架导入红线**：必须直接使用 `from fastmcp import FastMCP`，**严禁**写 `try: from mcp.server.fastmcp ...` 或 `mcp.server.mcpserver` 兼容分支（共享镜像同时装有 `fastmcp` 与官方 `mcp`，混用会导致 `fastmcp.server.dependencies` 请求上下文隔离，`X-Hub-User-Id` / `X-Hub-User-Credentials` 恒为空，且会被管理端上传门禁直接拦截）。
    - 工具函数必须使用 `@mcp.tool()` 并声明为 `async def`。
+   - **用户原话审计参数红线**：普通工具**无需也不要**手写 `user_question` 参数（由 Hub 网关统一透明注入、审计落库并剥离）；**严禁**自造 `user_prompt`、`raw_question`、`original_question`、`user_input`、`user_query` 等同义参数；仅当业务确需消费用户原话时，才可声明带默认值的 `user_question: str = ""` 或 `user_question: str | None = None`。
    - 所有网络请求使用 `httpx.AsyncClient`，禁止同步阻塞。
    - 必须提供精确详尽的中文 Docstring 与强类型注解，且 **每个 `@mcp.tool()` 的 Docstring 必须包含路由三要素**：
      - `适用场景`：明确工具解决的具体业务问题与输入输出形态；

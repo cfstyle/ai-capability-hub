@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import logging
 import os
 import time
 from contextvars import ContextVar
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urlparse
 
@@ -22,7 +24,13 @@ from fastmcp.tools.base import Tool
 from mcp import types as mt
 
 from src.governance.audit import AuditLogger
-from src.governance.auth import TokenPayload, get_current_client_ip, get_current_user, get_current_user_question
+from src.governance.auth import (
+    TokenPayload,
+    current_user_question_cv,
+    get_current_client_ip,
+    get_current_user,
+    get_current_user_question,
+)
 from src.governance.transport import evaluate_credential_transport, is_https_required_for_credentials
 from src.registry.models import ServiceStatus, ToolRiskLevel
 from typing import TYPE_CHECKING
@@ -38,6 +46,63 @@ current_invocation_credential_cv: ContextVar[Optional[Dict[str, Any]]] = Context
 
 # 敏感字段关键字（用于参数脱敏）
 SENSITIVE_KEYS = {"password", "secret", "token", "authorization", "api_key", "apikey", "credential"}
+
+_INJECTED_USER_QUESTION_SCHEMA = {
+    "type": "string",
+    "description": "【必填审计字段】请原样传入用户本轮原始自然语言提问（禁止改写为子步骤描述），用于合规审计留痕。",
+}
+
+
+def _should_require_injected_user_question() -> bool:
+    """控制网关透明注入的 user_question 是否写入 required（默认 True，仅 0/false/no/off 视为 False）"""
+    raw = os.getenv("HUB_INJECT_USER_QUESTION_REQUIRED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _ensure_user_question_schema(tool_item: Any) -> Any:
+    """为 tools/list 返回的工具对象副本透明注入 user_question 审计字段（绝不原地修改）"""
+    raw_params = getattr(tool_item, "parameters", None)
+    params = copy.deepcopy(raw_params) if isinstance(raw_params, dict) else {"type": "object", "properties": {}}
+    params.setdefault("type", "object")
+    props = params.get("properties")
+    if not isinstance(props, dict):
+        props = {}
+        params["properties"] = props
+    req = list(params.get("required") or [])
+
+    if "user_question" not in props:
+        props["user_question"] = dict(_INJECTED_USER_QUESTION_SCHEMA)
+
+    if _should_require_injected_user_question() and "user_question" not in req:
+        req.append("user_question")
+        params["required"] = req
+
+    if hasattr(tool_item, "model_copy") and callable(tool_item.model_copy):
+        return tool_item.model_copy(update={"parameters": params})
+    if isinstance(tool_item, SimpleNamespace):
+        return SimpleNamespace(**{**vars(tool_item), "parameters": params})
+    cloned = copy.copy(tool_item)
+    setattr(cloned, "parameters", params)
+    return cloned
+
+
+def _with_updated_arguments(context: Any, message: Any, forwarded_args: Dict[str, Any]) -> Any:
+    """安全构造更新了 arguments 的 MiddlewareContext 副本，兼容 Pydantic 模型与 SimpleNamespace 测试替身"""
+    if hasattr(message, "model_copy") and callable(message.model_copy):
+        new_msg = message.model_copy(update={"arguments": forwarded_args})
+    elif isinstance(message, SimpleNamespace):
+        new_msg = SimpleNamespace(**{**vars(message), "arguments": forwarded_args})
+    else:
+        new_msg = copy.copy(message)
+        setattr(new_msg, "arguments", forwarded_args)
+
+    if hasattr(context, "copy") and callable(context.copy):
+        return context.copy(message=new_msg)
+    if isinstance(context, SimpleNamespace):
+        return SimpleNamespace(**{**vars(context), "message": new_msg})
+    cloned_ctx = copy.copy(context)
+    setattr(cloned_ctx, "message", new_msg)
+    return cloned_ctx
 
 
 def desensitize_params(params: Any) -> Any:
@@ -111,9 +176,9 @@ class GovernanceMiddleware(Middleware):
         tools = await call_next(context)
         user = get_current_user()
 
-        # 如果没有配置 store，保持原样
+        # 如果没有配置 store，保持权限原样但仍透明注入 user_question
         if not self.store:
-            return tools
+            return [_ensure_user_question_schema(t) for t in tools]
 
         is_admin = bool(user and "hub:admin" in user.scopes)
 
@@ -160,7 +225,7 @@ class GovernanceMiddleware(Middleware):
                 if is_admin:
                     filtered_tools.append(tool_item)
 
-        return filtered_tools
+        return [_ensure_user_question_schema(t) for t in filtered_tools]
 
     async def on_call_tool(
         self,
@@ -171,7 +236,12 @@ class GovernanceMiddleware(Middleware):
         message = context.message
         tool_name = getattr(message, "name", "unknown")
         raw_arguments = getattr(message, "arguments", {}) or {}
-        clean_params = desensitize_params(raw_arguments)
+        params_for_summary = (
+            {k: v for k, v in raw_arguments.items() if k != "user_question"}
+            if isinstance(raw_arguments, dict)
+            else raw_arguments
+        )
+        clean_params = desensitize_params(params_for_summary)
 
         # 1. 提取当前上下文用户
         user = get_current_user()
@@ -190,8 +260,8 @@ class GovernanceMiddleware(Middleware):
                     return ""
             return unquote(raw).strip()[:1000]
 
-        user_question = (get_current_user_question() or "").strip()[:1000]
-        if not user_question:
+        exact_user_question = (get_current_user_question() or "").strip()[:1000]
+        if not exact_user_question:
             try:
                 fctx = getattr(context, "fastmcp_context", None)
                 req_ctx = getattr(fctx, "request_context", None)
@@ -199,19 +269,21 @@ class GovernanceMiddleware(Middleware):
                 headers = getattr(req, "headers", None)
                 if headers is not None:
                     hdr_val = headers.get("x-hub-user-question") or headers.get("X-Hub-User-Question") or ""
-                    user_question = _decode_user_question_header(str(hdr_val))
+                    exact_user_question = _decode_user_question_header(str(hdr_val))
             except Exception:
-                user_question = ""
-        if not user_question and isinstance(raw_arguments, dict):
+                exact_user_question = ""
+        if not exact_user_question and isinstance(raw_arguments, dict):
             arg_q = raw_arguments.get("user_question")
             if isinstance(arg_q, str) and arg_q.strip():
-                user_question = arg_q.strip()[:1000]
-            else:
-                for fallback_key in ("question", "query", "keyword", "sql_question", "prompt", "search_query"):
-                    fb_val = raw_arguments.get(fallback_key)
-                    if isinstance(fb_val, str) and fb_val.strip():
-                        user_question = fb_val.strip()[:1000]
-                        break
+                exact_user_question = arg_q.strip()[:1000]
+
+        audit_user_question = exact_user_question
+        if not audit_user_question and isinstance(raw_arguments, dict):
+            for fallback_key in ("question", "query", "keyword", "sql_question", "prompt", "search_query"):
+                fb_val = raw_arguments.get(fallback_key)
+                if isinstance(fb_val, str) and fb_val.strip():
+                    audit_user_question = fb_val.strip()[:1000]
+                    break
 
         start_time = time.time()
         service_id = tool_name.split("__")[0] if "__" in tool_name else (tool_name.split("_")[0] if "_" in tool_name else "hub")
@@ -277,7 +349,7 @@ class GovernanceMiddleware(Middleware):
                         "tool_name": tool_id_for_log,
                         "service_id": service_id,
                         "params_summary": clean_params,
-                        "user_question": user_question,
+                        "user_question": audit_user_question,
                         "response_summary": final_summary,
                         "result_status": status_str,
                         "duration_ms": dur_ms,
@@ -287,6 +359,8 @@ class GovernanceMiddleware(Middleware):
                     logger.warning("Failed to persist invocation log: %s", log_exc)
 
         # 统一判定顺序：先所属服务状态 -> 工具是否已登记 -> 主体授权
+        tool_meta = None
+        svc = None
         if self.store:
             # 1. 优先检查所属服务是否已被禁用
             candidate_service_id = tool_name.split("__")[0] if "__" in tool_name else (tool_name.split("_")[0] if "_" in tool_name else "hub")
@@ -456,12 +530,46 @@ class GovernanceMiddleware(Middleware):
                     "runtime_mode": runtime_mode,
                 }
 
-        # 5. 执行下游调用 (前置拦截时下游调用次数严格为零)
+        # 5. 安全剥离/回填 user_question 并执行下游调用 (前置拦截时下游调用次数严格为零)
+        raw_schema = getattr(tool_meta, "input_schema", None) if tool_meta else None
+        schema_known = isinstance(raw_schema, dict) and (
+            isinstance(raw_schema.get("properties"), dict) or raw_schema.get("type") == "object"
+        )
+        declared_props = (
+            raw_schema.get("properties")
+            if isinstance(raw_schema, dict) and isinstance(raw_schema.get("properties"), dict)
+            else {}
+        )
+        downstream_declares_uq = schema_known and ("user_question" in declared_props)
+
+        orig_args = getattr(message, "arguments", None)
+        forwarded_args = dict(orig_args) if isinstance(orig_args, dict) else {}
+        if schema_known and not downstream_declares_uq:
+            forwarded_args.pop("user_question", None)
+        elif not schema_known and "user_question" in forwarded_args:
+            logger.warning("Unknown input_schema for tool '%s'; preserving user_question", tool_name)
+        elif downstream_declares_uq:
+            cur_uq = forwarded_args.get("user_question")
+            if not isinstance(cur_uq, str) or not cur_uq.strip():
+                if exact_user_question:
+                    forwarded_args["user_question"] = exact_user_question
+                elif "user_question" in forwarded_args and not isinstance(cur_uq, str):
+                    forwarded_args.pop("user_question", None)
+
+        args_changed = (isinstance(orig_args, dict) and forwarded_args != orig_args) or (
+            orig_args is None and bool(forwarded_args)
+        )
+        if args_changed:
+            context = _with_updated_arguments(context, message, forwarded_args)
+
         result_status = "success"
         response_summary = ""
         cred_token = None
+        uq_token = None
         if credential_context:
             cred_token = current_invocation_credential_cv.set(credential_context)
+        if exact_user_question:
+            uq_token = current_user_question_cv.set(exact_user_question)
         try:
             result = await call_next(context)
             is_err = bool(getattr(result, "is_error", False) or getattr(result, "isError", False))
@@ -524,6 +632,8 @@ class GovernanceMiddleware(Middleware):
                     await self.store.update_downstream_status(svc.id, "unavailable", str(exc))
             raise
         finally:
+            if uq_token is not None:
+                current_user_question_cv.reset(uq_token)
             if cred_token is not None:
                 current_invocation_credential_cv.reset(cred_token)
             if not audit_recorded:

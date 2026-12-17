@@ -44,6 +44,27 @@
   ```
 - 返回字典中的结构化数据将由 FastMCP 自动包装为标准 MCP `CallToolResult`。
 
+### 1.5 用户原话审计字段（`user_question`）约定
+- **普通工具无需声明 `user_question`**：对于仅依赖业务结构化参数即可完成执行的普通工具，**严禁**手写 `user_question` 参数。Hub 网关会在 `tools/list` 响应中统一透明注入 `user_question` 审计字段，并在 `tools/call` 时提取留痕（写入 `invocation_logs.user_question`）后安全剥离，再转发下游微服务。
+- **严禁自造同义参数名**：所有插件均严禁自造 `user_prompt`、`raw_question`、`original_question`、`user_input`、`user_query` 等同义参数（`pack.py` AST 门禁与发布校验将直接拦截）。
+- **业务确需消费原话时的唯一标准写法**：仅当工具本身（如问数档案留痕、自然语言检索增强）确需在下游函数体内读取用户本轮原始提问时，才允许显式声明 `user_question`，且**必须统一命名、强类型约束并设置默认值**（`user_question: str = ""` 或 `user_question: str | None = None`），以便兼容客户端未传值或通过受信任内网请求头 `X-Hub-User-Question` 自动回填的场景；同时网关会在 `tools/list` 保留工具自定义的 `description`。
+  ```python
+  # 普通工具（推荐）：不声明 user_question，由网关透明注入、审计并剥离
+  @mcp.tool()
+  async def query_order(order_id: str) -> dict:
+      """按订单号查询详情（适用场景 / 触发关键词 / 优先调用）"""
+      ...
+
+  # 业务确需消费用户原话的工具：必须声明为带默认值的 str / str | None
+  @mcp.tool()
+  async def execute_readonly_query(
+      sql: str,
+      user_question: str = "",  # 或 user_question: str | None = None
+  ) -> dict:
+      """执行只读查询并留存自然语言问数档案（适用场景 / 触发关键词 / 优先调用）"""
+      ...
+  ```
+
 ---
 
 ## 2. 官方 Python ZIP 发布包约定与发布器校验规则
