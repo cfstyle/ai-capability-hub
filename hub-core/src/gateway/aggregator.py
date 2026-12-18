@@ -9,12 +9,10 @@ fastmcp >= 4.x 实际 API（已 probe 确认）：
 """
 
 import base64
-import ipaddress
 import json
 import logging
 import os
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse
 
 from fastmcp import FastMCP, Client
 from fastmcp.client.transports import StreamableHttpTransport
@@ -22,35 +20,16 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware.middleware import Middleware, MiddlewareContext
 from fastmcp.server.providers.proxy import FastMCPProxy
 
-from src.governance.auth import get_current_user, get_current_user_question
+from src.governance.auth import get_current_user, get_current_user_context, get_current_user_question
 from src.governance.middleware import GovernanceMiddleware, current_invocation_credential_cv, resolve_tool_and_service
-from src.governance.transport import evaluate_credential_transport, is_https_required_for_credentials
+from src.governance.transport import (
+    _is_trusted_internal_endpoint,
+    evaluate_credential_transport,
+    is_https_required_for_credentials,
+)
+from src.governance.user_context import encode_user_context_header
 
 logger = logging.getLogger(__name__)
-
-
-def _is_trusted_internal_endpoint(endpoint_url: str, service_id: str = "") -> bool:
-    """判定目标端点是否位于受信任内网边界，仅用于允许透传 X-Hub-User-Question。"""
-    allowlist_raw = os.getenv("HUB_USER_QUESTION_HEADER_ALLOWLIST", "")
-    allowlist = {item.strip() for item in allowlist_raw.split(",") if item.strip()}
-    if "*" in allowlist or (service_id and service_id in allowlist):
-        return True
-
-    try:
-        host = (urlparse((endpoint_url or "").strip()).hostname or "").strip().lower()
-    except Exception:
-        return False
-    if not host:
-        return False
-
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
-        return host == "localhost" or ("." not in host and ":" not in host)
-
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    return addr.is_loopback or (addr.is_private and not addr.is_link_local and not addr.is_unspecified)
 
 
 def _collect_schema_types(node: Any, out: set[str]) -> None:
@@ -199,6 +178,11 @@ class HubAggregator:
             uq = (get_current_user_question() or "").strip()
             if uq and _is_trusted_internal_endpoint(endpoint_url, service_id):
                 headers["X-Hub-User-Question"] = "base64:" + base64.b64encode(uq[:500].encode("utf-8")).decode("ascii")
+            uctx = get_current_user_context()
+            if isinstance(uctx, dict) and uctx and _is_trusted_internal_endpoint(
+                endpoint_url, service_id, honor_user_question_allowlist=False
+            ):
+                headers["X-Hub-User-Context"] = encode_user_context_header(uctx)
             if headers:
                 transport = StreamableHttpTransport(endpoint_url, headers=headers)
                 return Client(transport)

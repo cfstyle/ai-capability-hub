@@ -26,12 +26,18 @@ from mcp import types as mt
 from src.governance.audit import AuditLogger
 from src.governance.auth import (
     TokenPayload,
+    current_user_context_cv,
     current_user_question_cv,
     get_current_client_ip,
     get_current_user,
     get_current_user_question,
 )
-from src.governance.transport import evaluate_credential_transport, is_https_required_for_credentials
+from src.governance.transport import (
+    _is_trusted_internal_endpoint,
+    evaluate_credential_transport,
+    is_https_required_for_credentials,
+)
+from src.governance.user_context import resolve_user_context
 from src.registry.models import ServiceStatus, ToolRiskLevel
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -562,10 +568,41 @@ class GovernanceMiddleware(Middleware):
         if args_changed:
             context = _with_updated_arguments(context, message, forwarded_args)
 
+        clean_user_id = str(user_id).strip() if user_id else ""
+        should_resolve_uctx = (
+            bool(clean_user_id)
+            and clean_user_id.lower() != "guest"
+            and (
+                svc is None
+                or _is_trusted_internal_endpoint(
+                    getattr(svc, "endpoint_url", ""),
+                    service_id,
+                    honor_user_question_allowlist=False,
+                )
+            )
+        )
+        user_ctx: Optional[Dict[str, Any]] = None
+        if should_resolve_uctx:
+            user_ctx = await resolve_user_context(clean_user_id)
+            if user_ctx is not None and user_ctx.get("is_active") is False:
+                dur = round((time.time() - start_time) * 1000, 2)
+                err_text = f"rejected: user '{clean_user_id}' is inactive in RgOne"
+                logger.warning(
+                    "Blocked tool call for inactive RgOne employee '%s' (tool: %s, service: %s)",
+                    clean_user_id,
+                    tool_name,
+                    service_id,
+                )
+                await _record_audit(err_text, dur)
+                raise PermissionError(
+                    f"User '{clean_user_id}' is inactive or disabled. Call to '{tool_name}' is blocked by Gateway."
+                )
+
         result_status = "success"
         response_summary = ""
         cred_token = None
         uq_token = None
+        uctx_token = current_user_context_cv.set(user_ctx)
         if credential_context:
             cred_token = current_invocation_credential_cv.set(credential_context)
         if exact_user_question:
@@ -632,6 +669,8 @@ class GovernanceMiddleware(Middleware):
                     await self.store.update_downstream_status(svc.id, "unavailable", str(exc))
             raise
         finally:
+            if uctx_token is not None:
+                current_user_context_cv.reset(uctx_token)
             if uq_token is not None:
                 current_user_question_cv.reset(uq_token)
             if cred_token is not None:

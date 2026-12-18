@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -44,3 +45,33 @@ def evaluate_credential_transport(endpoint_url: str, runtime_mode: str = "") -> 
     if mode == "managed_process" and scheme == "http" and host in _LOOPBACK_HOSTS:
         return CredentialTransportEvaluation(protected=True, warning="")
     return CredentialTransportEvaluation(protected=False, warning=_INSECURE_HTTP_WARNING)
+
+
+def _is_trusted_internal_endpoint(
+    endpoint_url: str,
+    service_id: str = "",
+    *,
+    honor_user_question_allowlist: bool = True,
+) -> bool:
+    """判定目标端点是否位于受信任内网边界，控制敏感请求头透传。"""
+    if honor_user_question_allowlist:
+        allowlist_raw = os.getenv("HUB_USER_QUESTION_HEADER_ALLOWLIST", "")
+        allowlist = {item.strip() for item in allowlist_raw.split(",") if item.strip()}
+        if "*" in allowlist or (service_id and service_id in allowlist):
+            return True
+
+    try:
+        host = (urlparse((endpoint_url or "").strip()).hostname or "").strip().lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost" or ("." not in host and ":" not in host)
+
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback or (addr.is_private and not addr.is_link_local and not addr.is_unspecified)

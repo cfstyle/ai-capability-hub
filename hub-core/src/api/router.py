@@ -27,7 +27,16 @@ from src.governance.auth import get_current_client_ip
 from src.governance.crypto import get_fernet
 from src.governance.middleware import desensitize_params
 from src.governance.notify import dispatch_permission_notify
-from src.governance.transport import evaluate_credential_transport, is_https_required_for_credentials
+from src.governance.transport import (
+    _is_trusted_internal_endpoint,
+    evaluate_credential_transport,
+    is_https_required_for_credentials,
+)
+from src.governance.user_context import (
+    encode_user_context_header,
+    invalidate_user_context,
+    resolve_user_context,
+)
 from src.registry.models import (
     AdminGrantCreateRequest,
     AdminGrantItem,
@@ -1139,11 +1148,37 @@ async def test_tool_call(
         )
 
     # 3. 执行测试调用下游
+    downstream_headers: Dict[str, str] = {}
+    downstream_user_id = str(user_id).strip() if user_id else ""
+    if downstream_user_id and downstream_user_id.lower() != "guest":
+        downstream_headers["X-Hub-User-Id"] = downstream_user_id
+        if _is_trusted_internal_endpoint(
+            svc.endpoint_url, svc.id, honor_user_question_allowlist=False
+        ):
+            user_ctx = await resolve_user_context(downstream_user_id)
+            if user_ctx is not None:
+                if user_ctx.get("is_active") is False:
+                    duration_ms = round((time.time() - start_time) * 1000, 2)
+                    await store.save_invocation_log({
+                        "user_id": user_id,
+                        "client_id": client_id,
+                        "tool_name": tool.id,
+                        "service_id": tool.service_id,
+                        "params_summary": clean_params,
+                        "result_status": f"rejected: user '{downstream_user_id}' is inactive in RgOne",
+                        "duration_ms": duration_ms,
+                        "client_ip": get_current_client_ip(),
+                    })
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"User '{downstream_user_id}' is inactive or disabled. Debug test call is blocked.",
+                    )
+                downstream_headers["X-Hub-User-Context"] = encode_user_context_header(user_ctx)
+
     try:
-        downstream_user_id = str(user_id).strip() if user_id else ""
-        if downstream_user_id and downstream_user_id.lower() != "guest":
+        if downstream_headers:
             client = Client(StreamableHttpTransport(
-                svc.endpoint_url, headers={"X-Hub-User-Id": downstream_user_id}
+                svc.endpoint_url, headers=downstream_headers
             ))
         else:
             client = Client(svc.endpoint_url)
@@ -1262,12 +1297,14 @@ async def internal_revoke_user(
     now_ts = int(time.time())
     cutoff = body.revoked_before if (body and body.revoked_before is not None) else now_ts
     reason = body.reason if body else "employee_disabled"
-    return await store.set_user_revocation(
+    result = await store.set_user_revocation(
         emp_no=emp_no.strip(),
         is_active=False,
         revoked_before=cutoff,
         reason=reason,
     )
+    invalidate_user_context(emp_no.strip())
+    return result
 
 
 @api_router.post(
@@ -1283,12 +1320,14 @@ async def internal_restore_user(
     """员工复职时调用：恢复账号可用，但保留原有 revoked_before 水位线以防止停用前旧 Token 复活"""
     store = get_store(request)
     reason = body.reason if body else "employee_restored"
-    return await store.set_user_revocation(
+    result = await store.set_user_revocation(
         emp_no=emp_no.strip(),
         is_active=True,
         revoked_before=None,
         reason=reason,
     )
+    invalidate_user_context(emp_no.strip())
+    return result
 
 
 @api_router.post(
