@@ -149,6 +149,19 @@ def _find_nested_queries_in_expr(root: exp.Expression | None) -> list[exp.Select
     return found
 
 
+def _extract_positional_index(expr: exp.Expression | None) -> int:
+    """解析 ORDER BY / GROUP BY 中的 1-based 位置序号，非整型字面量返回 -1。"""
+    cur = expr
+    while isinstance(cur, exp.Paren):
+        cur = cur.this
+    if isinstance(cur, exp.Literal) and cur.is_int:
+        try:
+            return int(str(cur.this)) - 1
+        except ValueError:
+            return -1
+    return -1
+
+
 class BizSqlGuard:
     """结合 BizPolicyManager 与 OrgTreeManager 执行四层 SQL 安全校验与 AST 注入。"""
 
@@ -224,6 +237,7 @@ class BizSqlGuard:
         async def _process_query(
             node: exp.Select | exp.Union,
             cte_taints: dict[str, dict[str, bool]],
+            outer_scopes: tuple[dict[str, dict[str, bool]], ...] = (),
         ) -> tuple[list[tuple[str, bool]] | None, SqlGuardResult | None]:
             if isinstance(node, exp.Union):
                 # 先处理挂在 Union 上的 WITH（若有）
@@ -239,10 +253,10 @@ class BizSqlGuard:
                                 cname.lower(): tainted for cname, tainted in (cte_cols or ()) if cname
                             }
 
-                left_cols, err_l = await _process_query(node.left, local_ctes)
+                left_cols, err_l = await _process_query(node.left, local_ctes, outer_scopes)
                 if err_l is not None:
                     return None, err_l
-                right_cols, err_r = await _process_query(node.right, local_ctes)
+                right_cols, err_r = await _process_query(node.right, local_ctes, outer_scopes)
                 if err_r is not None:
                     return None, err_r
 
@@ -407,6 +421,11 @@ class BizSqlGuard:
                 rpol: TableRowPolicy | None = row_snap.tables.get(src.norm_table)
                 taints = {col.lower(): True for col in rpol.mask_cols} if rpol else {}
                 source_taint_map[src.alias] = taints
+                if not src.alias:
+                    # 单表无别名时允许通过 表名.列 或 schema.表名.列 限定引用，需同步注册避免绕过第 4 层检查
+                    short_tbl = src.norm_table.split(".")[-1]
+                    source_taint_map.setdefault(short_tbl, taints)
+                    source_taint_map.setdefault(src.norm_table, taints)
 
                 is_public = self.policy_mgr.is_public_table(src.norm_table)
                 has_row_level = bool(rpol and rpol.level in {"A", "C"})
@@ -487,33 +506,43 @@ class BizSqlGuard:
                         where_preds.extend(table_preds)
 
             # 5. 检查当前作用域所有嵌套子查询（WHERE/HAVING/ON/SELECT 中的 EXISTS/IN/标量子查询）
+            child_outer_scopes = (source_taint_map,) + outer_scopes
             for clause_key in ("where", "group", "having", "order", "qualify"):
                 clause_node = node.args.get(clause_key)
                 for nested_q in _find_nested_queries_in_expr(clause_node):
-                    _sub_cols, err_nested = await _process_query(nested_q, local_ctes)
+                    _sub_cols, err_nested = await _process_query(nested_q, local_ctes, child_outer_scopes)
                     if err_nested is not None:
                         return None, err_nested
             for join in node.args.get("joins") or []:
                 if isinstance(join, exp.Join):
                     for nested_q in _find_nested_queries_in_expr(join.args.get("on")):
-                        _sub_cols, err_nested = await _process_query(nested_q, local_ctes)
+                        _sub_cols, err_nested = await _process_query(nested_q, local_ctes, child_outer_scopes)
                         if err_nested is not None:
                             return None, err_nested
             for proj in node.expressions:
                 for nested_q in _find_nested_queries_in_expr(proj):
-                    _sub_cols, err_nested = await _process_query(nested_q, local_ctes)
+                    _sub_cols, err_nested = await _process_query(nested_q, local_ctes, child_outer_scopes)
                     if err_nested is not None:
                         return None, err_nested
 
             # 6. 第 4 层列级白名单与污点判定（必须在注入 WHERE 之前检查，以免把注入列或已检查表达式混淆）
             def _is_col_tainted(col_node: exp.Column) -> bool:
+                db_ref = (col_node.db or "").strip('`" ').lower()
                 tbl_ref = (col_node.table or "").strip('`" ').lower()
                 col_name = (col_node.name or "").strip('`" ').lower()
                 if not col_name:
                     return False
-                if tbl_ref:
-                    return bool(source_taint_map.get(tbl_ref, {}).get(col_name, False))
-                return any(tmap.get(col_name, False) for tmap in source_taint_map.values())
+                lookup_key = f"{db_ref}.{tbl_ref}" if db_ref and tbl_ref else tbl_ref
+                if lookup_key:
+                    if lookup_key in source_taint_map:
+                        return bool(source_taint_map[lookup_key].get(col_name, False))
+                    for scope in outer_scopes:
+                        if lookup_key in scope:
+                            return bool(scope[lookup_key].get(col_name, False))
+                    return False
+                if any(tmap.get(col_name, False) for tmap in source_taint_map.values()):
+                    return True
+                return any(tmap.get(col_name, False) for scope in outer_scopes for tmap in scope.values())
 
             # 6a. WHERE / ON / GROUP BY / HAVING / ORDER BY / QUALIFY 禁止引用受限列
             for clause_key in ("where", "group", "having", "order", "qualify"):
@@ -561,21 +590,44 @@ class BizSqlGuard:
                     out_name = str(proj.alias_or_name or "").strip('`" ')
                 out_cols.append((out_name, False))
 
-            # 6c. 禁止 ORDER BY 序号指向受限姓名列（防止按明文姓名字典序排序侧信道）
+            # 6c. 禁止 GROUP BY / HAVING / ORDER BY / QUALIFY 引用受限 SELECT 别名，及 GROUP BY / ORDER BY 位置序号
+            tainted_aliases = {cname.lower() for cname, is_tainted in out_cols if is_tainted and cname}
+            if tainted_aliases:
+                for clause_key in ("group", "having", "order", "qualify"):
+                    clause_node = node.args.get(clause_key)
+                    for subnode in _iter_expr_nodes_in_scope(clause_node):
+                        if isinstance(subnode, exp.Column):
+                            sub_tbl = (subnode.table or "").strip('`" ').lower()
+                            sub_col = (subnode.name or "").strip('`" ').lower()
+                            if not sub_tbl and sub_col in tainted_aliases:
+                                return None, self._deny(
+                                    hit_scope,
+                                    f"禁止在分组、过滤或排序子句中通过别名 '{subnode.name}' 引用受保护的明文姓名列，防止侧信道推断。",
+                                    retryable=True,
+                                )
+
             order_node = node.args.get("order")
             if isinstance(order_node, exp.Order):
                 for ordered in order_node.expressions:
-                    if isinstance(ordered, exp.Ordered) and isinstance(ordered.this, exp.Literal) and ordered.this.is_int:
-                        try:
-                            idx = int(str(ordered.this.this)) - 1
-                        except ValueError:
-                            idx = -1
-                        if 0 <= idx < len(out_cols) and out_cols[idx][1]:
-                            return None, self._deny(
-                                hit_scope,
-                                "禁止按受保护的明文姓名列位置序号排序。",
-                                retryable=True,
-                            )
+                    pos_target = ordered.this if isinstance(ordered, exp.Ordered) else ordered
+                    idx = _extract_positional_index(pos_target)
+                    if 0 <= idx < len(out_cols) and out_cols[idx][1]:
+                        return None, self._deny(
+                            hit_scope,
+                            "禁止按受保护的明文姓名列位置序号排序。",
+                            retryable=True,
+                        )
+
+            group_node = node.args.get("group")
+            if isinstance(group_node, exp.Group):
+                for g_expr in group_node.expressions:
+                    idx = _extract_positional_index(g_expr)
+                    if 0 <= idx < len(out_cols) and out_cols[idx][1]:
+                        return None, self._deny(
+                            hit_scope,
+                            "禁止按受保护的明文姓名列位置序号分组。",
+                            retryable=True,
+                        )
 
             # 7. 执行 WHERE / LEFT JOIN ON 括号合取注入
             for join_node, on_preds in join_on_preds:

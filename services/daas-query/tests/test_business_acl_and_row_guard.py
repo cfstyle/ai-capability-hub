@@ -835,3 +835,71 @@ def test_16_real_row_policy_and_daas_biz_thin_shell() -> None:
     assert out["healthz"]["audience_mode"] == "business"
     assert out["err"] is None
     assert out["tables"] == 2920
+
+
+# 17. 审计复核回归：单表表名限定列、SELECT 别名/GROUP BY 序号、相关子查询外层污点、ACL 新表候选集
+def test_17_audit_regressions_unaliased_qualifier_alias_groupby_correlated_and_acl_candidates(
+    biz_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_sp(monkeypatch, query_rows=[{"mgr_name": "张三"}])
+    self_ctx = _uctx_ctx({"user_id": "06700003", "dept_code": "320622044", "role": "客户经理", "is_active": True})
+    bank_ctx = _uctx_ctx({"user_id": "06700001", "dept_code": "320600000", "role": "总行", "is_active": True})
+
+    # P1-1: 单表无别名但写 表名.列 或 schema.表名.列，禁止绕过 WHERE 盲注且返回必须脱敏
+    for bad_qualified in (
+        "SELECT t_loan.mgr_name FROM db2admin.t_loan WHERE t_loan.mgr_name LIKE '张%'",
+        "SELECT db2admin.t_loan.mgr_name FROM db2admin.t_loan WHERE db2admin.t_loan.mgr_name LIKE '张%'",
+    ):
+        r = asyncio.run(engine.execute_readonly_query("daas", bad_qualified, ctx=self_ctx))
+        assert r["ok"] is False and r["policy_blocked"] is True, bad_qualified
+
+    r_ok_qual = asyncio.run(engine.execute_readonly_query("daas", "SELECT t_loan.mgr_name FROM db2admin.t_loan", ctx=self_ctx))
+    assert r_ok_qual["ok"] is True and r_ok_qual["rows"][0]["mgr_name"] == "张*"
+
+    # P1-2: SELECT 受污点别名在 ORDER BY / GROUP BY / HAVING / 表达式、以及 GROUP BY <序号> 侧信道拦截
+    for bad_alias_or_group_idx in (
+        "SELECT mgr_name AS x FROM db2admin.t_loan ORDER BY x",
+        "SELECT mgr_name AS x, COUNT(*) AS cnt FROM db2admin.t_loan GROUP BY x",
+        "SELECT mgr_name AS x, COUNT(*) AS cnt FROM db2admin.t_loan GROUP BY 1",
+        "SELECT org_id, mgr_name AS x, COUNT(*) AS cnt FROM db2admin.t_loan GROUP BY org_id, 2",
+        "SELECT mgr_name AS x FROM db2admin.t_loan ORDER BY SUBSTR(x, 1, 1)",
+    ):
+        r = asyncio.run(engine.execute_readonly_query("daas", bad_alias_or_group_idx, ctx=self_ctx))
+        assert r["ok"] is False and r["policy_blocked"] is True, bad_alias_or_group_idx
+
+    # P1-3: 相关子查询引用外层表受限列（含别名引用、未限定列、外层单表无别名及嵌套 UNION）
+    for bad_correlated in (
+        "SELECT a.org_id FROM db2admin.t_loan a WHERE EXISTS (SELECT 1 FROM db2admin.dim_public b WHERE a.mgr_name LIKE '张%')",
+        "SELECT a.org_id FROM db2admin.t_loan a WHERE EXISTS (SELECT 1 FROM db2admin.dim_public b WHERE mgr_name LIKE '张%')",
+        "SELECT org_id FROM db2admin.t_loan WHERE EXISTS (SELECT 1 FROM db2admin.dim_public b WHERE t_loan.mgr_name LIKE '张%')",
+        (
+            "SELECT a.org_id FROM db2admin.t_loan a WHERE EXISTS ("
+            "SELECT 1 FROM db2admin.dim_public b UNION ALL "
+            "SELECT 1 FROM db2admin.dim_public c WHERE a.mgr_name LIKE '张%'"
+            ")"
+        ),
+    ):
+        r = asyncio.run(engine.execute_readonly_query("daas", bad_correlated, ctx=self_ctx))
+        assert r["ok"] is False and r["policy_blocked"] is True, bad_correlated
+
+    # 同别名遮蔽不应误伤（内层 b 重名别名 a 指向无脱敏列表时允许）
+    ok_shadow = (
+        "SELECT a.org_id FROM db2admin.t_loan a "
+        "WHERE EXISTS (SELECT 1 FROM db2admin.dim_public a WHERE a.code = '1')"
+    )
+    assert asyncio.run(engine.execute_readonly_query("daas", ok_shadow, ctx=self_ctx))["ok"] is True
+
+    # P2: 仅在 business_acl.json table_groups/table_grants 精确配置、row_policy.json 未收录的新表应出现在 list_tables
+    acl_path = biz_env["acl_path"]
+    acl_data = json.loads(acl_path.read_text(encoding="utf-8"))
+    acl_data["table_groups"]["extra_bank_group"] = ["ads.new_summary_only_in_acl"]
+    acl_data["table_grants"].append(
+        {"groups": ["extra_bank_group"], "tables": ["ads.direct_grant_only_in_acl"], "users": ["06700001"]}
+    )
+    acl_path.write_text(json.dumps(acl_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.utime(acl_path, (acl_path.stat().st_atime + 2, acl_path.stat().st_mtime + 2))
+
+    listed = asyncio.run(engine.list_tables("daas", keyword="only_in_acl", ctx=bank_ctx))
+    assert listed["ok"] is True
+    names = {item["table_name"] for item in listed["tables"]}
+    assert names == {"ads.new_summary_only_in_acl", "ads.direct_grant_only_in_acl"}

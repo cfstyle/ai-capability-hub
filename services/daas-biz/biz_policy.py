@@ -528,7 +528,12 @@ class BizPolicyManager:
     ) -> dict[str, Any]:
         row_snap = self.row_policy
         acl_snap = self.acl
-        candidates = sorted(set(row_snap.tables.keys()) | set(acl_snap.default_public_exact))
+        candidate_set = set(row_snap.tables.keys()) | set(acl_snap.default_public_exact)
+        for matchers in acl_snap.table_groups.values():
+            candidate_set.update(m.exact for m in matchers if m.exact)
+        for grant in acl_snap.table_grants:
+            candidate_set.update(m.exact for m in grant.matchers if m.exact)
+        candidates = sorted(candidate_set)
         clean_schema = (schema or "").strip().lower()
         clean_kw = (keyword or "").strip().lower()
 
