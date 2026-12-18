@@ -27,3 +27,9 @@
 7. `list_tables`：基于本地授权表目录列出当前业务员可查的数仓表（不受 200 行底层截断影响）。
 8. `describe_table`：查看授权表的字段定义与行级/脱敏提示（强制无样例行）。
 9. `execute_readonly_query`：执行受控只读 SQL，完成表级 ACL、AST 顶层行级/租户注入、反侧信道拦截、精确姓名与 PII 脱敏、`_presentation_rule` 注入及 `[QUERY_ARCHIVE]` 双留痕。
+
+## 相关文档
+
+- 快速上手：[QUICKSTART.md](./QUICKSTART.md)
+- 权限配置参考手册：[CONFIG_REFERENCE.md](./CONFIG_REFERENCE.md)
+- 变更日志：[CHANGELOG.md](./CHANGELOG.md)
