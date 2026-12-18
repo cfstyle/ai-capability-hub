@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0.0",
+  "self_fallback_to_org_when_no_work_col": false,
+  "allowed_datasources": ["daas"],
+  "scope_rules": {
+    "bank": {
+      "users": [],
+      "dept_codes": []
+    },
+    "org": {
+      "users": [],
+      "dept_codes": [],
+      "role_keywords": ["行长", "副行长", "主任", "总经理", "负责人"],
+      "exclude_role_keywords": ["助理", "秘书", "科员", "办事员", "见习", "实习", "项目负责人"]
+    },
+    "self": {
+      "users": [],
+      "dept_codes": [],
+      "role_keywords": []
+    }
+  },
+  "table_groups": {
+    "retail_deposit": [
+      "bak.a_acc_dep_prodsale_2025",
+      "^bcas\\.e_dpst_.*"
+    ]
+  },
+  "table_grants": [
+    {
+      "groups": ["retail_deposit"],
+      "users": [],
+      "dept_codes": [],
+      "role_keywords": ["客户经理", "行长"],
+      "min_seclevel": 0
+    }
+  ],
+  "default_public_tables": []
+}

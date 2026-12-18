@@ -1,0 +1,11 @@
+{
+  "audience_mode": "business",
+  "mask_enabled": true,
+  "max_rows_cap": 100,
+  "deny_table_patterns": [],
+  "presentation_rule": "业务问数合规规范：1. 结论先行，使用纯正中文业务语言解读指标、口径说明、血缘来源及口径变更归因，严禁向业务用户输出任何存储过程源码、物理表名、英文字段名或 SQL 语句；2. 查数结果支持直接衔接 echarts-viz 生成机构或趋势对比图；3. 回答末尾附带统一口径说明：“数据来源于行内星环数仓 T-1 日终跑批（已按您的机构/岗位权限隔离），AI 辅助分析仅供参考，正式对外及监管报送请以业务主管部门核定为准。”",
+  "row_scope_policy": {
+    "enabled": true,
+    "org_column": ""
+  }
+}

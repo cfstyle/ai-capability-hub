@@ -1,0 +1,191 @@
+{
+  "manifest_version": "1.0.0",
+  "service_id": "daas-biz",
+  "name": "业务人员智能问数（分级行级控权）",
+  "version": "1.0.0",
+  "author": "信息科技部",
+  "description": "面向全行及分支行一线业务人员的星环数仓智能问数与口径解释服务（一核多壳复用 daas-query 引擎）。强制依据 ACH 网关透传的员工组织画像（X-Hub-User-Context）执行 Fail-Closed 身份校验、表级白名单、bank/org/self 三档行级机构子树/工号/租户 AST 自动注入、禁止 SELECT * 与明文姓名列防绕过脱敏。",
+  "entrypoint": "server.py",
+  "transport": "streamable-http",
+  "health_check": "/healthz",
+  "env_schema": [
+    {
+      "key": "SP_MANAGER_BASE_URL",
+      "label": "sp-manager 后端地址",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "http://127.0.0.1:8000",
+      "placeholder": "http://10.0.0.20:8000",
+      "description": "sp-manager-backend 的内网根地址（不含尾部斜杠），请求时自动拼接接口前缀。"
+    },
+    {
+      "key": "SP_MANAGER_API_PREFIX",
+      "label": "MCP 桥接路径前缀",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "/api/mcp",
+      "placeholder": "/api/mcp",
+      "description": "sp-manager 挂载 MCP 桥接路由的前缀路径，默认 /api/mcp。"
+    },
+    {
+      "key": "SP_MANAGER_API_KEY",
+      "label": "机机共享密钥 (API Key)",
+      "type": "password",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "placeholder": "与 sp-manager 后端 MCP_BRIDGE_API_KEY 保持一致",
+      "description": "通过 X-Internal-Api-Key 请求头发送至 sp-manager 进行鉴权（加密落库，严禁明文外泄）。"
+    },
+    {
+      "key": "SP_MANAGER_TIMEOUT_SECONDS",
+      "label": "下游请求超时时间（秒）",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "35",
+      "description": "调用 sp-manager 内部接口的 HTTP 超时时间。"
+    },
+    {
+      "key": "MOCK_MODE",
+      "label": "启用内置模拟演示模式",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "开启后不访问外部 sp-manager，直接返回模拟口径与数仓结果，便于离线联调。"
+    },
+    {
+      "key": "DAAS_BUSINESS_ACL_PATH",
+      "label": "业务表级与三档权限配置路径",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "留空默认 services/daas-biz/rules/business_acl.json",
+      "description": "支持按文件 mtime 热重载，损坏时自动保留上一份合法快照。"
+    },
+    {
+      "key": "DAAS_ROW_POLICY_PATH",
+      "label": "数仓行级与敏感列规则配置路径",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "留空默认 services/daas-biz/rules/row_policy.json",
+      "description": "由数仓行级权限配置表编译生成的表级/列级/租户规则清单。"
+    },
+    {
+      "key": "DAAS_ORG_TREE_DATASOURCE",
+      "label": "机构树查询数据源别名",
+      "type": "string",
+      "required": false,
+      "secret": false,
+      "default": "daas",
+      "placeholder": "daas",
+      "description": "用于内部拉取 db2admin.ss_dept 机构树的数据源别名（不向业务员开放）。"
+    },
+    {
+      "key": "DAAS_ORG_TREE_TTL_SECONDS",
+      "label": "机构树内存缓存有效期（秒）",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "留空默认读取 row_policy.json 的 ttl_seconds（3600）",
+      "description": "覆盖机构树内存缓存 TTL（最小 30 秒）。"
+    },
+    {
+      "key": "DAAS_MASK_ENABLED",
+      "label": "启用内存自动脱敏",
+      "type": "boolean",
+      "required": false,
+      "secret": false,
+      "default": "true",
+      "description": "强制对明文姓名列（含跨 CTE/UNION 追踪别名）与证件号/手机号/银行卡执行脱敏。"
+    },
+    {
+      "key": "DAAS_MAX_ROWS_CAP",
+      "label": "单次查询最大行数封顶",
+      "type": "number",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "placeholder": "留空默认 100（business 预设上限）",
+      "description": "覆盖预设模式的行数上限（范围 1~500）。"
+    }
+  ],
+  "tools": [
+    {
+      "name": "search_golden_sql",
+      "description": "适用场景：查数前检索已验证的黄金 SQL 经验库与业务统计口径（自动按业务员表级授权过滤含未授权表的模板）。触发关键词：黄金 SQL、历史问数、常用模板、参考口径。优先调用本工具定位现成业务口径。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "search_sp_catalog",
+      "description": "适用场景：按中文业务词或指标名检索星环口径库与产出表（自动标注未授权底层表）。触发关键词：星环口径、指标口径、跑批表、存储过程。查询指标口径时优先调用本工具。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "trace_sp_lineage",
+      "description": "适用场景：基于血缘图谱追踪指标或报表表的上下游依赖关系（自动标注未授权表）。触发关键词：血缘、上下游依赖、来源表、影响分析。需要追溯指标来源时优先调用本工具。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "get_sp_detail",
+      "description": "适用场景：获取指定星环存储过程的业务口径说明与计算逻辑摘要（自动标注未授权表）。触发关键词：存储过程详情、口径说明、计算规则。深入解释口径逻辑时优先调用本工具。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "diagnose_sp_changes",
+      "description": "适用场景：排查指定指标或报表表近 N 天内的口径变更与改动归因。触发关键词：指标波动、口径变化、近期改动、排查原因。指标波动归因时优先调用本工具。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "list_datasources",
+      "description": "适用场景：列出当前业务账号允许查询的星环 DAAS 数据源别名与说明。触发关键词：星环数据源、DAAS 数据源、有哪些库。查数前确认数据源时优先调用本工具。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "list_tables",
+      "description": "适用场景：列出当前业务员已获表级授权且符合行级策略的数仓表清单（不受 200 行底层截断影响）。触发关键词：有哪些表、找表、列出表。检索可查业务表时优先调用本工具。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "describe_table",
+      "description": "适用场景：查看已授权表的字段定义与行级/脱敏指引（强制无样例行，禁止跨机构样例泄露）。触发关键词：表结构、字段注释、脱敏列、必填过滤。编写 SQL 前优先调用本工具确认字段。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    },
+    {
+      "name": "execute_readonly_query",
+      "description": "适用场景：在受控表上执行单条只读 SELECT（禁止 SELECT * 与越权连接），由网关自动注入 bank/org/self 行级与租户约束并执行明文姓名及 PII 脱敏，可直接衔接 echarts-viz 画图。触发关键词：星环查数、DAAS 查询、数仓统计。执行业务查数时优先调用本工具。",
+      "risk_level": "L1",
+      "requires_confirmation": false,
+      "requires_credentials": false
+    }
+  ],
+  "usage_examples": [
+    "帮我查一下我名下或我支行最近一期的存款产品销售情况",
+    "对比一下我支行下辖各网点本月的贷款指标表现，并画柱状图",
+    "帮我解释一下“零售存款产品销售”这张表的统计口径，最近有没有口径改动？",
+    "统计一下我负责的客户中各产品余额分布，按金额从高到低排前 10"
+  ]
+}

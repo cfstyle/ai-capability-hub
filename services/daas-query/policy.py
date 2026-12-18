@@ -19,7 +19,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 
 import httpx
 
@@ -142,6 +142,9 @@ class UserContext:
     org_name: str = ""
     dept_name: str = ""
     role: str = ""
+    dept_code: str = ""
+    seclevel: str = ""
+    is_active: bool = True
 
 
 _USER_CONTEXT_CACHE: dict[tuple[str, str], tuple[float, UserContext]] = {}
@@ -637,19 +640,20 @@ def _collect_candidate_tables_from_payload(payload: dict[str, Any]) -> list[str]
                 elif isinstance(item, dict) and item.get("table_name"):
                     candidates.append(str(item["table_name"]).strip())
 
-    items = payload.get("items")
-    if isinstance(items, list):
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            for key in ("read_tables", "write_tables", "tables_used"):
-                sub = item.get(key)
-                if isinstance(sub, list):
-                    for tbl in sub:
-                        if isinstance(tbl, str) and tbl.strip():
-                            candidates.append(tbl.strip())
-            if item.get("table_name"):
-                candidates.append(str(item["table_name"]).strip())
+    for list_key in ("items", "changes"):
+        items = payload.get(list_key)
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                for key in ("read_tables", "write_tables", "tables_used"):
+                    sub = item.get(key)
+                    if isinstance(sub, list):
+                        for tbl in sub:
+                            if isinstance(tbl, str) and tbl.strip():
+                                candidates.append(tbl.strip())
+                if item.get("table_name"):
+                    candidates.append(str(item["table_name"]).strip())
 
     source_code = payload.get("source_code")
     if isinstance(source_code, str) and source_code.strip():
@@ -671,7 +675,12 @@ def _collect_candidate_tables_from_payload(payload: dict[str, Any]) -> list[str]
     return deduped
 
 
-def annotate_restricted_tables(payload: dict[str, Any], policy: DaasPolicy) -> dict[str, Any]:
+def annotate_restricted_tables(
+    payload: dict[str, Any],
+    policy: DaasPolicy,
+    *,
+    table_checker: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
     """
     在不删除、不截断原有存储过程源码与血缘节点的前提下，
     扫描返回体中出现的表名并提前标注命中禁查规则的受限表。
@@ -680,7 +689,8 @@ def annotate_restricted_tables(payload: dict[str, Any], policy: DaasPolicy) -> d
         return payload
 
     candidates = _collect_candidate_tables_from_payload(payload)
-    restricted = [tbl for tbl in candidates if not is_table_allowed(tbl, policy)]
+    checker = table_checker or (lambda tbl: is_table_allowed(tbl, policy))
+    restricted = [tbl for tbl in candidates if not checker(tbl)]
     if not restricted:
         return payload
 
@@ -726,18 +736,20 @@ def _is_name_like_column(col_name: str) -> bool:
     return not any(ex in col_lower for ex in _NON_NAME_COLUMN_EXCLUSIONS)
 
 
-def _is_corporate_entity_name(text: str) -> bool:
+def _is_corporate_entity_name(text: str, *, allow_long_unmatched: bool = True) -> bool:
     """
     区分对公机构主体与自然人姓名：
     - 先忽略尾部括号说明或账号尾号（如 "如皋高新技术园区开发 (...0028)"）；
-    - 含机构特征词，或主体长度 >= 5（不含少数民族间隔点姓名的纯中文场景），判定为对公主体返回 True；
-    - 仅当主体为 2~4 个纯中文汉字或含 "·" 的少数民族中文姓名且不含机构特征词时，返回 False。
+    - 含机构特征词，或 allow_long_unmatched=True 且主体长度 >= 5（不含少数民族间隔点姓名），判定为对公主体返回 True；
+    - 仅当主体为 2~4 个纯中文汉字或含 "·" 的少数民族中文姓名，或 allow_long_unmatched=False 时未命中机构特征词，返回 False。
     """
     core = _TRAILING_PARENS_RE.sub("", (text or "").strip()).strip()
     if not core:
         return True
     if any(hint in core for hint in _CORP_ENTITY_HINTS):
         return True
+    if not allow_long_unmatched:
+        return False
     if _CHINESE_MINORITY_NAME_RE.fullmatch(core):
         return False
     if len(core) >= 5:
@@ -747,7 +759,31 @@ def _is_corporate_entity_name(text: str) -> bool:
     return True
 
 
-def _mask_by_column_keyword(col_name: str, value: Any) -> Any:
+def _mask_person_name_value(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return value
+        pattern_masked, changed = _mask_content_patterns(value)
+        if changed:
+            return pattern_masked
+        if "****" in stripped:
+            return value
+        if len(stripped) <= 1:
+            return "*"
+        return stripped[0] + "*" * (len(stripped) - 1)
+    return "***"
+
+
+def _mask_by_column_keyword(
+    col_name: str,
+    value: Any,
+    *,
+    force_name_like: bool = False,
+    allow_long_unmatched: bool = True,
+) -> Any:
     if value is None:
         return None
     if isinstance(value, str):
@@ -763,8 +799,8 @@ def _mask_by_column_keyword(col_name: str, value: Any) -> Any:
         col_lower = col_name.lower()
         if any(hint in col_lower for hint in _AMOUNT_OR_NUMERIC_SENSITIVE_HINTS):
             return "***"
-        if _is_name_like_column(col_lower):
-            if _is_corporate_entity_name(stripped):
+        if force_name_like or _is_name_like_column(col_lower):
+            if _is_corporate_entity_name(stripped, allow_long_unmatched=allow_long_unmatched):
                 return value
             if len(stripped) <= 1:
                 return "*"
@@ -787,17 +823,26 @@ def _mask_by_column_keyword(col_name: str, value: Any) -> Any:
 def desensitize_rows(
     rows: list[dict[str, Any]],
     policy: DaasPolicy,
+    *,
+    extra_mask_columns: Sequence[str] | tuple[str, ...] = (),
+    force_person_mask_columns: Sequence[str] | tuple[str, ...] = (),
+    allow_long_unmatched: bool = True,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """
     内存双自动脱敏：
-    1. 列名关键词匹配（含 DAAS_MASK_EXTRA_COLUMNS 并集）
-    2. 内容正则兜底（18 位身份证留前6后4、11 位手机号留前3后4、16~19 位银行卡留前6后4）
+    1. force_person_mask_columns 精确全等匹配（大小写不敏感），无条件按自然人姓名脱敏；
+    2. extra_mask_columns 精确全等匹配（大小写不敏感），按通用客户名规则脱敏；
+    3. 列名关键词匹配（含 DAAS_MASK_EXTRA_COLUMNS 并集）；
+    4. 内容正则兜底（18 位身份证留前6后4、11 位手机号留前3后4、16~19 位银行卡留前6后4）。
     返回 (脱敏后的 rows, 本次触发脱敏的列名列表)。
     """
     if not rows:
         return [], []
     if not policy.mask_enabled:
         return [dict(r) if isinstance(r, dict) else r for r in rows], []
+
+    force_person_exact = {str(c).strip().lower() for c in force_person_mask_columns if str(c).strip()}
+    extra_exact = {str(c).strip().lower() for c in extra_mask_columns if str(c).strip()}
 
     masked_rows: list[dict[str, Any]] = []
     masked_cols: list[str] = []
@@ -810,9 +855,32 @@ def desensitize_rows(
         new_row = dict(row)
         for col, val in row.items():
             col_str = str(col)
-            is_kw_col = _is_sensitive_column_name(col_str, policy)
-            if is_kw_col:
-                new_val = _mask_by_column_keyword(col_str, val)
+            col_lower = col_str.strip().lower()
+            if col_lower in force_person_exact:
+                new_val = _mask_person_name_value(val)
+                if new_val != val:
+                    new_row[col] = new_val
+                    if col_str not in masked_cols_seen:
+                        masked_cols_seen.add(col_str)
+                        masked_cols.append(col_str)
+            elif col_lower in extra_exact:
+                new_val = _mask_by_column_keyword(
+                    col_str,
+                    val,
+                    force_name_like=True,
+                    allow_long_unmatched=allow_long_unmatched,
+                )
+                if new_val != val:
+                    new_row[col] = new_val
+                    if col_str not in masked_cols_seen:
+                        masked_cols_seen.add(col_str)
+                        masked_cols.append(col_str)
+            elif _is_sensitive_column_name(col_str, policy):
+                new_val = _mask_by_column_keyword(
+                    col_str,
+                    val,
+                    allow_long_unmatched=allow_long_unmatched,
+                )
                 if new_val != val:
                     new_row[col] = new_val
                     if col_str not in masked_cols_seen:
@@ -855,10 +923,10 @@ def is_explore_sql(sql: str) -> bool:
 
 
 def apply_presentation_policy(payload: dict[str, Any], policy: DaasPolicy) -> dict[str, Any]:
-    """在 executive / branch / hr 模式下于顶层注入 _presentation_rule；tech 模式不注入。"""
+    """在非 tech 模式下于顶层注入 _presentation_rule；tech 模式不注入。"""
     if not isinstance(payload, dict) or payload.get("ok") is False:
         return payload
-    if policy.audience_mode in {"executive", "branch", "hr"} and policy.presentation_rule:
+    if policy.audience_mode != "tech" and policy.presentation_rule:
         result = dict(payload)
         result["_presentation_rule"] = policy.presentation_rule
         return result

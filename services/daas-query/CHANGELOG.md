@@ -1,5 +1,10 @@
 # 变更日志 (daas-query)
 
+## v2.3.3 (2026-12-18)
+
+- **扩展 `business` 受众模式支持（向后兼容）**：`policy.py` 的 `UserContext` 末尾追加 `dept_code`、`seclevel`、`is_active` 字段；`annotate_restricted_tables` 支持可选 `table_checker` 回调；`desensitize_rows` 新增精确全等匹配 `force_person_mask_columns` 与 `allow_long_unmatched` 模式开关（仅 `business` 模式禁用 `len >= 5` 长度放行）；`apply_presentation_policy` 泛化为 `audience_mode != "tech"`。
+- **网关身份上下文解码与可重置守卫钩子**：`engine.py` 新增 `_extract_user_context_header`、`register_biz_guard`/`clear_biz_guard` 及 `rules/business.json` 基线，供 `services/daas-biz` 薄壳挂载四层权限与 `sqlglot` AST 防护（对 `tech` / `executive` / `branch` / `hr` 模式零影响）。
+
 ## v2.3.2 (2026-12-14)
 
 - **严格对齐 ACH 插件开发红线**：移除 `mcp.server.fastmcp` / `mcp.server.mcpserver` 回退分支，唯一使用独立 `from fastmcp import Context, FastMCP`。

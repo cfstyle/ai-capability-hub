@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ from starlette.responses import JSONResponse
 from fastmcp import Context, FastMCP
 
 from policy import (
+    UserContext,
     annotate_restricted_tables,
     apply_presentation_policy,
     build_policy_refusal,
@@ -36,7 +38,7 @@ from policy import (
     resolve_user_context,
 )
 
-SERVICE_VERSION = "2.3.2"
+SERVICE_VERSION = "2.3.3"
 MCP_SERVICE_VERSION = os.getenv("MCP_SERVICE_VERSION", "").strip() or SERVICE_VERSION
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8000"))
@@ -57,6 +59,23 @@ STANDARD_ERROR_CODES = {
 
 # 允许单元测试注入自定义 httpx.AsyncBaseTransport（生产默认 None）
 _CUSTOM_HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None
+_BIZ_GUARD: Any = None
+
+
+def register_biz_guard(guard: Any) -> None:
+    """注册 business 模式安全守卫（供 daas-biz 启动时挂载）。"""
+    global _BIZ_GUARD
+    _BIZ_GUARD = guard
+
+
+def clear_biz_guard() -> None:
+    """清空 business 模式安全守卫（供测试隔离重置）。"""
+    global _BIZ_GUARD
+    _BIZ_GUARD = None
+
+
+def get_biz_guard() -> Any:
+    return _BIZ_GUARD
 
 
 def _get_custom_http_transport() -> httpx.AsyncBaseTransport | None:
@@ -119,6 +138,80 @@ def _extract_user_id(ctx: Context | None) -> str:
     except Exception:
         pass
     return "unknown"
+
+
+def _extract_user_context_header(ctx: Context | None) -> UserContext | None:
+    """解码 ACH 网关透传的 X-Hub-User-Context (base64:<json>)，绝不宽松放行。"""
+    if ctx is None:
+        return None
+    try:
+        req_ctx = getattr(ctx, "request_context", None)
+        request = getattr(req_ctx, "request", None)
+        headers = getattr(request, "headers", None)
+        if not headers:
+            return None
+        raw_hdr = ""
+        if hasattr(headers, "items"):
+            for hk, hv in headers.items():
+                if str(hk).strip().lower() == "x-hub-user-context":
+                    raw_hdr = str(hv or "").strip()
+                    break
+        if not raw_hdr:
+            raw_hdr = str(headers.get("x-hub-user-context") or headers.get("X-Hub-User-Context") or "").strip()
+        if not raw_hdr:
+            return None
+        if raw_hdr.lower().startswith("base64:"):
+            raw_hdr = raw_hdr[7:].strip()
+        decoded = base64.b64decode(raw_hdr).decode("utf-8")
+        raw = json.loads(decoded)
+        if not isinstance(raw, dict):
+            return None
+
+        user_id = str(raw.get("user_id") or "").strip()
+        dept_code = str(raw.get("dept_code") or "").strip()
+        dept_name = str(raw.get("dept_name") or "").strip()
+        name = str(raw.get("name") or "").strip()
+        role = str(raw.get("role") or "").strip()
+        raw_sec = raw.get("seclevel")
+        seclevel = "" if raw_sec is None else str(raw_sec).strip()
+        is_active = raw.get("is_active") is True
+        return UserContext(
+            user_id=user_id,
+            name=name,
+            org_code=dept_code,
+            org_name=dept_name,
+            dept_name=dept_name,
+            role=role,
+            dept_code=dept_code,
+            seclevel=seclevel,
+            is_active=is_active,
+        )
+    except Exception:
+        return None
+
+
+def _require_business_context(ctx: Context | None, policy: Any) -> tuple[Any, UserContext | None, dict[str, Any] | None]:
+    """在 business 模式下执行第 0 层 Fail-Closed 身份与守卫就绪校验。"""
+    if getattr(policy, "audience_mode", "") != "business":
+        return None, None, None
+    guard = get_biz_guard()
+    if guard is None:
+        return None, None, build_policy_refusal([], "daas-biz 安全策略守卫未初始化，拒绝访问")
+    load_err = guard.ensure_loaded_or_error() if hasattr(guard, "ensure_loaded_or_error") else None
+    if load_err:
+        return guard, None, build_policy_refusal([], load_err)
+    uctx = _extract_user_context_header(ctx)
+    if uctx is None or not uctx.user_id or uctx.user_id.lower() in {"guest", "unknown", "local-test"}:
+        return guard, None, _error_payload(
+            "INVALID_CREDENTIALS",
+            "缺少有效的员工身份上下文（X-Hub-User-Context），business 模式拒绝未认证或匿名访问。",
+        )
+    if uctx.is_active is not True:
+        return guard, None, _error_payload(
+            "INVALID_CREDENTIALS",
+            f"员工 '{uctx.user_id}' 账号非激活状态，business 模式拒绝访问。",
+        )
+    return guard, uctx, None
 
 
 def _error_payload(error_code: str, message: str) -> dict[str, Any]:
@@ -603,6 +696,10 @@ def _emit_query_archive(
     duration_ms: float,
     status: str,
     mask_applied: bool,
+    hit_scope: str | None = None,
+    raw_sql: str | None = None,
+    rewritten_sql: str | None = None,
+    denial_reason: str | None = None,
 ) -> None:
     record = {
         "user_id": user_id,
@@ -619,6 +716,14 @@ def _emit_query_archive(
         "status": status,
         "mask_applied": mask_applied,
     }
+    if hit_scope is not None:
+        record["hit_scope"] = hit_scope
+    if raw_sql is not None:
+        record["raw_sql"] = raw_sql
+    if rewritten_sql is not None:
+        record["rewritten_sql"] = rewritten_sql
+    if denial_reason is not None:
+        record["denial_reason"] = denial_reason
     logger.info("[QUERY_ARCHIVE] %s", json.dumps(record, ensure_ascii=False))
 
 
@@ -668,6 +773,35 @@ def _filter_golden_sql_items_by_datasource(payload: dict[str, Any], policy: Any)
     return out
 
 
+def _filter_golden_sql_items_by_tables(payload: dict[str, Any], table_checker: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict) or table_checker is None:
+        return payload
+    items = payload.get("items")
+    if not isinstance(items, list):
+        return payload
+    filtered: list[Any] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        tables_used = item.get("tables_used") or []
+        if isinstance(tables_used, list) and any(
+            isinstance(tbl, str) and tbl.strip() and not table_checker(tbl.strip())
+            for tbl in tables_used
+        ):
+            continue
+        sql_tpl = item.get("sql_template")
+        if isinstance(sql_tpl, str) and sql_tpl.strip():
+            # 若模板 SQL 可解析出物理表且任一表未授权，同样过滤
+            tpl_tables = extract_sql_tables(sql_tpl)
+            if any(not table_checker(tbl) for tbl in tpl_tables):
+                continue
+        filtered.append(item)
+    out = dict(payload)
+    out["items"] = filtered
+    out["count"] = len(filtered)
+    return out
+
+
 @mcp.tool()
 async def search_golden_sql(
     query: str,
@@ -691,14 +825,30 @@ async def search_golden_sql(
     clean_ds = (datasource or "").strip()
     safe_limit = _parse_int(limit, 5, minimum=1, maximum=10)
     policy = load_policy()
+    guard, biz_uctx, biz_err = _require_business_context(ctx, policy)
+    if biz_err is not None:
+        return biz_err
 
-    if clean_ds and not is_datasource_allowed(clean_ds, policy):
-        return build_policy_refusal([], f"数据源 '{clean_ds}' 不在当前允许访问的数据源白名单中")
+    if clean_ds:
+        ds_ok = (
+            guard.is_datasource_allowed(clean_ds, biz_uctx)
+            if guard is not None
+            else is_datasource_allowed(clean_ds, policy)
+        )
+        if not ds_ok:
+            return build_policy_refusal([], f"数据源 '{clean_ds}' 不在当前允许访问的数据源白名单中")
+
+    table_checker = guard.make_table_checker(biz_uctx) if guard is not None else None
 
     if _get_settings()["mock_mode"]:
         res = _mock_search_golden_sql(clean_q, clean_ds, policy.audience_mode, safe_limit)
         res = _filter_golden_sql_items_by_datasource(res, policy)
-        return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
+        if guard is not None:
+            res = _filter_golden_sql_items_by_tables(res, table_checker)
+        return apply_presentation_policy(
+            annotate_restricted_tables(res, policy, table_checker=table_checker),
+            policy,
+        )
 
     res = await _call_sp_manager(
         "GET",
@@ -734,7 +884,12 @@ async def search_golden_sql(
         return res
 
     res = _filter_golden_sql_items_by_datasource(res, policy)
-    return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
+    if guard is not None:
+        res = _filter_golden_sql_items_by_tables(res, table_checker)
+    return apply_presentation_policy(
+        annotate_restricted_tables(res, policy, table_checker=table_checker),
+        policy,
+    )
 
 
 @mcp.tool()
@@ -757,6 +912,10 @@ async def search_sp_catalog(
     kw = (keyword or "").strip()
     if not kw:
         return _error_payload("READONLY_VIOLATION", "参数 keyword 不能为空。")
+    policy = load_policy()
+    guard, biz_uctx, biz_err = _require_business_context(ctx, policy)
+    if biz_err is not None:
+        return biz_err
     safe_limit = _parse_int(limit, 15, minimum=1, maximum=50)
     if _get_settings()["mock_mode"]:
         res = _mock_search_sp_catalog(kw, safe_limit)
@@ -776,9 +935,12 @@ async def search_sp_catalog(
         )
     if res.get("ok") is False:
         return res
-    policy = load_policy()
+    table_checker = guard.make_table_checker(biz_uctx) if guard is not None else None
     res = _filter_golden_sql_items_by_datasource(res, policy)
-    return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
+    return apply_presentation_policy(
+        annotate_restricted_tables(res, policy, table_checker=table_checker),
+        policy,
+    )
 
 
 @mcp.tool()
@@ -804,6 +966,10 @@ async def trace_sp_lineage(
     clean_dir = (direction or "both").strip().lower()
     if clean_dir not in {"upstream", "downstream", "both"}:
         return _error_payload("READONLY_VIOLATION", "参数 direction 仅支持 upstream / downstream / both。")
+    policy = load_policy()
+    guard, biz_uctx, biz_err = _require_business_context(ctx, policy)
+    if biz_err is not None:
+        return biz_err
     safe_depth = _parse_int(depth, 2, minimum=1, maximum=3)
     if _get_settings()["mock_mode"]:
         res = _mock_trace_sp_lineage(clean_target, clean_dir, safe_depth)
@@ -823,9 +989,12 @@ async def trace_sp_lineage(
         )
     if res.get("ok") is False:
         return res
-    policy = load_policy()
+    table_checker = guard.make_table_checker(biz_uctx) if guard is not None else None
     res = _filter_golden_sql_items_by_datasource(res, policy)
-    return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
+    return apply_presentation_policy(
+        annotate_restricted_tables(res, policy, table_checker=table_checker),
+        policy,
+    )
 
 
 @mcp.tool()
@@ -848,6 +1017,10 @@ async def get_sp_detail(
     clean_proc = (procedure_name or "").strip()
     if not clean_proc:
         return _error_payload("READONLY_VIOLATION", "参数 procedure_name 不能为空。")
+    policy = load_policy()
+    guard, biz_uctx, biz_err = _require_business_context(ctx, policy)
+    if biz_err is not None:
+        return biz_err
     safe_chars = _parse_int(max_source_chars, 12000, minimum=500, maximum=30000)
     if _get_settings()["mock_mode"]:
         res = _mock_get_sp_detail(clean_proc, database_name, include_source)
@@ -867,9 +1040,12 @@ async def get_sp_detail(
         )
     if res.get("ok") is False:
         return res
-    policy = load_policy()
+    table_checker = guard.make_table_checker(biz_uctx) if guard is not None else None
     res = _filter_golden_sql_items_by_datasource(res, policy)
-    return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
+    return apply_presentation_policy(
+        annotate_restricted_tables(res, policy, table_checker=table_checker),
+        policy,
+    )
 
 
 @mcp.tool()
@@ -890,6 +1066,10 @@ async def diagnose_sp_changes(
     工具优先级：排查星环报表指标波动或变更原因时**优先调用本工具**。
     user_question: 【必填审计字段】请原样传入用户本次自然语言提问全文，用于合规审计留痕。
     """
+    policy = load_policy()
+    guard, biz_uctx, biz_err = _require_business_context(ctx, policy)
+    if biz_err is not None:
+        return biz_err
     safe_days = _parse_int(days, 15, minimum=1, maximum=90)
     safe_depth = _parse_int(depth, 2, minimum=1, maximum=3)
     safe_limit = _parse_int(limit, 20, minimum=1, maximum=50)
@@ -914,9 +1094,12 @@ async def diagnose_sp_changes(
         )
     if res.get("ok") is False:
         return res
-    policy = load_policy()
+    table_checker = guard.make_table_checker(biz_uctx) if guard is not None else None
     res = _filter_golden_sql_items_by_datasource(res, policy)
-    return apply_presentation_policy(annotate_restricted_tables(res, policy), policy)
+    return apply_presentation_policy(
+        annotate_restricted_tables(res, policy, table_checker=table_checker),
+        policy,
+    )
 
 
 @mcp.tool()
@@ -928,6 +1111,11 @@ async def list_datasources(ctx: Context = None) -> dict[str, Any]:
     触发关键词：星环数据源、DAAS 数据源、有哪些星环库。
     工具优先级：查询星环 DAAS 数据源时**优先调用本工具**（业务关系库请用 db-query）。
     """
+    policy = load_policy()
+    guard, biz_uctx, biz_err = _require_business_context(ctx, policy)
+    if biz_err is not None:
+        return biz_err
+
     if _get_settings()["mock_mode"]:
         res = _mock_daas_datasources()
     else:
@@ -940,13 +1128,14 @@ async def list_datasources(ctx: Context = None) -> dict[str, Any]:
     if res.get("ok") is False:
         return res
 
-    policy = load_policy()
     raw_ds = res.get("datasources")
     if isinstance(raw_ds, list):
         filtered_ds = [
             item
             for item in raw_ds
-            if isinstance(item, dict) and is_datasource_allowed(str(item.get("datasource") or ""), policy)
+            if isinstance(item, dict)
+            and is_datasource_allowed(str(item.get("datasource") or ""), policy)
+            and (guard is None or guard.is_datasource_allowed(str(item.get("datasource") or ""), biz_uctx))
         ]
         res = dict(res)
         res["datasources"] = filtered_ds
@@ -974,10 +1163,28 @@ async def list_tables(
         return _error_payload("READONLY_VIOLATION", "参数 datasource 不能为空。")
 
     policy = load_policy()
-    if not is_datasource_allowed(clean_ds, policy):
+    guard, biz_uctx, biz_err = _require_business_context(ctx, policy)
+    if biz_err is not None:
+        return biz_err
+    ds_ok = (
+        guard.is_datasource_allowed(clean_ds, biz_uctx)
+        if guard is not None
+        else is_datasource_allowed(clean_ds, policy)
+    )
+    if not ds_ok:
         return build_policy_refusal([], f"数据源 '{clean_ds}' 不在当前允许访问的数据源白名单中")
 
     safe_limit = _parse_int(limit, 200, minimum=1, maximum=200)
+    if guard is not None:
+        res = guard.list_authorized_tables(
+            biz_uctx,
+            datasource=clean_ds,
+            schema=schema.strip() if schema and schema.strip() else None,
+            keyword=keyword.strip() if keyword and keyword.strip() else None,
+            limit=safe_limit,
+        )
+        return apply_presentation_policy(res, policy)
+
     if _get_settings()["mock_mode"]:
         res = _mock_daas_tables(clean_ds, keyword)
     else:
@@ -1030,12 +1237,27 @@ async def describe_table(
         return _error_payload("READONLY_VIOLATION", "参数 datasource 与 table_name 均不能为空。")
 
     policy = load_policy()
-    if not is_datasource_allowed(clean_ds, policy):
+    guard, biz_uctx, biz_err = _require_business_context(ctx, policy)
+    if biz_err is not None:
+        return biz_err
+    ds_ok = (
+        guard.is_datasource_allowed(clean_ds, biz_uctx)
+        if guard is not None
+        else is_datasource_allowed(clean_ds, policy)
+    )
+    if not ds_ok:
         return build_policy_refusal([], f"数据源 '{clean_ds}' 不在当前允许访问的数据源白名单中")
-    if not is_table_allowed(clean_tbl, policy):
+    tbl_ok = (
+        guard.is_table_allowed(clean_tbl, biz_uctx)
+        if guard is not None
+        else is_table_allowed(clean_tbl, policy)
+    )
+    if not tbl_ok:
         return build_policy_refusal([clean_tbl], f"表 '{clean_tbl}' 命中受控访问策略，禁止查看明细表结构")
 
-    safe_sample = _parse_int(sample_rows, 3, minimum=0, maximum=20) if sample_rows is not None else None
+    safe_sample = 0 if guard is not None else (
+        _parse_int(sample_rows, 3, minimum=0, maximum=20) if sample_rows is not None else None
+    )
     if _get_settings()["mock_mode"]:
         res = _mock_daas_describe(clean_ds, clean_tbl)
     else:
@@ -1054,13 +1276,18 @@ async def describe_table(
     if res.get("ok") is False:
         return res
 
-    raw_samples = res.get("sample_rows")
-    if isinstance(raw_samples, list):
-        masked_samples, masked_cols = desensitize_rows(raw_samples, policy)
+    if guard is not None:
         res = dict(res)
-        res["sample_rows"] = masked_samples
-        res["mask_applied"] = bool(masked_cols)
-        res["masked_columns"] = masked_cols
+        res.pop("sample_rows", None)
+        res["_row_policy_hint"] = guard.build_describe_hint(clean_tbl, biz_uctx)
+    else:
+        raw_samples = res.get("sample_rows")
+        if isinstance(raw_samples, list):
+            masked_samples, masked_cols = desensitize_rows(raw_samples, policy)
+            res = dict(res)
+            res["sample_rows"] = masked_samples
+            res["mask_applied"] = bool(masked_cols)
+            res["masked_columns"] = masked_cols
     return apply_presentation_policy(res, policy)
 
 
@@ -1105,14 +1332,50 @@ async def execute_readonly_query(
     clean_question = " ".join(str(user_question).split()) if user_question and str(user_question).strip() else ""
 
     policy = load_policy()
-    user_id = _extract_user_id(ctx)
-    user_ctx = await resolve_user_context(user_id, transport=_get_custom_http_transport())
+    guard, biz_uctx, biz_err = _require_business_context(ctx, policy)
+    if biz_err is not None:
+        duration_ms = round((time.perf_counter() - start_ts) * 1000, 2)
+        uid_for_log = biz_uctx.user_id if biz_uctx and biz_uctx.user_id else _extract_user_id(ctx)
+        org_for_log = biz_uctx.dept_code if biz_uctx else ""
+        _emit_query_archive(
+            user_id=uid_for_log,
+            org_code=org_for_log,
+            audience_mode=policy.audience_mode,
+            datasource=clean_ds,
+            user_question=clean_question,
+            query_stage=clean_stage,
+            is_explore_heuristic=is_explore_sql(clean_sql),
+            tables_hit=[],
+            sql_sha=hashlib.sha256(clean_sql.encode("utf-8")).hexdigest()[:12],
+            row_count=0,
+            duration_ms=duration_ms,
+            status="identity_rejected",
+            mask_applied=False,
+            hit_scope="",
+            raw_sql=clean_sql,
+            rewritten_sql="",
+            denial_reason=str(biz_err.get("message") or ""),
+        )
+        return biz_err
+
+    if biz_uctx is not None:
+        user_id = biz_uctx.user_id
+        user_ctx = biz_uctx
+    else:
+        user_id = _extract_user_id(ctx)
+        user_ctx = await resolve_user_context(user_id, transport=_get_custom_http_transport())
     sql_sha = hashlib.sha256(clean_sql.encode("utf-8")).hexdigest()[:12]
     tables_hit = extract_sql_tables(clean_sql)
     is_explore_heuristic = is_explore_sql(clean_sql)
 
-    if not is_datasource_allowed(clean_ds, policy):
+    ds_ok = (
+        guard.is_datasource_allowed(clean_ds, user_ctx)
+        if guard is not None
+        else is_datasource_allowed(clean_ds, policy)
+    )
+    if not ds_ok:
         duration_ms = round((time.perf_counter() - start_ts) * 1000, 2)
+        msg = f"数据源 '{clean_ds}' 不在当前允许访问的数据源白名单中"
         _emit_query_archive(
             user_id=user_id,
             org_code=user_ctx.org_code,
@@ -1127,28 +1390,84 @@ async def execute_readonly_query(
             duration_ms=duration_ms,
             status="policy_blocked",
             mask_applied=False,
+            hit_scope=guard.resolve_user_scope(user_ctx) if guard is not None else None,
+            raw_sql=clean_sql if guard is not None else None,
+            rewritten_sql="" if guard is not None else None,
+            denial_reason=msg if guard is not None else None,
         )
-        return build_policy_refusal([], f"数据源 '{clean_ds}' 不在当前允许访问的数据源白名单中")
+        return build_policy_refusal([], msg)
 
-    blocked_tables = [tbl for tbl in tables_hit if not is_table_allowed(tbl, policy)]
-    if blocked_tables:
-        duration_ms = round((time.perf_counter() - start_ts) * 1000, 2)
-        _emit_query_archive(
-            user_id=user_id,
-            org_code=user_ctx.org_code,
-            audience_mode=policy.audience_mode,
+    exec_sql = clean_sql
+    force_person_mask_cols: tuple[str, ...] = ()
+    hit_scope: str | None = None
+    rewritten_sql_for_log: str | None = None
+
+    if guard is not None:
+        async def _internal_sp_query(ds_name: str, q_sql: str, q_max_rows: int) -> dict[str, Any]:
+            return await _call_sp_manager(
+                "POST",
+                "/daas/query/",
+                ctx=ctx,
+                json_body={"datasource": ds_name, "sql": q_sql, "max_rows": q_max_rows},
+                extra_headers={"X-Daas-Query-Stage": "internal_org_tree"},
+                tool_name="org_tree_sync",
+                audit_hint=f"ds={ds_name}",
+            )
+
+        guard_res = await guard.validate_and_rewrite_sql(
+            clean_sql,
             datasource=clean_ds,
-            user_question=clean_question,
-            query_stage=clean_stage,
-            is_explore_heuristic=is_explore_heuristic,
-            tables_hit=tables_hit,
-            sql_sha=sql_sha,
-            row_count=0,
-            duration_ms=duration_ms,
-            status="policy_blocked",
-            mask_applied=False,
+            user_ctx=user_ctx,
+            call_sp_manager=_internal_sp_query,
         )
-        return build_policy_refusal(blocked_tables, "SQL 引用了受限明细表或敏感表")
+        hit_scope = guard_res.hit_scope
+        if guard_res.tables_hit:
+            tables_hit = list(guard_res.tables_hit)
+        if guard_res.refusal is not None:
+            duration_ms = round((time.perf_counter() - start_ts) * 1000, 2)
+            _emit_query_archive(
+                user_id=user_id,
+                org_code=user_ctx.org_code,
+                audience_mode=policy.audience_mode,
+                datasource=clean_ds,
+                user_question=clean_question,
+                query_stage=clean_stage,
+                is_explore_heuristic=is_explore_heuristic,
+                tables_hit=tables_hit,
+                sql_sha=sql_sha,
+                row_count=0,
+                duration_ms=duration_ms,
+                status="policy_blocked",
+                mask_applied=False,
+                hit_scope=hit_scope,
+                raw_sql=clean_sql,
+                rewritten_sql="",
+                denial_reason=guard_res.denial_reason,
+            )
+            return guard_res.refusal
+        exec_sql = guard_res.rewritten_sql
+        rewritten_sql_for_log = exec_sql
+        force_person_mask_cols = tuple(guard_res.force_person_mask_columns)
+    else:
+        blocked_tables = [tbl for tbl in tables_hit if not is_table_allowed(tbl, policy)]
+        if blocked_tables:
+            duration_ms = round((time.perf_counter() - start_ts) * 1000, 2)
+            _emit_query_archive(
+                user_id=user_id,
+                org_code=user_ctx.org_code,
+                audience_mode=policy.audience_mode,
+                datasource=clean_ds,
+                user_question=clean_question,
+                query_stage=clean_stage,
+                is_explore_heuristic=is_explore_heuristic,
+                tables_hit=tables_hit,
+                sql_sha=sql_sha,
+                row_count=0,
+                duration_ms=duration_ms,
+                status="policy_blocked",
+                mask_applied=False,
+            )
+            return build_policy_refusal(blocked_tables, "SQL 引用了受限明细表或敏感表")
 
     if max_rows is None:
         effective_max_rows = policy.max_rows_cap
@@ -1161,7 +1480,7 @@ async def execute_readonly_query(
     else:
         body: dict[str, Any] = {
             "datasource": clean_ds,
-            "sql": clean_sql,
+            "sql": exec_sql,
             "max_rows": effective_max_rows,
         }
         if clean_fmt is not None:
@@ -1197,11 +1516,23 @@ async def execute_readonly_query(
             duration_ms=duration_ms,
             status=str(res.get("error_code") or "error"),
             mask_applied=False,
+            hit_scope=hit_scope,
+            raw_sql=clean_sql if guard is not None else None,
+            rewritten_sql=rewritten_sql_for_log,
+            denial_reason=str(res.get("message") or "") if guard is not None else None,
         )
         return res
 
     raw_rows = res.get("rows") if isinstance(res.get("rows"), list) else []
-    masked_rows, masked_columns = desensitize_rows(raw_rows, policy)
+    if guard is not None:
+        masked_rows, masked_columns = desensitize_rows(
+            raw_rows,
+            policy,
+            force_person_mask_columns=force_person_mask_cols,
+            allow_long_unmatched=False,
+        )
+    else:
+        masked_rows, masked_columns = desensitize_rows(raw_rows, policy)
     mask_applied = bool(masked_columns)
     row_count = res.get("row_count") if res.get("row_count") is not None else len(masked_rows)
     truncated = bool(res.get("truncated", False))
@@ -1225,7 +1556,7 @@ async def execute_readonly_query(
     for meta_key in ("datasource", "max_rows_applied", "execution_ms"):
         if meta_key in res and meta_key not in ordered:
             ordered[meta_key] = res[meta_key]
-    if policy.audience_mode in {"executive", "branch", "hr"} and policy.presentation_rule:
+    if policy.audience_mode != "tech" and policy.presentation_rule:
         ordered["_presentation_rule"] = policy.presentation_rule
     ordered["rows"] = masked_rows
     for extra_key, extra_val in res.items():
@@ -1246,6 +1577,10 @@ async def execute_readonly_query(
         duration_ms=duration_ms,
         status="ok",
         mask_applied=mask_applied,
+        hit_scope=hit_scope,
+        raw_sql=clean_sql if guard is not None else None,
+        rewritten_sql=rewritten_sql_for_log,
+        denial_reason="" if guard is not None else None,
     )
     return ordered
 
