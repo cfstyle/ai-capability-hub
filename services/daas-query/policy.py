@@ -109,8 +109,8 @@ _CHINESE_MINORITY_NAME_RE = re.compile(r"[\u4e00-\u9fff]{1,8}(?:·[\u4e00-\u9fff
 _ID_CARD_RE = re.compile(
     r"(?<!\d)([1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?!\d)"
 )
-_BANK_CARD_RE = re.compile(r"(?<!\d)(\d{16,19})(?!\d)")
-_MOBILE_RE = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
+_BANK_CARD_RE = re.compile(r"(?<![\d.-])(\d{16,19})(?![\d.])")
+_MOBILE_RE = re.compile(r"(?<![\d.-])(1[3-9]\d{9})(?![\d.])")
 
 _SQL_TOKEN_RE = re.compile(
     r"--[^\r\n]*"
@@ -703,6 +703,9 @@ def annotate_restricted_tables(
     return result
 
 
+_WORD_BOUNDARY_SENSITIVE_COLS = frozenset({"tel", "id_no", "acct_no", "card_no", "cert_no"})
+
+
 def _is_sensitive_column_name(col_name: str, policy: DaasPolicy) -> bool:
     col_lower = (col_name or "").strip().lower()
     if not col_lower:
@@ -710,6 +713,9 @@ def _is_sensitive_column_name(col_name: str, policy: DaasPolicy) -> bool:
     for kw in policy.effective_mask_columns:
         if kw == "tel":
             if re.search(r"(?:^|_)tel(?:ephone)?(?:_|$)", col_lower):
+                return True
+        elif kw in _WORD_BOUNDARY_SENSITIVE_COLS:
+            if re.search(rf"(?:^|_){re.escape(kw)}(?:_|$)", col_lower):
                 return True
         elif kw in col_lower:
             return True
@@ -886,7 +892,7 @@ def desensitize_rows(
                     if col_str not in masked_cols_seen:
                         masked_cols_seen.add(col_str)
                         masked_cols.append(col_str)
-            elif isinstance(val, str) and val:
+            elif isinstance(val, str) and val and not re.fullmatch(r"-?\d+\.\d+", val.strip()):
                 new_val, changed = _mask_content_patterns(val)
                 if changed:
                     new_row[col] = new_val

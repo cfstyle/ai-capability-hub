@@ -576,3 +576,65 @@ def test_dynamic_audience_mode_discovery_and_path_traversal_guard(
     p_fallback = policy.load_policy(rules_dir=tmp_path)
     assert p_fallback.audience_mode == "tech"
     assert p_fallback.max_rows_cap == 300
+
+
+def test_decimal_amounts_not_masked_as_mobile_or_bank_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "tech")
+    p = policy.load_policy()
+    rows = [
+        {
+            "bal": "16500000000.00",
+            "neg_bal": "-16500000000.00",
+            "big_bal": "1234567890123456.78",
+            "note": "全行贷款余额16500000000.00元，环比减少-13812345678.50元",
+            "contact": "13812345678",
+        }
+    ]
+    masked, cols = policy.desensitize_rows(rows, p)
+    assert masked[0]["bal"] == "16500000000.00"
+    assert masked[0]["neg_bal"] == "-16500000000.00"
+    assert masked[0]["big_bal"] == "1234567890123456.78"
+    assert masked[0]["note"] == "全行贷款余额16500000000.00元，环比减少-13812345678.50元"
+    assert masked[0]["contact"] == "138****5678"
+    assert cols == ["contact"]
+
+
+def test_word_boundary_sensitive_column_matching(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAAS_AUDIENCE_MODE", "tech")
+    p = policy.load_policy()
+    rows = [
+        {
+            "pid_not_null": 42,
+            "paid_now": 100.5,
+            "valid_not_empty": "yes",
+            "hotel_cnt": 12,
+            "id_no": "32068219900101123X",
+            "cust_id_no": "320682199001011234",
+            "id_no_mask": "abc",
+            "cust_acct_no": "6222021001123456789",
+            "card_no_val": "1234567890123456",
+            "cert_no": "A12345678",
+            "cust_telephone": "13812345678",
+        }
+    ]
+    masked, cols = policy.desensitize_rows(rows, p)
+    assert masked[0]["pid_not_null"] == 42
+    assert masked[0]["paid_now"] == 100.5
+    assert masked[0]["valid_not_empty"] == "yes"
+    assert masked[0]["hotel_cnt"] == 12
+    assert masked[0]["id_no"] != "32068219900101123X"
+    assert masked[0]["cust_id_no"] != "320682199001011234"
+    assert masked[0]["id_no_mask"] != "abc"
+    assert masked[0]["cust_acct_no"] != "6222021001123456789"
+    assert masked[0]["card_no_val"] != "1234567890123456"
+    assert masked[0]["cert_no"] != "A12345678"
+    assert masked[0]["cust_telephone"] != "13812345678"
+    assert set(cols) == {
+        "id_no",
+        "cust_id_no",
+        "id_no_mask",
+        "cust_acct_no",
+        "card_no_val",
+        "cert_no",
+        "cust_telephone",
+    }

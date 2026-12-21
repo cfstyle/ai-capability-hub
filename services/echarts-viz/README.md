@@ -20,4 +20,4 @@
 - `theme`: 配色主题
 - `summary`: 数据行数、汇总统计或分箱明细
 - `echarts_option`: 严格无 JS 函数、可直接传入 `echarts.setOption(...)` 的纯 JSON 对象
-- `markdown_block`: 可选 ```` ```echarts ```` 围栏块。工具卡片直接消费 `echarts_option`，默认不附带副本。需要正文围栏时设置 `ECHARTS_INCLUDE_MARKDOWN_BLOCK=true`。
+- `markdown_block`: 固定附带 ```` ```echarts ```` 围栏块，与 `echarts_option` 内容完全一致，便于最终回复正文原样输出渲染。

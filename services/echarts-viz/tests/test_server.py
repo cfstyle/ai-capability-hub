@@ -10,8 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 
 
-def test_bar_from_markdown_table(monkeypatch) -> None:
-    monkeypatch.setattr(server, "INCLUDE_MARKDOWN_BLOCK", False)
+def test_bar_from_markdown_table() -> None:
     md = """
     | 支行 | 存款(亿元) | 贷款(亿元) |
     | --- | --- | --- |
@@ -34,13 +33,17 @@ def test_bar_from_markdown_table(monkeypatch) -> None:
     assert opt["xAxis"]["data"] == ["如城支行", "东陈支行", "丁堰支行"]
     assert len(opt["series"]) == 2
     assert opt["series"][0]["data"] == [128.5, 84.3, 63.1]
-    assert "markdown_block" not in res
+    assert "markdown_block" in res
+    header, *lines, footer = res["markdown_block"].splitlines()
+    assert header == "```echarts" and footer == "```"
+    assert json.loads("\n".join(lines)) == opt
+    assert "严禁改写为 ```json" in res["render_hint"]
+    assert not hasattr(server, "INCLUDE_MARKDOWN_BLOCK")
     # 确认 100% 纯 JSON 无 NaN
     json.dumps(opt, allow_nan=False)
 
 
-def test_markdown_fallback_can_be_enabled(monkeypatch) -> None:
-    monkeypatch.setattr(server, "INCLUDE_MARKDOWN_BLOCK", True)
+def test_markdown_block_always_included() -> None:
     result = asyncio.run(server.build_histogram(title="样本分布", values=[1, 2, 3]))
     header, *lines, footer = result["markdown_block"].splitlines()
     assert header == "```echarts" and footer == "```"

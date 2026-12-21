@@ -551,7 +551,7 @@ class BizSqlGuard:
                     if isinstance(subnode, exp.Column) and _is_col_tainted(subnode):
                         return None, self._deny(
                             hit_scope,
-                            f"禁止在条件、分组或排序子句中引用受保护的明文姓名列 '{subnode.name}'，防止侧信道推断。",
+                            f"禁止在条件、分组或排序子句中引用受保护的敏感列 '{subnode.name}'，防止侧信道推断。",
                             retryable=True,
                         )
             for join in node.args.get("joins") or []:
@@ -560,7 +560,7 @@ class BizSqlGuard:
                         if isinstance(subnode, exp.Column) and _is_col_tainted(subnode):
                             return None, self._deny(
                                 hit_scope,
-                                f"禁止在 JOIN ON 条件中引用受保护的明文姓名列 '{subnode.name}'。",
+                                f"禁止在 JOIN ON 条件中引用受保护的敏感列 '{subnode.name}'。",
                                 retryable=True,
                             )
 
@@ -580,7 +580,7 @@ class BizSqlGuard:
                     if isinstance(subnode, exp.Column) and _is_col_tainted(subnode):
                         return None, self._deny(
                             hit_scope,
-                            f"受保护的明文姓名列 '{subnode.name}' 仅支持直接查询或 AS 别名，禁止使用函数、类型转换、拼接或聚合包裹。",
+                            f"受保护的敏感列 '{subnode.name}' 仅支持直接查询或 AS 别名，禁止使用函数、类型转换、拼接或聚合包裹。",
                             retryable=True,
                         )
                 out_name = ""
@@ -602,7 +602,7 @@ class BizSqlGuard:
                             if not sub_tbl and sub_col in tainted_aliases:
                                 return None, self._deny(
                                     hit_scope,
-                                    f"禁止在分组、过滤或排序子句中通过别名 '{subnode.name}' 引用受保护的明文姓名列，防止侧信道推断。",
+                                    f"禁止在分组、过滤或排序子句中通过别名 '{subnode.name}' 引用受保护的敏感列，防止侧信道推断。",
                                     retryable=True,
                                 )
 
@@ -614,7 +614,7 @@ class BizSqlGuard:
                     if 0 <= idx < len(out_cols) and out_cols[idx][1]:
                         return None, self._deny(
                             hit_scope,
-                            "禁止按受保护的明文姓名列位置序号排序。",
+                            "禁止按受保护的敏感列位置序号排序。",
                             retryable=True,
                         )
 
@@ -625,7 +625,7 @@ class BizSqlGuard:
                     if 0 <= idx < len(out_cols) and out_cols[idx][1]:
                         return None, self._deny(
                             hit_scope,
-                            "禁止按受保护的明文姓名列位置序号分组。",
+                            "禁止按受保护的敏感列位置序号分组。",
                             retryable=True,
                         )
 

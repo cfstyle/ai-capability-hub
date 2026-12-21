@@ -2,7 +2,7 @@
   "manifest_version": "1.0.0",
   "service_id": "echarts-viz",
   "name": "ECharts 数据可视化",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "将表格或结构化业务数据确定性地编译为纯 JSON 标准 ECharts 图表配置，支持柱状图、条形图、堆叠图、折线图、面积图、饼图、环形图、散点图、雷达图、双轴组合图与自动分箱直方图，配合 DSH 前端渲染插件（@rgone/echarts-renderer）实现对话内直接交互展示。",
   "author": "信息科技部",
   "entrypoint": "server.py",
@@ -48,16 +48,6 @@
       "default": "10",
       "placeholder": "10",
       "description": "饼图/环形图超出该切片数时自动将尾部合并为「其他」"
-    },
-    {
-      "key": "ECHARTS_INCLUDE_MARKDOWN_BLOCK",
-      "label": "附带 Markdown 围栏块",
-      "type": "boolean",
-      "required": false,
-      "secret": false,
-      "default": "true",
-      "placeholder": "true / false",
-      "description": "返回体中同时提供 ```echarts 代码块，便于兼容围栏渲染或排查配置"
     }
   ],
   "tools": [

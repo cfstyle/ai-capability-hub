@@ -19,18 +19,11 @@ from starlette.responses import JSONResponse
 # 基础运行配置（由 Hub PluginManager 环境变量注入或使用默认值）
 # =============================================================================
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "echarts-viz")
-SERVICE_VERSION = "1.0.2"
+SERVICE_VERSION = "1.0.3"
 ARTIFACT_PROTOCOL = "rgone.echarts.v1"
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8091"))
 BEIJING_TZ = timezone(timedelta(hours=8))
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _env_int(name: str, default: int, min_val: int = 1, max_val: int = 10000) -> int:
@@ -47,7 +40,6 @@ def _env_int(name: str, default: int, min_val: int = 1, max_val: int = 10000) ->
 DEFAULT_THEME = os.getenv("ECHARTS_DEFAULT_THEME", "bank_blue").strip() or "bank_blue"
 MAX_ROWS = _env_int("ECHARTS_MAX_ROWS", 500, min_val=10, max_val=5000)
 MAX_PIE_SLICES = _env_int("ECHARTS_MAX_PIE_SLICES", 10, min_val=3, max_val=30)
-INCLUDE_MARKDOWN_BLOCK = _env_bool("ECHARTS_INCLUDE_MARKDOWN_BLOCK", True)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -422,15 +414,14 @@ def _wrap_response(
         "summary": summary,
         "echarts_option": json.loads(option_json),
         "render_hint": (
-            "标准 ECharts 纯 JSON 配置已生成。若客户端已安装 @rgone/echarts-renderer 插件，"
-            "工具卡片会自动渲染可交互图表；如需在正文中内嵌图表，请原样输出 markdown_block 中的 ```echarts 代码块，"
-            "严禁将其语言标记改写为 ```json 或擅自删改结构。"
+            "标准 ECharts 纯 JSON 配置已生成。注意：工具卡片默认折叠在思考步骤中，用户无法直接看到；"
+            "你必须在最终回复正文中原样完整输出 markdown_block 中的 ```echarts 代码块，"
+            "严禁改写为 ```json，严禁输出“见上方图表”等文字占位符。"
         ),
     }
     if warnings:
         res["warnings"] = warnings
-    if INCLUDE_MARKDOWN_BLOCK:
-        res["markdown_block"] = f"```echarts\n{option_json}\n```"
+    res["markdown_block"] = f"```echarts\n{option_json}\n```"
     return res
 
 
