@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 import time
@@ -1462,6 +1463,55 @@ async def list_admin_permission_requests(
     )
 
 
+def _extract_trusted_client_ip(request: Request) -> str:
+    """仅当直连来源命中 TRUSTED_PROXY_IPS 时采信反代转发头，防止伪造 X-Forwarded-For。"""
+    peer_host = (request.client.host if request.client and request.client.host else "").strip()
+    if not peer_host:
+        return ""
+    raw_trusted = os.getenv("TRUSTED_PROXY_IPS", "127.0.0.1,::1,172.16.0.0/12")
+    nets = []
+    for item in raw_trusted.split(","):
+        s = item.strip()
+        if not s:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(s, strict=False))
+        except ValueError:
+            continue
+
+    def _is_trusted(ip_str: str) -> bool:
+        if not ip_str or ip_str.lower() == "testclient":
+            return False
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        return any(ip_obj in net for net in nets)
+
+    if not _is_trusted(peer_host):
+        return peer_host
+
+    real_ip = (request.headers.get("X-Real-IP") or "").strip()
+    if real_ip:
+        try:
+            ipaddress.ip_address(real_ip)
+            return real_ip
+        except ValueError:
+            pass
+
+    forwarded = (request.headers.get("X-Forwarded-For") or "").strip()
+    if forwarded:
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        for part in reversed(parts):
+            try:
+                ipaddress.ip_address(part)
+            except ValueError:
+                continue
+            if not _is_trusted(part):
+                return part
+    return peer_host
+
+
 @api_router.post(
     "/admin/permission-requests/{request_id}/review",
     response_model=PermissionRequest,
@@ -1475,14 +1525,19 @@ async def review_admin_permission_request(
 ) -> PermissionRequest:
     """审批权限申请（同意或驳回）；同意时自动将对应工具赋予该用户并在 Gateway 动态生效"""
     store = get_store(request)
-    body.reviewer = body.reviewer or _admin
+    # 强制使用服务端鉴权身份，禁止请求体自报 reviewer 覆盖真实审批人
+    body.reviewer = _admin
     try:
         updated = await store.review_permission_request(request_id, body)
     except ValueError as ve:
         raise HTTPException(status_code=409, detail=str(ve))
     if not updated:
         raise HTTPException(status_code=404, detail="Permission request not found")
-    dispatch_permission_notify("permission_reviewed", updated)
+    dispatch_permission_notify(
+        "permission_reviewed",
+        updated,
+        reviewer_ip=_extract_trusted_client_ip(request),
+    )
     return updated
 
 

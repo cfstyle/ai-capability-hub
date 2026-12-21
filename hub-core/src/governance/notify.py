@@ -23,10 +23,14 @@ def _format_utc_z(dt: Optional[datetime]) -> str:
     return target.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_permission_webhook_payload(event: str, req: PermissionRequest) -> Dict[str, Any]:
+def build_permission_webhook_payload(
+    event: str,
+    req: PermissionRequest,
+    reviewer_ip: str = "",
+) -> Dict[str, Any]:
     tool_id = ",".join(req.tool_ids) if req.tool_ids else ""
     tool_name = ",".join(req.tool_names) if req.tool_names else tool_id
-    return {
+    payload: Dict[str, Any] = {
         "event": event,
         "request_id": req.id,
         "user_id": req.user_id,
@@ -39,6 +43,9 @@ def build_permission_webhook_payload(event: str, req: PermissionRequest) -> Dict
         "review_comment": req.comment or "",
         "created_at": _format_utc_z(req.created_at),
     }
+    if reviewer_ip:
+        payload["reviewer_ip"] = reviewer_ip
+    return payload
 
 
 async def _post_webhook(url: str, api_key: str, payload: Dict[str, Any]) -> None:
@@ -66,7 +73,11 @@ async def _post_webhook(url: str, api_key: str, payload: Dict[str, Any]) -> None
         )
 
 
-def dispatch_permission_notify(event: str, req: PermissionRequest) -> Optional[asyncio.Task[Any]]:
+def dispatch_permission_notify(
+    event: str,
+    req: PermissionRequest,
+    reviewer_ip: str = "",
+) -> Optional[asyncio.Task[Any]]:
     """非阻塞触发权限通知回调；未配置 RGONE_NOTIFY_WEBHOOK_URL 时静默跳过。"""
     cfg = load_config()
     webhook_url = (os.getenv("RGONE_NOTIFY_WEBHOOK_URL") or cfg.rgone_notify_webhook_url or "").strip()
@@ -81,7 +92,7 @@ def dispatch_permission_notify(event: str, req: PermissionRequest) -> Optional[a
         or cfg.admin_api_key
         or ""
     ).strip()
-    payload = build_permission_webhook_payload(event, req)
+    payload = build_permission_webhook_payload(event, req, reviewer_ip=reviewer_ip)
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

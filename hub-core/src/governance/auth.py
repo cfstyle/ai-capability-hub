@@ -255,7 +255,16 @@ def verify_token(token: str) -> TokenPayload:
             elif role == "admin":
                 if not auth_cfg["trust_rgone_admin"]:
                     raise ValueError("RgOne admin JWT mapping is disabled")
-                scopes = ADMIN_SCOPES.copy()
+                admin_role = str(payload.get("admin_role") or "").strip().lower()
+                hub_admin_claim = payload.get("hub_admin")
+                raw_scopes = payload.get("scopes")
+                is_auditor = admin_role == "auditor"
+                scope_denied = isinstance(raw_scopes, list) and "hub:admin" not in raw_scopes
+                if is_auditor or hub_admin_claim is False or scope_denied:
+                    # 严格隔离只读 auditor：不授予 hub:admin，避免跨服务调用管理端写接口
+                    scopes = []
+                else:
+                    scopes = ADMIN_SCOPES.copy()
                 client_id = str(payload.get("client_id") or "rgone-admin")
             else:
                 raise ValueError(f"Unsupported RgOne role: {role or 'empty'}")

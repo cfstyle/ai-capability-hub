@@ -628,3 +628,111 @@ def test_rgone_portal_article_submit_secret_validation(monkeypatch):
     assert ok_res["id"] == 42
     assert ok_res["review_status"] == "pending"
 
+
+def test_review_forces_authenticated_reviewer_and_blocks_auditor(integrated_client, monkeypatch):
+    """审批接口强制使用鉴权身份覆盖 body.reviewer，透传可信 reviewer_ip，并严格拦截 auditor。"""
+    from src.api import router as router_mod
+    from src.registry.models import PermissionRequestCreate
+
+    client, store, rgone_secret, _mcp_secret, _internal_secret = integrated_client
+
+    async def _seed_request():
+        await store.register_service(
+            ServiceRegistration(
+                service_id="audit_svc",
+                name="审计测试服务",
+                endpoint_url="http://127.0.0.1:9999/mcp",
+            )
+        )
+        await store.save_tools(
+            "audit_svc",
+            [
+                RegisteredTool(
+                    service_id="audit_svc",
+                    name="tool_x",
+                    description="需要审批的工具",
+                    risk_level=ToolRiskLevel.L2,
+                )
+            ],
+        )
+        return await store.create_permission_request(
+            PermissionRequestCreate(
+                user_id="06701099",
+                user_name="测试员工",
+                service_id="audit_svc",
+                tool_ids=["audit_svc:tool_x"],
+                reason="业务需要",
+            )
+        )
+
+    created = asyncio.run(_seed_request())
+
+    now = datetime.now(timezone.utc)
+    auditor_jwt = jwt.encode(
+        {
+            "sub": "06700888",
+            "role": "admin",
+            "admin_role": "auditor",
+            "hub_admin": False,
+            "scopes": [],
+            "iss": "rgone",
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(hours=1)).timestamp()),
+        },
+        rgone_secret,
+        algorithm="HS256",
+    )
+    operator_jwt = jwt.encode(
+        {
+            "sub": "06700956",
+            "role": "admin",
+            "admin_role": "operator",
+            "hub_admin": True,
+            "scopes": ["hub:admin"],
+            "iss": "rgone",
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(hours=1)).timestamp()),
+        },
+        rgone_secret,
+        algorithm="HS256",
+    )
+
+    # 1. auditor 绝不能访问管理接口或执行审批
+    assert client.get("/api/v1/dashboard/summary", headers={"Authorization": f"Bearer {auditor_jwt}"}).status_code == 403
+    assert (
+        client.post(
+            f"/api/v1/admin/permission-requests/{created.id}/review",
+            json={"status": "approved", "reviewer": "fake", "comment": "越权"},
+            headers={"Authorization": f"Bearer {auditor_jwt}"},
+        ).status_code
+        == 403
+    )
+
+    # 2. operator 审批：即使伪造 body.reviewer="fake"，落库与回调均为真实 JWT sub "06700956"
+    captured = {}
+
+    def _fake_notify(event, req, reviewer_ip=""):
+        captured["event"] = event
+        captured["reviewer"] = req.reviewed_by
+        captured["reviewer_ip"] = reviewer_ip
+        return None
+
+    monkeypatch.setattr(router_mod, "dispatch_permission_notify", _fake_notify)
+
+    resp = client.post(
+        f"/api/v1/admin/permission-requests/{created.id}/review",
+        json={"status": "approved", "reviewer": "fake_spoofed_admin", "comment": "同意"},
+        headers={
+            "Authorization": f"Bearer {operator_jwt}",
+            "X-Forwarded-For": "1.2.3.4",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["reviewed_by"] == "06700956"
+    assert captured["event"] == "permission_reviewed"
+    assert captured["reviewer"] == "06700956"
+    # TestClient peer="testclient" 非可信代理，伪造 X-Forwarded-For 必须被忽略
+    assert captured["reviewer_ip"] == "testclient"
+
+
