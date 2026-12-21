@@ -697,8 +697,8 @@ def test_review_forces_authenticated_reviewer_and_blocks_auditor(integrated_clie
         algorithm="HS256",
     )
 
-    # 1. auditor 绝不能访问管理接口或执行审批
-    assert client.get("/api/v1/dashboard/summary", headers={"Authorization": f"Bearer {auditor_jwt}"}).status_code == 403
+    # 1. auditor 可只读访问概览页，但绝不能执行审批等写接口
+    assert client.get("/api/v1/dashboard/summary", headers={"Authorization": f"Bearer {auditor_jwt}"}).status_code == 200
     assert (
         client.post(
             f"/api/v1/admin/permission-requests/{created.id}/review",

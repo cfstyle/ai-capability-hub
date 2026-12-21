@@ -273,19 +273,20 @@ def test_analytics_user_summary_and_auditor_rbac(tmp_path, monkeypatch):
         if getattr(app.state, "config", None) is not None:
             monkeypatch.setattr(app.state.config, "admin_api_key", "test-admin-key-analytics")
 
-        # 1. auditor 可只读访问 /logs、/audit-logs、/stats/usage 与两个新接口
+        # 1. auditor 可只读访问 /dashboard/summary、/logs、/audit-logs、/stats/usage 与三个聚合接口
         for path in (
+            "/api/v1/dashboard/summary",
             "/api/v1/logs",
             "/api/v1/audit-logs",
             "/api/v1/stats/usage",
             "/api/v1/stats/analytics?range=7d",
             "/api/v1/stats/users/u1/summary?range=30d",
+            "/api/v1/stats/tools/svc1/tool_a/summary?range=30d",
         ):
             r = client.get(path, headers=aud_headers)
             assert r.status_code == 200, f"{path} failed: {r.status_code} {r.text}"
 
-        # 2. auditor 仍被写接口与管理概览拒绝（403）
-        assert client.get("/api/v1/dashboard/summary", headers=aud_headers).status_code == 403
+        # 2. auditor 仍被写接口拒绝（403）
         assert (
             client.post(
                 f"/api/v1/admin/permission-requests/{perm_req.id}/review",
@@ -357,3 +358,74 @@ def test_analytics_user_summary_and_auditor_rbac(tmp_path, monkeypatch):
         assert len(u_90d["daily_trend"]) == 90
         assert u_90d["summary"]["total_calls"] == 9
         assert u_90d["summary"]["high_risk_calls"] == 5
+
+        # 7. /stats/tools/{service_id}/{tool_name}/summary
+        t_7d = client.get("/api/v1/stats/tools/svc1/tool_a/summary?range=7d", headers=aud_headers).json()
+        assert t_7d["service_id"] == "svc1"
+        assert t_7d["tool_name"] == "tool_a"
+        assert t_7d["range"] == "7d"
+        assert len(t_7d["daily_trend"]) == 7
+        assert t_7d["summary"]["total_calls"] == 7
+        assert t_7d["summary"]["success_calls"] == 3
+        assert t_7d["summary"]["failed_calls"] == 4
+        assert t_7d["summary"]["rejected_calls"] == 3
+        assert t_7d["summary"]["success_rate"] == 42.9
+        assert t_7d["summary"]["unique_users"] == 6
+        assert t_7d["summary"]["max_response_bytes"] == 200
+        assert t_7d["summary"]["avg_response_bytes"] == round((100 + 200 + 50 + 10 + 10 + 10 + 30) / 7, 1)
+        assert t_7d["summary"]["risk_level"] == "L3"
+        assert t_7d["top_users"][0]["user_id"] == "u1"
+        assert t_7d["top_users"][0]["total_calls"] == 2
+        assert len(t_7d["top_users"]) == 6
+        assert len(t_7d["error_breakdown"]) == 4
+        assert len(t_7d["recent_logs"]) == 7
+        assert set(t_7d["recent_logs"][0].keys()) == {
+            "id", "timestamp", "user_id", "client_ip",
+            "result_status", "duration_ms", "response_bytes", "user_question",
+        }
+        # 验证 recent_logs 按北京时间倒序：today_dt (10:00) 在 utc_today_01 (01:00) 之前
+        ids_order = [row["id"] for row in t_7d["recent_logs"]]
+        assert ids_order.index("a1") < ids_order.index("a2")
+
+        # 8. 普通员工仍不能访问单工具聚合接口
+        assert client.get("/api/v1/stats/tools/svc1/tool_a/summary", headers=emp_headers).status_code == 403
+
+        # 9. risk_level 快照为空时兜底读取 tools 表
+        async def _seed_fallback_tool():
+            await store.register_service(
+                ServiceRegistration(
+                    service_id="fb_svc",
+                    name="兜底服务",
+                    endpoint_url="http://127.0.0.1:9998/mcp",
+                )
+            )
+            await store.save_tools(
+                "fb_svc",
+                [
+                    RegisteredTool(
+                        id="fb_svc:fb_tool",
+                        service_id="fb_svc",
+                        name="fb_tool",
+                        description="兜底工具",
+                        risk_level=ToolRiskLevel.L2,
+                    )
+                ],
+            )
+            await store.save_invocation_log(
+                {
+                    "id": "fb-1",
+                    "user_id": "u1",
+                    "service_id": "fb_svc",
+                    "tool_name": "fb_tool",
+                    "result_status": "success",
+                    "duration_ms": 15.0,
+                    "risk_level": "",
+                    "response_bytes": 64,
+                }
+            )
+
+        asyncio.run(_seed_fallback_tool())
+        t_fb = client.get("/api/v1/stats/tools/fb_svc/fb_tool/summary?range=30d", headers=aud_headers).json()
+        assert len(t_fb["daily_trend"]) == 30
+        assert t_fb["summary"]["risk_level"] == "L2"
+        assert t_fb["summary"]["max_response_bytes"] == 64

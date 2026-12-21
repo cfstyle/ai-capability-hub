@@ -1297,7 +1297,7 @@ async def test_tool_call(
 )
 async def get_dashboard_summary(
     request: Request,
-    _admin: str = Depends(verify_admin),
+    _admin: str = Depends(verify_audit_or_admin),
 ) -> Dict[str, Any]:
     """获取管理端首页运行总览指标（与门户概览共享真实调用统计）"""
     store = get_store(request)
@@ -1515,6 +1515,26 @@ async def get_user_stats_summary(
     """按北京时间聚合指定员工的调用汇总、高风险调用次数、连续日趋势、常用工具 Top 10 与最近异常"""
     store = get_store(request)
     return await store.get_user_analytics_summary(user_id=user_id, range_key=range)
+
+
+@api_router.get(
+    "/stats/tools/{service_id}/{tool_name}/summary",
+    summary="单工具 MCP 全景聚合统计",
+)
+async def get_tool_stats_summary(
+    service_id: str,
+    tool_name: str,
+    request: Request,
+    range: Literal["7d", "30d", "90d"] = Query("30d", description="统计区间: 7d / 30d / 90d"),
+    _admin: str = Depends(verify_audit_or_admin),
+) -> Dict[str, Any]:
+    """按北京时间聚合指定工具的调用汇总、响应体大小、连续日趋势、Top 10 用户、异常分布与最近调用"""
+    store = get_store(request)
+    return await store.get_tool_analytics_summary(
+        service_id=service_id,
+        tool_name=tool_name,
+        range_key=range,
+    )
 
 
 @api_router.get(
