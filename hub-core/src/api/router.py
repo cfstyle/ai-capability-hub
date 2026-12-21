@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse
 
 from cryptography.fernet import InvalidToken
@@ -69,16 +70,14 @@ api_router = APIRouter(tags=["admin"])
 # --- 依赖注入 ---
 
 
-async def verify_admin(
+async def _verify_admin_or_scopes(
     request: Request,
-    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
-    x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
-    authorization: Optional[str] = Header(None),
+    x_api_key: Optional[str],
+    x_admin_key: Optional[str],
+    authorization: Optional[str],
+    allowed_scopes: tuple[str, ...],
 ) -> str:
-    """验证管理员身份 (ADR-009)
-
-    优先支持受信任的管理员 JWT（带 hub:admin scope 且未被吊销），同时兼容 X-API-Key / X-Admin-Key。
-    """
+    """内部共用鉴权逻辑：支持允许范围内 JWT scope 或静态 Admin API Key"""
     from src.config import settings
     from src.governance.auth import verify_token
 
@@ -100,12 +99,16 @@ async def verify_admin(
         bearer_val = authorization.split(" ", 1)[1].strip()
         try:
             payload = verify_token(bearer_val)
-            if "hub:admin" in payload.scopes:
+            if any(sc in payload.scopes for sc in allowed_scopes):
                 if store is not None and await store.is_token_revoked(payload.sub, payload.iat):
                     raise HTTPException(status_code=401, detail="Admin token has been revoked")
                 admin_identity = payload.sub
             else:
-                raise HTTPException(status_code=403, detail="Insufficient permissions: hub:admin scope required")
+                scope_label = " or ".join(allowed_scopes)
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Insufficient permissions: {scope_label} scope required",
+                )
         except HTTPException:
             raise
         except Exception:
@@ -132,6 +135,33 @@ async def verify_admin(
         raise HTTPException(status_code=403, detail="Invalid admin API key")
 
     return request.headers.get("X-Admin-User") or "admin"
+
+
+async def verify_admin(
+    request: Request,
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+    x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+    authorization: Optional[str] = Header(None),
+) -> str:
+    """验证管理员身份 (ADR-009)
+
+    优先支持受信任的管理员 JWT（带 hub:admin scope 且未被吊销），同时兼容 X-API-Key / X-Admin-Key。
+    """
+    return await _verify_admin_or_scopes(
+        request, x_api_key, x_admin_key, authorization, ("hub:admin",)
+    )
+
+
+async def verify_audit_or_admin(
+    request: Request,
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+    x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+    authorization: Optional[str] = Header(None),
+) -> str:
+    """验证审计员或管理员身份（仅用于只读审计日志与统计聚合接口）"""
+    return await _verify_admin_or_scopes(
+        request, x_api_key, x_admin_key, authorization, ("hub:admin", "hub:audit")
+    )
 
 
 async def verify_internal_secret(
@@ -1112,8 +1142,12 @@ async def test_tool_call(
             "result_status": f"rejected: tool '{tool_id}' not found",
             "duration_ms": duration_ms,
             "client_ip": get_current_client_ip(),
+            "risk_level": "",
+            "response_bytes": 0,
         })
         raise HTTPException(status_code=404, detail=f"Tool '{tool_id}' not found")
+
+    tool_risk_level = str(getattr(getattr(tool, "risk_level", ""), "value", getattr(tool, "risk_level", "")) or "").strip().upper()
 
     # 2. 检查所属服务状态
     svc = await store.get_service(tool.service_id)
@@ -1128,6 +1162,8 @@ async def test_tool_call(
             "result_status": f"rejected: service '{tool.service_id}' not found",
             "duration_ms": duration_ms,
             "client_ip": get_current_client_ip(),
+            "risk_level": tool_risk_level,
+            "response_bytes": 0,
         })
         raise HTTPException(status_code=404, detail=f"Service '{tool.service_id}' not found")
 
@@ -1142,6 +1178,8 @@ async def test_tool_call(
             "result_status": f"rejected: service '{tool.service_id}' is {svc.status.value}",
             "duration_ms": duration_ms,
             "client_ip": get_current_client_ip(),
+            "risk_level": tool_risk_level,
+            "response_bytes": 0,
         })
         raise HTTPException(
             status_code=403,
@@ -1169,6 +1207,8 @@ async def test_tool_call(
                         "result_status": f"rejected: user '{downstream_user_id}' is inactive in RgOne",
                         "duration_ms": duration_ms,
                         "client_ip": get_current_client_ip(),
+                        "risk_level": tool_risk_level,
+                        "response_bytes": 0,
                     })
                     raise HTTPException(
                         status_code=403,
@@ -1200,6 +1240,9 @@ async def test_tool_call(
             else:
                 content_list = str(res)
 
+            response_bytes = len(
+                json.dumps(content_list, ensure_ascii=False, default=str).encode("utf-8")
+            )
             is_error = getattr(res, "isError", False)
             status_str = "tool_error" if is_error else "success"
             await store.save_invocation_log({
@@ -1211,6 +1254,8 @@ async def test_tool_call(
                 "result_status": status_str,
                 "duration_ms": duration_ms,
                 "client_ip": get_current_client_ip(),
+                "risk_level": tool_risk_level,
+                "response_bytes": response_bytes,
             })
             return {
                 "tool_name": tool.name,
@@ -1231,6 +1276,8 @@ async def test_tool_call(
             "result_status": f"exception: {exc}",
             "duration_ms": duration_ms,
             "client_ip": get_current_client_ip(),
+            "risk_level": tool_risk_level,
+            "response_bytes": len(str(exc).encode("utf-8")),
         })
         return {
             "tool_name": tool.name,
@@ -1407,7 +1454,7 @@ async def list_audit_logs(
     question_keyword: Optional[str] = None,
     limit: int = 50,
     offset: int = 0,
-    _admin: str = Depends(verify_admin),
+    _admin: str = Depends(verify_audit_or_admin),
 ) -> Dict[str, Any]:
     """查询工具调用审计日志（支持分页、多维过滤、单/多工号筛选与用户原始提问模糊检索）"""
     store = get_store(request)
@@ -1433,11 +1480,41 @@ async def list_audit_logs(
 async def get_usage_stats(
     request: Request,
     days: int = Query(30, ge=0, le=3650),
-    _admin: str = Depends(verify_admin),
+    _admin: str = Depends(verify_audit_or_admin),
 ) -> Dict[str, Any]:
     """按 service_id 与 service_id:tool_name 聚合近 N 天调用次数、失败次数、成功率与平均耗时"""
     store = get_store(request)
     return await store.get_usage_stats(days=days)
+
+
+@api_router.get(
+    "/stats/analytics",
+    summary="MCP 工具全景看板聚合统计",
+)
+async def get_stats_analytics(
+    request: Request,
+    range: Literal["today", "7d", "30d"] = Query("7d", description="统计区间: today / 7d / 30d"),
+    limit: int = Query(20, ge=1, le=200, description="Top 工具与 Top 员工返回上限"),
+    _admin: str = Depends(verify_audit_or_admin),
+) -> Dict[str, Any]:
+    """按北京时间聚合全局调用汇总、连续日趋势、Top 工具（含 Top 5 用户）、Top 员工及异常分布"""
+    store = get_store(request)
+    return await store.get_analytics(range_key=range, limit=limit)
+
+
+@api_router.get(
+    "/stats/users/{user_id}/summary",
+    summary="单员工 MCP 全景聚合统计",
+)
+async def get_user_stats_summary(
+    user_id: str,
+    request: Request,
+    range: Literal["7d", "30d", "90d"] = Query("30d", description="统计区间: 7d / 30d / 90d"),
+    _admin: str = Depends(verify_audit_or_admin),
+) -> Dict[str, Any]:
+    """按北京时间聚合指定员工的调用汇总、高风险调用次数、连续日趋势、常用工具 Top 10 与最近异常"""
+    store = get_store(request)
+    return await store.get_user_analytics_summary(user_id=user_id, range_key=range)
 
 
 @api_router.get(

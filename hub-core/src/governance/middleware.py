@@ -303,13 +303,14 @@ class GovernanceMiddleware(Middleware):
                 return cleaned
             return cleaned[: max_chars - 3].rstrip() + "..."
 
-        def _build_response_summary(
+        def _build_response_summary_and_bytes(
             payload: Optional[Dict[str, Any]],
             res: Any,
-        ) -> str:
+        ) -> tuple[str, int]:
             if isinstance(payload, dict):
+                raw_bytes = len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"))
                 safe_obj = desensitize_params(payload)
-                return _truncate_summary(json.dumps(safe_obj, ensure_ascii=False))
+                return _truncate_summary(json.dumps(safe_obj, ensure_ascii=False)), raw_bytes
             raw_content = getattr(res, "content", None)
             if isinstance(raw_content, (list, tuple)) and raw_content:
                 texts: List[str] = []
@@ -319,18 +320,27 @@ class GovernanceMiddleware(Middleware):
                         texts.append(t.strip())
                 if texts:
                     joined = "\n".join(texts)
+                    raw_bytes = len(joined.encode("utf-8"))
                     try:
                         loaded = json.loads(joined)
                         if isinstance(loaded, (dict, list)):
-                            return _truncate_summary(
-                                json.dumps(desensitize_params(loaded), ensure_ascii=False)
+                            return (
+                                _truncate_summary(
+                                    json.dumps(desensitize_params(loaded), ensure_ascii=False)
+                                ),
+                                raw_bytes,
                             )
                     except Exception:
                         pass
-                    return _truncate_summary(joined)
-            return ""
+                    return _truncate_summary(joined), raw_bytes
+            return "", 0
 
-        async def _record_audit(status_str: str, dur_ms: float, resp_summary: str = ""):
+        async def _record_audit(
+            status_str: str,
+            dur_ms: float,
+            resp_summary: str = "",
+            resp_bytes: int = 0,
+        ):
             nonlocal audit_recorded
             audit_recorded = True
             final_summary = _truncate_summary(resp_summary) if resp_summary else (
@@ -338,6 +348,10 @@ class GovernanceMiddleware(Middleware):
                 if status_str.startswith(("rejected:", "exception:"))
                 else ""
             )
+            risk_level_str = ""
+            if tool_meta is not None:
+                raw_rl = getattr(tool_meta, "risk_level", "")
+                risk_level_str = str(getattr(raw_rl, "value", raw_rl) or "").strip().upper()
             self.audit_logger.log_tool_call(
                 user_id=user_id,
                 client_id=client_id,
@@ -360,6 +374,8 @@ class GovernanceMiddleware(Middleware):
                         "result_status": status_str,
                         "duration_ms": dur_ms,
                         "client_ip": client_ip,
+                        "risk_level": risk_level_str,
+                        "response_bytes": resp_bytes,
                     })
                 except Exception as log_exc:
                     logger.warning("Failed to persist invocation log: %s", log_exc)
@@ -600,6 +616,7 @@ class GovernanceMiddleware(Middleware):
 
         result_status = "success"
         response_summary = ""
+        response_bytes = 0
         cred_token = None
         uq_token = None
         uctx_token = current_user_context_cv.set(user_ctx)
@@ -632,7 +649,7 @@ class GovernanceMiddleware(Middleware):
                     except Exception:
                         parsed_payload = None
 
-            response_summary = _build_response_summary(parsed_payload, result)
+            response_summary, response_bytes = _build_response_summary_and_bytes(parsed_payload, result)
             err_code_raw = parsed_payload.get("error_code") if isinstance(parsed_payload, dict) else None
             err_code = str(err_code_raw).strip() if err_code_raw is not None else ""
             biz_failed = isinstance(parsed_payload, dict) and (
@@ -662,6 +679,7 @@ class GovernanceMiddleware(Middleware):
             return result
         except Exception as exc:
             result_status = f"exception: {exc}"
+            response_bytes = len(str(exc).encode("utf-8"))
             response_summary = _truncate_summary(str(exc))
             if self.store and svc:
                 err_lower = str(exc).lower()
@@ -677,4 +695,4 @@ class GovernanceMiddleware(Middleware):
                 current_invocation_credential_cv.reset(cred_token)
             if not audit_recorded:
                 duration_ms = round((time.time() - start_time) * 1000, 2)
-                await _record_audit(result_status, duration_ms, response_summary)
+                await _record_audit(result_status, duration_ms, response_summary, response_bytes)

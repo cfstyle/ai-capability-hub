@@ -559,6 +559,8 @@ class InvocationLogItem(BaseModel):
     duration_ms: float = Field(..., description="调用耗时（毫秒）")
     client_ip: str = Field(default="", description="请求来源 IP")
     trace_id: Optional[str] = Field(default="", description="链路追踪 ID")
+    risk_level: str = Field(default="", description="调用时工具风险等级快照")
+    response_bytes: int = Field(default=0, description="原始响应序列化后的 UTF-8 字节数")
 
 
 # --- 面向非开发者的公开门户 (Capability Portal) 数据模型 ---

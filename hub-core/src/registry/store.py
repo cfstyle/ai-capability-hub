@@ -471,7 +471,9 @@ class RegistryStore:
                         client_ip TEXT DEFAULT '',
                         trace_id TEXT DEFAULT '',
                         response_summary TEXT DEFAULT '',
-                        user_question TEXT DEFAULT ''
+                        user_question TEXT DEFAULT '',
+                        risk_level TEXT DEFAULT '',
+                        response_bytes INTEGER DEFAULT 0
                     );
                 """)
                 cur.execute("PRAGMA table_info(invocation_logs);")
@@ -482,6 +484,10 @@ class RegistryStore:
                     conn.execute("ALTER TABLE invocation_logs ADD COLUMN response_summary TEXT DEFAULT '';")
                 if "user_question" not in log_cols:
                     conn.execute("ALTER TABLE invocation_logs ADD COLUMN user_question TEXT DEFAULT '';")
+                if "risk_level" not in log_cols:
+                    conn.execute("ALTER TABLE invocation_logs ADD COLUMN risk_level TEXT DEFAULT '';")
+                if "response_bytes" not in log_cols:
+                    conn.execute("ALTER TABLE invocation_logs ADD COLUMN response_bytes INTEGER DEFAULT 0;")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON invocation_logs(timestamp);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_service ON invocation_logs(service_id);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_service_tool_ts ON invocation_logs(service_id, tool_name, timestamp);")
@@ -1350,13 +1356,23 @@ class RegistryStore:
         ts = entry.get("timestamp") or _shanghai_now_iso()
         params_str = json.dumps(entry.get("params_summary") or {}, ensure_ascii=False)
         user_question = str(entry.get("user_question") or "").strip()[:1000]
+        raw_risk_level = entry.get("risk_level")
+        risk_level = str(getattr(raw_risk_level, "value", raw_risk_level) or "").strip().upper()
+        try:
+            response_bytes = max(0, int(entry.get("response_bytes") or 0))
+        except (TypeError, ValueError):
+            response_bytes = 0
 
         def _sync_op():
             with self._get_connection() as conn:
                 cur = conn.cursor()
                 cur.execute("""
-                    INSERT INTO invocation_logs (id, timestamp, user_id, client_id, service_id, tool_name, params_summary, result_status, duration_ms, client_ip, trace_id, response_summary, user_question)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO invocation_logs (
+                        id, timestamp, user_id, client_id, service_id, tool_name,
+                        params_summary, result_status, duration_ms, client_ip,
+                        trace_id, response_summary, user_question, risk_level, response_bytes
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     log_id,
                     ts,
@@ -1371,6 +1387,8 @@ class RegistryStore:
                     entry.get("trace_id", "") or "",
                     str(entry.get("response_summary", "") or ""),
                     user_question,
+                    risk_level,
+                    response_bytes,
                 ))
                 conn.commit()
 
@@ -1450,6 +1468,8 @@ class RegistryStore:
                             duration_ms=r["duration_ms"],
                             client_ip=(r["client_ip"] or "") if "client_ip" in r_keys else "",
                             trace_id=r["trace_id"] or "",
+                            risk_level=(r["risk_level"] or "") if "risk_level" in r_keys else "",
+                            response_bytes=int(r["response_bytes"] or 0) if "response_bytes" in r_keys else 0,
                         )
                     )
                 return items, total_cnt
@@ -1530,6 +1550,444 @@ class RegistryStore:
                     "days": days,
                     "by_service": by_service,
                     "by_tool": by_tool,
+                }
+
+        return await asyncio.to_thread(_sync_op)
+
+    async def get_analytics(
+        self,
+        range_key: str = "7d",
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        """按北京时间聚合 MCP 工具全景看板数据（range: today / 7d / 30d）"""
+        range_days_map = {"today": 1, "7d": 7, "30d": 30}
+        days_count = range_days_map.get(range_key)
+        if days_count is None:
+            raise ValueError(f"Unsupported range: {range_key}")
+        safe_limit = max(1, min(200, int(limit)))
+
+        def _sync_op() -> Dict[str, Any]:
+            now_shanghai = datetime.now(SHANGHAI_TZ)
+            start_dt = (now_shanghai - timedelta(days=days_count - 1)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            end_dt = now_shanghai
+            start_sql = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+            end_sql = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+            date_list = [
+                (start_dt + timedelta(days=i)).strftime("%Y-%m-%d")
+                for i in range(days_count)
+            ]
+            where_sql = "datetime(timestamp, '+8 hours') >= ? AND datetime(timestamp, '+8 hours') <= ?"
+            base_params: Tuple[Any, ...] = (start_sql, end_sql)
+            rejected_expr = (
+                "(LOWER(result_status) LIKE 'rejected%' OR LOWER(result_status) IN ('denied', 'unauthorized'))"
+            )
+
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+
+                # 构建工具当前风险等级兜底映射（用于历史未记录 risk_level 快照的日志）
+                cur.execute("SELECT id, service_id, name, risk_level FROM tools")
+                tool_risk_map: Dict[Tuple[str, str], str] = {}
+                for tr in cur.fetchall():
+                    rl = str(tr["risk_level"] or "").strip().upper()
+                    sid = tr["service_id"]
+                    ns_name = f"{sid}__{tr['name']}" if tr["name"] else ""
+                    for key_name in (tr["id"], tr["name"], ns_name):
+                        if key_name:
+                            tool_risk_map[(sid, key_name)] = rl
+
+                # 1. 全局汇总
+                cur.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) AS total_calls,
+                        COALESCE(SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END), 0) AS success_calls,
+                        COALESCE(SUM(CASE WHEN result_status != 'success' THEN 1 ELSE 0 END), 0) AS failed_calls,
+                        COALESCE(SUM(CASE WHEN {rejected_expr} THEN 1 ELSE 0 END), 0) AS rejected_calls,
+                        COUNT(DISTINCT user_id) AS active_users,
+                        COUNT(DISTINCT (service_id || ':' || tool_name)) AS active_tools,
+                        AVG(duration_ms) AS avg_latency_ms
+                    FROM invocation_logs
+                    WHERE {where_sql}
+                    """,
+                    base_params,
+                )
+                s_row = cur.fetchone()
+                total_calls = int(s_row["total_calls"] or 0)
+                success_calls = int(s_row["success_calls"] or 0)
+                failed_calls = int(s_row["failed_calls"] or 0)
+                rejected_calls = int(s_row["rejected_calls"] or 0)
+                summary = {
+                    "total_calls": total_calls,
+                    "success_calls": success_calls,
+                    "failed_calls": failed_calls,
+                    "rejected_calls": rejected_calls,
+                    "active_users": int(s_row["active_users"] or 0),
+                    "active_tools": int(s_row["active_tools"] or 0),
+                    "success_rate": round(success_calls / total_calls * 100, 1) if total_calls > 0 else 0.0,
+                    "avg_latency_ms": round(float(s_row["avg_latency_ms"] or 0.0), 1),
+                }
+
+                # 2. 按北京时间日趋势补齐连续日期
+                cur.execute(
+                    f"""
+                    SELECT
+                        substr(datetime(timestamp, '+8 hours'), 1, 10) AS log_day,
+                        COUNT(*) AS total_calls,
+                        COALESCE(SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END), 0) AS success_calls,
+                        COALESCE(SUM(CASE WHEN result_status != 'success' THEN 1 ELSE 0 END), 0) AS failed_calls,
+                        COALESCE(SUM(CASE WHEN {rejected_expr} THEN 1 ELSE 0 END), 0) AS rejected_calls
+                    FROM invocation_logs
+                    WHERE {where_sql}
+                    GROUP BY log_day
+                    """,
+                    base_params,
+                )
+                trend_map = {
+                    r["log_day"]: (
+                        int(r["total_calls"] or 0),
+                        int(r["success_calls"] or 0),
+                        int(r["failed_calls"] or 0),
+                        int(r["rejected_calls"] or 0),
+                    )
+                    for r in cur.fetchall()
+                }
+                daily_trend = []
+                for d in date_list:
+                    tot, succ, fail, rej = trend_map.get(d, (0, 0, 0, 0))
+                    daily_trend.append({
+                        "date": d,
+                        "total_calls": tot,
+                        "success_calls": succ,
+                        "failed_calls": fail,
+                        "rejected_calls": rej,
+                    })
+
+                # 3. Top 工具排行 + 每个工具 Top 5 调用人
+                cur.execute(
+                    f"""
+                    SELECT
+                        service_id,
+                        tool_name,
+                        COALESCE(MAX(NULLIF(UPPER(risk_level), '')), '') AS risk_level,
+                        COUNT(*) AS total_calls,
+                        COALESCE(SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END), 0) AS success_calls,
+                        COALESCE(SUM(CASE WHEN result_status != 'success' THEN 1 ELSE 0 END), 0) AS failed_calls,
+                        COUNT(DISTINCT user_id) AS unique_users,
+                        AVG(duration_ms) AS avg_latency_ms,
+                        MAX(timestamp) AS last_called_at
+                    FROM invocation_logs
+                    WHERE {where_sql}
+                    GROUP BY service_id, tool_name
+                    ORDER BY total_calls DESC, service_id ASC, tool_name ASC
+                    LIMIT ?
+                    """,
+                    base_params + (safe_limit,),
+                )
+                tool_rows = cur.fetchall()
+                top_users_by_tool: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+                if tool_rows:
+                    pair_clauses = " OR ".join(["(service_id = ? AND tool_name = ?)"] * len(tool_rows))
+                    pair_params: List[Any] = list(base_params)
+                    for tr in tool_rows:
+                        pair_params.extend([tr["service_id"], tr["tool_name"]])
+                    cur.execute(
+                        f"""
+                        SELECT
+                            service_id,
+                            tool_name,
+                            user_id,
+                            COUNT(*) AS calls
+                        FROM invocation_logs
+                        WHERE {where_sql} AND ({pair_clauses})
+                        GROUP BY service_id, tool_name, user_id
+                        ORDER BY service_id ASC, tool_name ASC, calls DESC, user_id ASC
+                        """,
+                        tuple(pair_params),
+                    )
+                    for ur in cur.fetchall():
+                        key = (ur["service_id"], ur["tool_name"])
+                        bucket = top_users_by_tool.setdefault(key, [])
+                        if len(bucket) < 5:
+                            bucket.append({"user_id": ur["user_id"], "calls": int(ur["calls"] or 0)})
+
+                top_tools = []
+                for tr in tool_rows:
+                    t_total = int(tr["total_calls"] or 0)
+                    t_succ = int(tr["success_calls"] or 0)
+                    t_fail = int(tr["failed_calls"] or 0)
+                    key = (tr["service_id"], tr["tool_name"])
+                    rl = tr["risk_level"] or tool_risk_map.get(key, "")
+                    top_tools.append({
+                        "service_id": tr["service_id"],
+                        "tool_name": tr["tool_name"],
+                        "risk_level": rl,
+                        "total_calls": t_total,
+                        "success_calls": t_succ,
+                        "failed_calls": t_fail,
+                        "success_rate": round(t_succ / t_total * 100, 1) if t_total > 0 else 0.0,
+                        "unique_users": int(tr["unique_users"] or 0),
+                        "avg_latency_ms": round(float(tr["avg_latency_ms"] or 0.0), 1),
+                        "last_called_at": _normalize_timestamp_str(tr["last_called_at"]) if tr["last_called_at"] else None,
+                        "top_users": top_users_by_tool.get(key, []),
+                    })
+
+                # 4. Top 员工排行
+                cur.execute(
+                    f"""
+                    SELECT
+                        user_id,
+                        COUNT(*) AS total_calls,
+                        COALESCE(SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END), 0) AS success_calls,
+                        COALESCE(SUM(CASE WHEN result_status != 'success' THEN 1 ELSE 0 END), 0) AS failed_calls,
+                        COALESCE(SUM(CASE WHEN {rejected_expr} THEN 1 ELSE 0 END), 0) AS rejected_calls,
+                        COUNT(DISTINCT (service_id || ':' || tool_name)) AS distinct_tools,
+                        MAX(timestamp) AS last_called_at
+                    FROM invocation_logs
+                    WHERE {where_sql}
+                    GROUP BY user_id
+                    ORDER BY total_calls DESC, user_id ASC
+                    LIMIT ?
+                    """,
+                    base_params + (safe_limit,),
+                )
+                top_users = [
+                    {
+                        "user_id": r["user_id"],
+                        "total_calls": int(r["total_calls"] or 0),
+                        "success_calls": int(r["success_calls"] or 0),
+                        "failed_calls": int(r["failed_calls"] or 0),
+                        "rejected_calls": int(r["rejected_calls"] or 0),
+                        "distinct_tools": int(r["distinct_tools"] or 0),
+                        "last_called_at": _normalize_timestamp_str(r["last_called_at"]) if r["last_called_at"] else None,
+                    }
+                    for r in cur.fetchall()
+                ]
+
+                # 5. 非成功状态分布
+                cur.execute(
+                    f"""
+                    SELECT
+                        result_status AS status,
+                        COUNT(*) AS count
+                    FROM invocation_logs
+                    WHERE {where_sql} AND result_status != 'success'
+                    GROUP BY result_status
+                    ORDER BY count DESC, status ASC
+                    """,
+                    base_params,
+                )
+                error_breakdown = [
+                    {"status": r["status"], "count": int(r["count"] or 0)}
+                    for r in cur.fetchall()
+                ]
+
+                return {
+                    "range": range_key,
+                    "start_at": start_dt.isoformat(),
+                    "end_at": end_dt.isoformat(),
+                    "summary": summary,
+                    "daily_trend": daily_trend,
+                    "top_tools": top_tools,
+                    "top_users": top_users,
+                    "error_breakdown": error_breakdown,
+                }
+
+        return await asyncio.to_thread(_sync_op)
+
+    async def get_user_analytics_summary(
+        self,
+        user_id: str,
+        range_key: str = "30d",
+    ) -> Dict[str, Any]:
+        """按北京时间聚合单员工 MCP 全景画像与异常明细（range: 7d / 30d / 90d）"""
+        range_days_map = {"7d": 7, "30d": 30, "90d": 90}
+        days_count = range_days_map.get(range_key)
+        if days_count is None:
+            raise ValueError(f"Unsupported range: {range_key}")
+
+        def _sync_op() -> Dict[str, Any]:
+            now_shanghai = datetime.now(SHANGHAI_TZ)
+            start_dt = (now_shanghai - timedelta(days=days_count - 1)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            end_dt = now_shanghai
+            start_sql = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+            end_sql = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+            date_list = [
+                (start_dt + timedelta(days=i)).strftime("%Y-%m-%d")
+                for i in range(days_count)
+            ]
+            where_sql = (
+                "user_id = ? AND datetime(timestamp, '+8 hours') >= ? "
+                "AND datetime(timestamp, '+8 hours') <= ?"
+            )
+            base_params: Tuple[Any, ...] = (user_id, start_sql, end_sql)
+            rejected_expr = (
+                "(LOWER(result_status) LIKE 'rejected%' OR LOWER(result_status) IN ('denied', 'unauthorized'))"
+            )
+
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+
+                cur.execute("SELECT id, service_id, name, risk_level FROM tools")
+                tool_risk_map: Dict[Tuple[str, str], str] = {}
+                for tr in cur.fetchall():
+                    rl = str(tr["risk_level"] or "").strip().upper()
+                    sid = tr["service_id"]
+                    ns_name = f"{sid}__{tr['name']}" if tr["name"] else ""
+                    for key_name in (tr["id"], tr["name"], ns_name):
+                        if key_name:
+                            tool_risk_map[(sid, key_name)] = rl
+
+                # 1. 汇总指标
+                cur.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) AS total_calls,
+                        COALESCE(SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END), 0) AS success_calls,
+                        COALESCE(SUM(CASE WHEN result_status != 'success' THEN 1 ELSE 0 END), 0) AS failed_calls,
+                        COALESCE(SUM(CASE WHEN {rejected_expr} THEN 1 ELSE 0 END), 0) AS rejected_calls,
+                        COALESCE(SUM(CASE WHEN UPPER(risk_level) IN ('L2', 'L3') THEN 1 ELSE 0 END), 0) AS high_risk_calls,
+                        COUNT(DISTINCT (service_id || ':' || tool_name)) AS distinct_tools,
+                        AVG(duration_ms) AS avg_latency_ms,
+                        MAX(timestamp) AS last_called_at
+                    FROM invocation_logs
+                    WHERE {where_sql}
+                    """,
+                    base_params,
+                )
+                s_row = cur.fetchone()
+
+                cur.execute(
+                    f"""
+                    SELECT client_ip, MAX(timestamp) AS latest_ts
+                    FROM invocation_logs
+                    WHERE {where_sql} AND client_ip IS NOT NULL AND TRIM(client_ip) != ''
+                    GROUP BY client_ip
+                    ORDER BY latest_ts DESC
+                    LIMIT 5
+                    """,
+                    base_params,
+                )
+                recent_ips = [r["client_ip"] for r in cur.fetchall()]
+
+                summary = {
+                    "total_calls": int(s_row["total_calls"] or 0),
+                    "success_calls": int(s_row["success_calls"] or 0),
+                    "failed_calls": int(s_row["failed_calls"] or 0),
+                    "rejected_calls": int(s_row["rejected_calls"] or 0),
+                    "high_risk_calls": int(s_row["high_risk_calls"] or 0),
+                    "distinct_tools": int(s_row["distinct_tools"] or 0),
+                    "avg_latency_ms": round(float(s_row["avg_latency_ms"] or 0.0), 1),
+                    "last_called_at": _normalize_timestamp_str(s_row["last_called_at"]) if s_row["last_called_at"] else None,
+                    "recent_ips": recent_ips,
+                }
+
+                # 2. 按北京时间日趋势补齐连续日期
+                cur.execute(
+                    f"""
+                    SELECT
+                        substr(datetime(timestamp, '+8 hours'), 1, 10) AS log_day,
+                        COUNT(*) AS total_calls,
+                        COALESCE(SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END), 0) AS success_calls,
+                        COALESCE(SUM(CASE WHEN result_status != 'success' THEN 1 ELSE 0 END), 0) AS failed_calls
+                    FROM invocation_logs
+                    WHERE {where_sql}
+                    GROUP BY log_day
+                    """,
+                    base_params,
+                )
+                trend_map = {
+                    r["log_day"]: (
+                        int(r["total_calls"] or 0),
+                        int(r["success_calls"] or 0),
+                        int(r["failed_calls"] or 0),
+                    )
+                    for r in cur.fetchall()
+                }
+                daily_trend = []
+                for d in date_list:
+                    tot, succ, fail = trend_map.get(d, (0, 0, 0))
+                    daily_trend.append({
+                        "date": d,
+                        "total_calls": tot,
+                        "success_calls": succ,
+                        "failed_calls": fail,
+                    })
+
+                # 3. 员工最常用工具 Top 10
+                cur.execute(
+                    f"""
+                    SELECT
+                        service_id,
+                        tool_name,
+                        COALESCE(MAX(NULLIF(UPPER(risk_level), '')), '') AS risk_level,
+                        COUNT(*) AS total_calls,
+                        COALESCE(SUM(CASE WHEN result_status != 'success' THEN 1 ELSE 0 END), 0) AS failed_calls,
+                        AVG(duration_ms) AS avg_latency_ms,
+                        MAX(timestamp) AS last_called_at
+                    FROM invocation_logs
+                    WHERE {where_sql}
+                    GROUP BY service_id, tool_name
+                    ORDER BY total_calls DESC, service_id ASC, tool_name ASC
+                    LIMIT 10
+                    """,
+                    base_params,
+                )
+                top_tools = []
+                for r in cur.fetchall():
+                    key = (r["service_id"], r["tool_name"])
+                    rl = r["risk_level"] or tool_risk_map.get(key, "")
+                    top_tools.append({
+                        "service_id": r["service_id"],
+                        "tool_name": r["tool_name"],
+                        "risk_level": rl,
+                        "total_calls": int(r["total_calls"] or 0),
+                        "failed_calls": int(r["failed_calls"] or 0),
+                        "avg_latency_ms": round(float(r["avg_latency_ms"] or 0.0), 1),
+                        "last_called_at": _normalize_timestamp_str(r["last_called_at"]) if r["last_called_at"] else None,
+                    })
+
+                # 4. 最近 20 条异常记录
+                cur.execute(
+                    f"""
+                    SELECT
+                        id, timestamp, service_id, tool_name, risk_level,
+                        result_status, duration_ms, user_question, client_ip
+                    FROM invocation_logs
+                    WHERE {where_sql} AND result_status != 'success'
+                    ORDER BY timestamp DESC
+                    LIMIT 20
+                    """,
+                    base_params,
+                )
+                recent_anomalies = [
+                    {
+                        "id": r["id"],
+                        "timestamp": _normalize_timestamp_str(r["timestamp"]),
+                        "service_id": r["service_id"],
+                        "tool_name": r["tool_name"],
+                        "risk_level": r["risk_level"] or "",
+                        "result_status": r["result_status"],
+                        "duration_ms": r["duration_ms"],
+                        "user_question": r["user_question"] or "",
+                        "client_ip": r["client_ip"] or "",
+                    }
+                    for r in cur.fetchall()
+                ]
+
+                return {
+                    "user_id": user_id,
+                    "range": range_key,
+                    "start_at": start_dt.isoformat(),
+                    "end_at": end_dt.isoformat(),
+                    "summary": summary,
+                    "daily_trend": daily_trend,
+                    "top_tools": top_tools,
+                    "recent_anomalies": recent_anomalies,
                 }
 
         return await asyncio.to_thread(_sync_op)

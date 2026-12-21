@@ -258,11 +258,12 @@ def verify_token(token: str) -> TokenPayload:
                 admin_role = str(payload.get("admin_role") or "").strip().lower()
                 hub_admin_claim = payload.get("hub_admin")
                 raw_scopes = payload.get("scopes")
+                has_audit_scope = isinstance(raw_scopes, list) and "hub:audit" in raw_scopes
                 is_auditor = admin_role == "auditor"
                 scope_denied = isinstance(raw_scopes, list) and "hub:admin" not in raw_scopes
                 if is_auditor or hub_admin_claim is False or scope_denied:
-                    # 严格隔离只读 auditor：不授予 hub:admin，避免跨服务调用管理端写接口
-                    scopes = []
+                    # 严格隔离只读 auditor：绝不授予 hub:admin，仅授予只读 hub:audit
+                    scopes = ["hub:audit"] if (is_auditor or has_audit_scope) else []
                 else:
                     scopes = ADMIN_SCOPES.copy()
                 client_id = str(payload.get("client_id") or "rgone-admin")
