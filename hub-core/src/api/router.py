@@ -1538,6 +1538,20 @@ async def get_tool_stats_summary(
 
 
 @api_router.get(
+    "/stats/users-usage",
+    summary="全量员工 MCP 用量聚合（不截断）",
+)
+async def get_all_users_usage_stats(
+    request: Request,
+    range: Literal["today", "7d", "30d", "90d"] = Query("30d", description="统计区间: today / 7d / 30d / 90d"),
+    _admin: str = Depends(verify_audit_or_admin),
+) -> Dict[str, Any]:
+    """按北京时间聚合时间窗内全部有调用记录的员工用量，供部门汇总使用"""
+    store = get_store(request)
+    return await store.get_all_users_usage(range_key=range)
+
+
+@api_router.get(
     "/admin/permission-requests",
     response_model=List[PermissionRequest],
     summary="管理端：查询所有功能权限申请单",

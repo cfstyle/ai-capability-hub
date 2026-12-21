@@ -429,3 +429,47 @@ def test_analytics_user_summary_and_auditor_rbac(tmp_path, monkeypatch):
         assert len(t_fb["daily_trend"]) == 30
         assert t_fb["summary"]["risk_level"] == "L2"
         assert t_fb["summary"]["max_response_bytes"] == 64
+
+        # 10. /stats/users-usage 全量返回不截断（超过 20 个用户）
+        extra_rows = [
+            (
+                f"bulk-{i}", today_dt.isoformat(), f"bulk_u{i:02d}", "dsh",
+                "svc1", "tool_x", "{}", "success", 10.0, "10.9.0.1", "t", "", "", "L0", 10,
+            )
+            for i in range(1, 23)
+        ]
+        with store._get_connection() as conn:
+            conn.executemany(
+                """
+                INSERT INTO invocation_logs (
+                    id, timestamp, user_id, client_id, service_id, tool_name,
+                    params_summary, result_status, duration_ms, client_ip,
+                    trace_id, response_summary, user_question, risk_level, response_bytes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                extra_rows,
+            )
+            conn.commit()
+
+        assert client.get("/api/v1/stats/users-usage", headers=emp_headers).status_code == 403
+        assert client.get("/api/v1/stats/users-usage", headers=key_headers).status_code == 200
+
+        uu_today = client.get("/api/v1/stats/users-usage?range=today", headers=aud_headers).json()
+        assert uu_today["range"] == "today"
+        assert "start_at" in uu_today and "end_at" in uu_today
+        assert len(uu_today["items"]) == 28  # u1..u6 (6) + bulk_u01..bulk_u22 (22)
+        assert uu_today["items"][0]["user_id"] == "u1"
+        assert uu_today["items"][0]["total_calls"] == 3
+        assert set(uu_today["items"][0].keys()) == {
+            "user_id", "total_calls", "success_calls", "failed_calls",
+            "rejected_calls", "distinct_tools", "last_called_at",
+        }
+        assert all(
+            uu_today["items"][i]["total_calls"] >= uu_today["items"][i + 1]["total_calls"]
+            for i in range(len(uu_today["items"]) - 1)
+        )
+        uu_90d = client.get("/api/v1/stats/users-usage?range=90d", headers=aud_headers).json()
+        assert uu_90d["range"] == "90d"
+        u1_90d = next(item for item in uu_90d["items"] if item["user_id"] == "u1")
+        assert u1_90d["total_calls"] == 10
+        assert u1_90d["rejected_calls"] == 1

@@ -2201,6 +2201,72 @@ class RegistryStore:
 
         return await asyncio.to_thread(_sync_op)
 
+    async def get_all_users_usage(
+        self,
+        range_key: str = "30d",
+    ) -> Dict[str, Any]:
+        """按北京时间聚合指定时间窗内全部有调用记录的员工用量（不截断 LIMIT，range: today / 7d / 30d / 90d）"""
+        range_days_map = {"today": 1, "7d": 7, "30d": 30, "90d": 90}
+        days_count = range_days_map.get(range_key)
+        if days_count is None:
+            raise ValueError(f"Unsupported range: {range_key}")
+
+        def _sync_op() -> Dict[str, Any]:
+            now_shanghai = datetime.now(SHANGHAI_TZ)
+            start_dt = (now_shanghai - timedelta(days=days_count - 1)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            end_dt = now_shanghai
+            start_sql = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+            end_sql = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+            where_sql = (
+                "datetime(timestamp, '+8 hours') >= ? "
+                "AND datetime(timestamp, '+8 hours') <= ?"
+            )
+            rejected_expr = (
+                "(LOWER(result_status) LIKE 'rejected%' OR LOWER(result_status) IN ('denied', 'unauthorized'))"
+            )
+
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    f"""
+                    SELECT
+                        user_id,
+                        COUNT(*) AS total_calls,
+                        COALESCE(SUM(CASE WHEN result_status = 'success' THEN 1 ELSE 0 END), 0) AS success_calls,
+                        COALESCE(SUM(CASE WHEN result_status != 'success' THEN 1 ELSE 0 END), 0) AS failed_calls,
+                        COALESCE(SUM(CASE WHEN {rejected_expr} THEN 1 ELSE 0 END), 0) AS rejected_calls,
+                        COUNT(DISTINCT (service_id || ':' || tool_name)) AS distinct_tools,
+                        MAX(timestamp) AS last_called_at
+                    FROM invocation_logs
+                    WHERE {where_sql}
+                    GROUP BY user_id
+                    ORDER BY total_calls DESC, user_id ASC
+                    """,
+                    (start_sql, end_sql),
+                )
+                items = [
+                    {
+                        "user_id": r["user_id"],
+                        "total_calls": int(r["total_calls"] or 0),
+                        "success_calls": int(r["success_calls"] or 0),
+                        "failed_calls": int(r["failed_calls"] or 0),
+                        "rejected_calls": int(r["rejected_calls"] or 0),
+                        "distinct_tools": int(r["distinct_tools"] or 0),
+                        "last_called_at": _normalize_timestamp_str(r["last_called_at"]) if r["last_called_at"] else None,
+                    }
+                    for r in cur.fetchall()
+                ]
+                return {
+                    "range": range_key,
+                    "start_at": start_dt.isoformat(),
+                    "end_at": end_dt.isoformat(),
+                    "items": items,
+                }
+
+        return await asyncio.to_thread(_sync_op)
+
     async def get_invocation_summary(self) -> Dict[str, int]:
         """汇总全量调用统计（总次数、成功次数、失败/拦截次数）"""
         def _sync_op() -> Dict[str, int]:
