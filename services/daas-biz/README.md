@@ -1,12 +1,12 @@
-# daas-biz v1.0.0（业务人员智能问数 MCP）
+# daas-biz v1.0.1（业务数据分析助手 MCP）
 
-面向全行及分支行一线业务人员的星环数仓智能问数与口径解释服务，采用「一核多壳」架构复用 `services/daas-query`（`v2.3.3`）共享引擎（`engine.py`）与策略治理模块（`policy.py` + `rules/business.json`）。
+面向全行及分支行一线业务人员的自助取数、报表分析与指标口径解释服务，采用「一核多壳」架构复用 `services/daas-query`（`v2.3.3`）共享引擎（`engine.py`）与策略治理模块（`policy.py` + `rules/business.json`）。
 
 ## 架构说明
 
 - `server.py`：极薄启动入口，在导入 `../daas-query/engine.py` 前注入：
   - `MCP_SERVICE_NAME="daas-biz"`
-  - `MCP_SERVICE_VERSION="1.0.0"`
+  - `MCP_SERVICE_VERSION="1.0.1"`
   - `DAAS_AUDIENCE_MODE="business"`
   - `DAAS_BUSINESS_ACL_PATH` / `DAAS_ROW_POLICY_PATH`
   - 并调用 `register_biz_guard(BizGuard())` 挂载业务安全守卫。

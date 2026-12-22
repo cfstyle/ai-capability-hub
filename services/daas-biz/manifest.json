@@ -1,10 +1,10 @@
 {
   "manifest_version": "1.0.0",
   "service_id": "daas-biz",
-  "name": "业务人员智能问数（分级行级控权）",
-  "version": "1.0.0",
+  "name": "业务数据分析助手",
+  "version": "1.0.1",
   "author": "信息科技部",
-  "description": "面向全行及分支行一线业务人员的星环数仓智能问数与口径解释服务（一核多壳复用 daas-query 引擎）。强制依据 ACH 网关透传的员工组织画像（X-Hub-User-Context）执行 Fail-Closed 身份校验、表级白名单、bank/org/self 三档行级机构子树/工号/租户 AST 自动注入、禁止 SELECT * 与明文姓名列防绕过脱敏。",
+  "description": "面向全行及分支行一线业务人员的自助取数、报表分析与指标口径解释服务，按员工部门与岗位权限自动控制可查数据范围并脱敏敏感信息，可直接衔接图表生成。结果仅作内部经营分析参考，正式报送以官方报表系统为准。",
   "entrypoint": "server.py",
   "transport": "streamable-http",
   "health_check": "/healthz",
