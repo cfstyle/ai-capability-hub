@@ -11,6 +11,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse
@@ -335,6 +336,18 @@ def _load_service_manifest(service_id: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _attach_admin_extension(svc: RegisteredService) -> RegisteredService:
+    """若 DB 未记录 admin_extension，兜底从本地 manifest.json 读取（保持向后兼容）。"""
+    if svc.admin_extension:
+        return svc
+    manifest = _load_service_manifest(svc.id)
+    if manifest:
+        ext = manifest.get("admin_extension")
+        if isinstance(ext, str) and ext.strip():
+            return svc.model_copy(update={"admin_extension": ext.strip()})
+    return svc
+
+
 def _env_request_error(exc: Exception) -> HTTPException:
     if isinstance(exc, KeyError):
         return HTTPException(status_code=404, detail="服务不存在")
@@ -469,6 +482,11 @@ async def sync_builtin_services(store: RegistryStore, aggregator: HubAggregator,
                     owner=entry.get("owner", info["author"]), category=entry.get("category", "自研业务"),
                     runtime_mode=existing.runtime_mode if inactive else "managed_process",
                     credential_schema=manifest.get("credential_schema"), env_schema=info["env_schema"],
+                    admin_extension=(
+                        str(manifest["admin_extension"]).strip()
+                        if isinstance(manifest.get("admin_extension"), str) and manifest["admin_extension"].strip()
+                        else None
+                    ),
                     **existing_overrides,
                 )
                 metadata = registration.model_dump(exclude={"service_id", "trusted_credential_recipient"})
@@ -630,6 +648,11 @@ async def publish_plugin(
                 credential_schema=manifest.get("credential_schema"), trusted_credential_recipient=False,
                 runtime_mode="managed_process", env_schema=inspect_info["env_schema"],
                 usage_examples=manifest_examples,
+                admin_extension=(
+                    str(manifest["admin_extension"]).strip()
+                    if isinstance(manifest.get("admin_extension"), str) and manifest["admin_extension"].strip()
+                    else None
+                ),
             )
             fields = {field.key: field for field in reg.env_schema}
             keys = [item.key for item in initial.items] + initial.delete_keys
@@ -725,7 +748,8 @@ async def list_services(
 ) -> List[RegisteredService]:
     """列出所有已注册服务，支持状态过滤"""
     store = get_store(request)
-    return await store.list_services(status=status)
+    services = await store.list_services(status=status)
+    return [_attach_admin_extension(s) for s in services]
 
 
 @api_router.get(
@@ -748,7 +772,7 @@ async def get_service(
     svc = await store.get_service(service_id)
     if not svc:
         raise HTTPException(status_code=404, detail=f"Service '{service_id}' not found")
-    return svc
+    return _attach_admin_extension(svc)
 
 
 @api_router.post(
@@ -1027,7 +1051,7 @@ async def update_service_metadata(
     )
     if not svc:
         raise HTTPException(status_code=404, detail=f"Service '{service_id}' not found")
-    return svc
+    return _attach_admin_extension(svc)
 
 
 
@@ -1046,9 +1070,15 @@ async def list_tools(
     return await store.list_tools(service_id=service_id)
 
 
+_CALLER_SOURCE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
 class ToolTestRequest(BaseModel):
     """工具在线测试入参"""
     arguments: Dict[str, Any] = {}
+    simulate_emp_no: Optional[str] = None
+    caller_source: Optional[str] = None
+    eval_meta: Optional[Dict[str, Any]] = None
 
 
 @api_router.get(
@@ -1111,8 +1141,20 @@ async def test_tool_call(
     store = get_store(request)
     start_time = time.time()
     user_id = _admin
-    client_id = "admin-debugger"
-    clean_params = desensitize_params(payload.arguments)
+    raw_source = (payload.caller_source or "").strip()
+    source_tag = raw_source if _CALLER_SOURCE_RE.fullmatch(raw_source) else "admin-debugger"
+    sim_emp = (payload.simulate_emp_no or "").strip()
+    effective_user_id = sim_emp if sim_emp else (str(user_id).strip() if user_id else "")
+    client_id = f"{source_tag}(as:{sim_emp})" if sim_emp else source_tag
+    clean_params = dict(desensitize_params(payload.arguments))
+    if sim_emp:
+        clean_params["_simulate_emp_no"] = sim_emp
+    if isinstance(payload.eval_meta, dict) and payload.eval_meta:
+        meta_json = json.dumps(payload.eval_meta, ensure_ascii=False, default=str)
+        if len(meta_json) <= 500:
+            clean_params["_eval_meta"] = payload.eval_meta
+        else:
+            clean_params["_eval_meta"] = {"_truncated": meta_json[:500]}
 
     # 1. 精确查找工具
     tool = None
@@ -1188,7 +1230,8 @@ async def test_tool_call(
 
     # 3. 执行测试调用下游
     downstream_headers: Dict[str, str] = {}
-    downstream_user_id = str(user_id).strip() if user_id else ""
+    user_ctx: Optional[Dict[str, Any]] = None
+    downstream_user_id = effective_user_id
     if downstream_user_id and downstream_user_id.lower() != "guest":
         downstream_headers["X-Hub-User-Id"] = downstream_user_id
         if _is_trusted_internal_endpoint(
@@ -1243,7 +1286,7 @@ async def test_tool_call(
             response_bytes = len(
                 json.dumps(content_list, ensure_ascii=False, default=str).encode("utf-8")
             )
-            is_error = getattr(res, "isError", False)
+            is_error = bool(getattr(res, "isError", False))
             status_str = "tool_error" if is_error else "success"
             await store.save_invocation_log({
                 "user_id": user_id,
@@ -1257,13 +1300,17 @@ async def test_tool_call(
                 "risk_level": tool_risk_level,
                 "response_bytes": response_bytes,
             })
-            return {
+            resp_body: Dict[str, Any] = {
                 "tool_name": tool.name,
                 "service_id": tool.service_id,
                 "status": status_str,
-                "duration_ms": duration_ms,
+                "is_error": is_error,  # 供 L2 多模型 Evals Runner 统计工具成功率
+                "duration_ms": duration_ms,  # 工具侧执行耗时（毫秒）
                 "result": content_list,
             }
+            if sim_emp:
+                resp_body["simulated_user_context"] = user_ctx
+            return resp_body
     except Exception as exc:
         duration_ms = round((time.time() - start_time) * 1000, 2)
         logger.warning("Tool test execution error for %s: %s", tool_id, exc)
@@ -1279,13 +1326,17 @@ async def test_tool_call(
             "risk_level": tool_risk_level,
             "response_bytes": len(str(exc).encode("utf-8")),
         })
-        return {
+        exc_body: Dict[str, Any] = {
             "tool_name": tool.name,
             "service_id": tool.service_id,
             "status": "exception",
+            "is_error": True,
             "duration_ms": duration_ms,
             "error": str(exc),
         }
+        if sim_emp:
+            exc_body["simulated_user_context"] = user_ctx
+        return exc_body
 
 
 # --- 仪表盘、系统与审计接口 ---
@@ -1767,4 +1818,9 @@ async def get_admin_user_permissions(
     """按服务分组聚合返回指定员工所有工具权限状态（auto_l0 / granted / pending / not_granted）与 grant_id"""
     store = get_store(request)
     return await store.get_user_permissions_view(user_id)
+
+
+from src.api.admin_ext import admin_ext_router  # noqa: E402
+
+api_router.include_router(admin_ext_router)
 

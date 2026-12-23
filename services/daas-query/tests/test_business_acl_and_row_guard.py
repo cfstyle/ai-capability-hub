@@ -831,7 +831,8 @@ def test_16_real_row_policy_and_daas_biz_thin_shell() -> None:
     out = json.loads(proc.stdout.strip().splitlines()[-1])
     assert out["mode"] == "business"
     assert out["healthz"]["service"] == "daas-biz"
-    assert out["healthz"]["version"] == "1.0.0"
+    biz_manifest = json.loads((BIZ_DIR / "manifest.json").read_text(encoding="utf-8"))
+    assert out["healthz"]["version"] == biz_manifest["version"]
     assert out["healthz"]["audience_mode"] == "business"
     assert out["err"] is None
     assert out["tables"] == 2920

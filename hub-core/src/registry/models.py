@@ -245,6 +245,9 @@ class RegisteredService(ServiceRuntimeConfig):
     downstream_error: Optional[str] = Field(
         default=None, description="最近一次下游不可用错误信息"
     )
+    admin_extension: Optional[str] = Field(
+        default=None, description="可选的服务专属管理端扩展标识（来自 manifest.json）"
+    )
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
         description="注册时间",
@@ -513,6 +516,9 @@ class ServiceRegistration(ServiceRuntimeConfig):
     )
     trusted_credential_recipient: bool = Field(
         default=False, description="是否为经管理员审核的可信凭据接收方"
+    )
+    admin_extension: Optional[str] = Field(
+        default=None, description="可选的服务专属管理端扩展标识（来自 manifest.json）"
     )
 
 

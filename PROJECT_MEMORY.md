@@ -9,7 +9,7 @@
 
 | 区域 | 关键路径 | 职责说明 |
 | --- | --- | --- |
-| **聚合网关核心** | `hub-core/src/` | `main.py`（入口）、`config.py`（配置）、`gateway/`（FastMCP Proxy 聚合代理与 `plugin_manager.py` 子进程托管）、`governance/`（`L0/L1/L2/L3` 风险分级、`hub:audit` 只读审计权限、凭据透传、脱敏审计、`user_question` 采集）、`registry/`（SQLite WAL 注册表 `store.py`）、`api/`（REST 管理接口及 `/stats/analytics`、`/stats/users/{id}/summary`、`/stats/tools/...`、`/stats/users-usage` 全景统计接口） |
+| **聚合网关核心** | `hub-core/src/` | `main.py`（入口）、`config.py`（配置）、`gateway/`（FastMCP Proxy 聚合代理与 `plugin_manager.py` 子进程托管）、`governance/`（`L0/L1/L2/L3` 风险分级、`hub:audit` 只读审计权限、凭据透传、脱敏审计、`user_question` 采集）、`registry/`（SQLite WAL 注册表 `store.py`）、`api/`（REST 管理接口、`admin_ext.py` 通用管理扩展透传及 `/stats/analytics`、`/stats/users/{id}/summary`、`/stats/tools/...`、`/stats/users-usage` 全景统计接口） |
 | **管理端 UI** | **已迁至 `RgOne`** | 纯无头引擎模式；MCP 服务治理、工具审批与审计 UI 全部合并在 `RgOne/frontend/src/views/admin/mcp/`，不再从本仓构建或导出 `hub-admin`（仓库内遗留 `hub-admin/` 目录仅待清理，勿改动） |
 | **共享运行底座** | `services/runner/` | `mcp-runner:latest` 通用 Python 底座（约 300MB），**禁止**为单个 Python MCP 另建独立 Dockerfile |
 | **打包与运维脚本** | `scripts/` | `build.sh`（先建底座再建服务）、`export-offline.sh`（`code` / `code --with-packages` / `packages` / `all` 离线导出）、`collect_extra_requirements.py`（自动汇总增量依赖）、`install.sh`（内网安装/升级）、`package-mcp.py`（打单服务 ZIP） |
@@ -39,6 +39,7 @@
   - 内部密钥：`HUB_INTERNAL_SERVICE_SECRET` 与 RgOne 的 `CAPABILITY_HUB_INTERNAL_SECRET` 保持一致。
   - `hub-core` 调用 RgOne 内部员工接口解析组织画像，向下游 MCP 透传 `X-Hub-User-Context`；用户个人系统凭据通过 `X-Hub-User-Credentials` 透传。
 - **薄插件、厚服务契约**：所有业务校验、图表编排、脱敏规则均留在 `services/*` 服务端实现；变更 `rgone.echarts.v1` 等跨端协议时必须保持对旧版 DSH 插件向后兼容。
+- **管理扩展透传契约（`admin-ext` / `admin_extension`）**：子服务在 `manifest.json` 声明可选 `admin_extension` 并经 `@mcp.custom_route` 挂载 `/internal/admin/*`（严禁暴露为 MCP tool）；`hub-core/src/api/admin_ext.py` 通过 `GET/POST /api/v1/services/{service_id}/admin-ext/{subpath}` 统一鉴权、注入 `X-Internal-Secret` 与 `simulate_emp_no` 对应 `X-Hub-User-Context` 后中立透传，不解析业务专属 JSON。
 
 ---
 

@@ -1,5 +1,10 @@
 # 变更日志 (daas-biz)
 
+## v1.0.2 (2026-12-22)
+
+- 新增内部只读管理路由 `GET /internal/admin/rules` 与 `POST /internal/admin/dry-run`（通过 FastMCP `@mcp.custom_route` 挂载，对大模型 `tools/list` 不可见），供 ACH `admin-ext` 透传查询生效规则快照与按模拟员工工号试跑表权限/SQL AST 改写。
+- `manifest.json` 新增 `admin_extension: "daas-biz-policy"` 声明，版本同步升至 `1.0.2`。
+
 ## v1.0.1 (2026-12-22)
 
 - 将服务对外展示名称从「业务人员智能问数（分级行级控权）」调整为「业务数据分析助手」，并优化 `description` 为面向业务人员的表述（补充内部经营分析参考免责声明），`service_id` 保持 `daas-biz` 不变。

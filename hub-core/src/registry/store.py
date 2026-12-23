@@ -303,6 +303,7 @@ def _row_to_service(r: sqlite3.Row) -> RegisteredService:
             else "available"
         ),
         downstream_error=r["downstream_error"] if "downstream_error" in keys else None,
+        admin_extension=r["admin_extension"] if "admin_extension" in keys else None,
         runtime_mode=(r["runtime_mode"] or "remote") if "runtime_mode" in keys else "remote",
         env_schema=json.loads(r["env_schema"] or "[]") if "env_schema" in keys else [],
         env_config_version=(r["env_config_version"] or 0) if "env_config_version" in keys else 0,
@@ -419,6 +420,7 @@ class RegistryStore:
                     ("env_schema", "TEXT DEFAULT '[]'"),
                     ("env_config_version", "INTEGER DEFAULT 0"),
                     ("applied_env_config_version", "INTEGER DEFAULT 0"),
+                    ("admin_extension", "TEXT DEFAULT NULL"),
                 ]
                 for col_name, col_def in column_defs:
                     if col_name not in columns:
@@ -636,6 +638,7 @@ class RegistryStore:
                             trusted_credential_version = ?, trusted_credential_endpoint_url = ?,
                             trusted_confirmed_by = ?, trusted_confirmed_at = ?,
                             runtime_mode = ?, env_schema = ?,
+                            admin_extension = ?,
                             env_config_version = env_config_version + ?, updated_at = ?
                         WHERE id = ?
                     """, (
@@ -658,6 +661,7 @@ class RegistryStore:
                         confirmed_at,
                         registration.runtime_mode,
                         env_schema_json,
+                        registration.admin_extension,
                         int(json.loads(row["env_schema"] or "[]") != json.loads(env_schema_json)),
                         now,
                         registration.service_id,
@@ -688,8 +692,8 @@ class RegistryStore:
                         now,
                     ))
                     cur.execute(
-                        "UPDATE services SET runtime_mode = ?, env_schema = ?, env_config_version = ? WHERE id = ?",
-                        (registration.runtime_mode, env_schema_json, 0, registration.service_id),
+                        "UPDATE services SET runtime_mode = ?, env_schema = ?, env_config_version = ?, admin_extension = ? WHERE id = ?",
+                        (registration.runtime_mode, env_schema_json, 0, registration.admin_extension, registration.service_id),
                     )
                 if registration.runtime_mode == "managed_process":
                     for field in registration.env_schema:
