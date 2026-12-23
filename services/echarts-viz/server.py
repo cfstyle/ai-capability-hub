@@ -19,7 +19,7 @@ from starlette.responses import JSONResponse
 # 基础运行配置（由 Hub PluginManager 环境变量注入或使用默认值）
 # =============================================================================
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "echarts-viz")
-SERVICE_VERSION = "1.0.3"
+SERVICE_VERSION = "1.0.4"
 ARTIFACT_PROTOCOL = "rgone.echarts.v1"
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8091"))
@@ -718,19 +718,29 @@ async def build_echarts_chart(
     effective_show_labels = show_labels and (len(categories) * len(resolved_y) <= 28)
     auto_zoom = (enable_zoom or len(categories) > 15) and not is_horizontal
 
-    series_list = []
+    resolved_types: List[str] = []
     for idx, yf in enumerate(resolved_y):
-        values: List[Optional[float | int]] = []
-        for r in working_rows:
-            v = _to_float(r.get(yf))
-            values.append(_round_num(v) if v is not None else None)
-
         if chart_type == "combo":
             s_type = (series_types or {}).get(yf) or ("bar" if idx == 0 else "line")
         elif chart_type in {"line", "area"}:
             s_type = "line"
         else:
             s_type = "bar"
+        resolved_types.append(s_type)
+
+    has_bar_and_line = (
+        (chart_type == "combo")
+        and ("bar" in resolved_types)
+        and ("line" in resolved_types)
+    )
+
+    series_list = []
+    right_y_names: List[str] = []
+    for idx, (yf, s_type) in enumerate(zip(resolved_y, resolved_types)):
+        values: List[Optional[float | int]] = []
+        for r in working_rows:
+            v = _to_float(r.get(yf))
+            values.append(_round_num(v) if v is not None else None)
 
         s_cfg: Dict[str, Any] = {
             "name": yf,
@@ -751,8 +761,11 @@ async def build_echarts_chart(
             if chart_type == "area":
                 s_cfg["areaStyle"] = {"opacity": 0.22}
 
-        if use_dual_y and idx >= 1:
-            s_cfg["yAxisIndex"] = 1
+        if use_dual_y:
+            bind_right = (s_type == "line") if has_bar_and_line else (idx >= 1)
+            if bind_right:
+                s_cfg["yAxisIndex"] = 1
+                right_y_names.append(yf)
 
         if effective_show_labels:
             s_cfg["label"] = {
@@ -794,7 +807,7 @@ async def build_echarts_chart(
     if use_dual_y:
         val_axis_2: Dict[str, Any] = {
             "type": "value",
-            "name": y2_label or resolved_y[1],
+            "name": y2_label or (right_y_names[0] if right_y_names else resolved_y[1]),
             "splitLine": {"show": False},
         }
         y_axis_cfg: Any = [val_axis_1, val_axis_2]

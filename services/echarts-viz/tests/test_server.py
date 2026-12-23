@@ -88,6 +88,40 @@ def test_combo_dual_y_axis() -> None:
     assert opt["series"][1]["yAxisIndex"] == 1
 
 
+def test_combo_multi_bar_and_line_dual_y_axis() -> None:
+    rows = [
+        {"月份": "1月", "存款(亿元)": 120.5, "贷款(亿元)": 95.2, "存贷比(%)": 79.0},
+        {"月份": "2月", "存款(亿元)": 132.0, "贷款(亿元)": 104.8, "存贷比(%)": 79.4},
+    ]
+    res = asyncio.run(
+        server.build_echarts_chart(
+            chart_type="combo",
+            title="存贷款规模与存贷比",
+            data=rows,
+            y_fields=["存款(亿元)", "贷款(亿元)", "存贷比(%)"],
+            series_types={
+                "存款(亿元)": "bar",
+                "贷款(亿元)": "bar",
+                "存贷比(%)": "line",
+            },
+            dual_y_axis=True,
+        )
+    )
+    assert res["success"] is True
+    opt = res["echarts_option"]
+    assert isinstance(opt["yAxis"], list) and len(opt["yAxis"]) == 2
+    assert len(opt["series"]) == 3
+
+    bar_series = [s for s in opt["series"] if s["type"] == "bar"]
+    line_series = [s for s in opt["series"] if s["type"] == "line"]
+    assert len(bar_series) == 2
+    assert len(line_series) == 1
+    for s in bar_series:
+        assert s.get("yAxisIndex") != 1
+    assert line_series[0]["yAxisIndex"] == 1
+    assert opt["yAxis"][1]["name"] == "存贷比(%)"
+
+
 def test_histogram_auto_and_custom_bins() -> None:
     vals = [5, 12, 18, 22, 25, 31, 45, 58, 62, 74, 88, 95, 120, 145]
     res = asyncio.run(
