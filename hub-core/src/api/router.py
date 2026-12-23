@@ -1525,6 +1525,42 @@ async def list_audit_logs(
 
 
 @api_router.get(
+    "/audit-logs/traces",
+    summary="调用审计按提问聚合（Trace 视图）",
+)
+async def list_audit_log_traces(
+    request: Request,
+    service_id: Optional[str] = None,
+    tool_name: Optional[str] = None,
+    status: Optional[str] = None,
+    user_id: Optional[str] = None,
+    question_keyword: Optional[str] = None,
+    gap_seconds: int = Query(600, ge=30, le=3600),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    _admin: str = Depends(verify_audit_or_admin),
+) -> Dict[str, Any]:
+    """按 (user_id, normalized_user_question) 与时间间隔归并多步调用 Trace，保证筛选不切碎同会话步骤"""
+    store = get_store(request)
+    items, total, scan_truncated = await store.list_invocation_traces(
+        service_id=service_id,
+        tool_name=tool_name,
+        status=status,
+        user_id=user_id,
+        question_keyword=question_keyword,
+        gap_seconds=gap_seconds,
+        limit=limit,
+        offset=offset,
+    )
+    return {
+        "items": items,
+        "total": total,
+        "scan_truncated": scan_truncated,
+        "gap_seconds": gap_seconds,
+    }
+
+
+@api_router.get(
     "/stats/usage",
     summary="按服务与工具聚合的调用统计",
 )

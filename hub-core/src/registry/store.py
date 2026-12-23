@@ -32,6 +32,7 @@ from src.registry.models import (
     ServiceEnvItemView,
     ServiceEnvUpdateRequest,
     InvocationLogItem,
+    InvocationTraceItem,
     PermissionRequest,
     PermissionRequestCreate,
     PermissionRequestReview,
@@ -1477,6 +1478,181 @@ class RegistryStore:
                         )
                     )
                 return items, total_cnt
+
+        return await asyncio.to_thread(_sync_op)
+
+    async def list_invocation_traces(
+        self,
+        service_id: Optional[str] = None,
+        tool_name: Optional[str] = None,
+        status: Optional[str] = None,
+        user_id: Optional[str] = None,
+        question_keyword: Optional[str] = None,
+        gap_seconds: int = 600,
+        limit: int = 20,
+        offset: int = 0,
+        max_scan: int = 5000,
+    ) -> Tuple[List[InvocationTraceItem], int, bool]:
+        """按 (user_id, normalized_user_question) 与时间间隔归并多步调用 Trace，支持 Trace 级过滤与分页"""
+
+        def _parse_dt(ts_str: str) -> datetime:
+            raw = (ts_str or "").strip()
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            try:
+                dt = datetime.fromisoformat(raw)
+                return dt if dt.tzinfo is not None else dt.replace(tzinfo=SHANGHAI_TZ)
+            except Exception:
+                return datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+        def _sync_op() -> Tuple[List[InvocationTraceItem], int, bool]:
+            safe_gap = max(1, int(gap_seconds))
+            safe_limit = max(1, int(limit))
+            safe_offset = max(0, int(offset))
+            safe_scan = max(1, int(max_scan))
+
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                # 1. SQL 粗筛：仅筛选整条 Trace 共享维度（绝不提前按 status/service_id/tool_name 切碎步骤）
+                where_clauses: List[str] = []
+                params: List[Any] = []
+                if user_id:
+                    uid_list = [u.strip() for u in str(user_id).split(",") if u.strip()]
+                    if len(uid_list) == 1:
+                        where_clauses.append("user_id = ?")
+                        params.append(uid_list[0])
+                    elif len(uid_list) > 1:
+                        placeholders = ",".join(["?"] * len(uid_list))
+                        where_clauses.append(f"user_id IN ({placeholders})")
+                        params.extend(uid_list)
+                if question_keyword:
+                    where_clauses.append("user_question LIKE ?")
+                    params.append(f"%{question_keyword}%")
+
+                where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+                query_sql = (
+                    f"SELECT * FROM invocation_logs{where_sql} "
+                    "ORDER BY timestamp DESC, id DESC LIMIT ?"
+                )
+                cur.execute(query_sql, tuple(params + [safe_scan + 1]))
+                raw_rows = cur.fetchall()
+
+            scan_truncated = len(raw_rows) > safe_scan
+            if scan_truncated:
+                raw_rows = raw_rows[:safe_scan]
+
+            parsed_entries: List[Tuple[datetime, InvocationLogItem]] = []
+            for r in raw_rows:
+                params_summary: Dict[str, Any] = {}
+                try:
+                    params_summary = json.loads(r["params_summary"])
+                except Exception:
+                    pass
+                r_keys = set(r.keys())
+                norm_ts = _normalize_timestamp_str(r["timestamp"])
+                item = InvocationLogItem(
+                    id=r["id"],
+                    timestamp=norm_ts,
+                    user_id=r["user_id"],
+                    client_id=r["client_id"],
+                    service_id=r["service_id"],
+                    tool_name=r["tool_name"],
+                    params_summary=params_summary,
+                    user_question=(r["user_question"] or "") if "user_question" in r_keys else "",
+                    response_summary=(r["response_summary"] or "") if "response_summary" in r_keys else "",
+                    result_status=r["result_status"],
+                    duration_ms=r["duration_ms"],
+                    client_ip=(r["client_ip"] or "") if "client_ip" in r_keys else "",
+                    trace_id=r["trace_id"] or "",
+                    risk_level=(r["risk_level"] or "") if "risk_level" in r_keys else "",
+                    response_bytes=int(r["response_bytes"] or 0) if "response_bytes" in r_keys else 0,
+                )
+                parsed_entries.append((_parse_dt(norm_ts), item))
+
+            # 2. 按时间正序归并
+            parsed_entries.sort(key=lambda pair: (pair[0], pair[1].id))
+            # groups: list of [last_dt, trace_key, list[InvocationLogItem]]
+            groups: List[List[Any]] = []
+            active_by_key: Dict[Tuple[str, str], List[Any]] = {}
+
+            for curr_dt, item in parsed_entries:
+                norm_q = " ".join((item.user_question or "").split())
+                if norm_q:
+                    g_key = (item.user_id, norm_q)
+                    existing = active_by_key.get(g_key)
+                    if existing is not None and (curr_dt - existing[0]).total_seconds() <= safe_gap:
+                        existing[0] = curr_dt
+                        existing[2].append(item)
+                    else:
+                        new_group = [curr_dt, f"tr_{item.id}", [item]]
+                        groups.append(new_group)
+                        active_by_key[g_key] = new_group
+                else:
+                    # 无原始提问严禁合并
+                    groups.append([curr_dt, f"single_{item.id}", [item]])
+
+            # 3. 构造 InvocationTraceItem 并执行 Trace 级精准过滤
+            tool_kw = tool_name.strip().lower() if tool_name and tool_name.strip() else None
+            svc_filter = service_id.strip() if service_id and service_id.strip() else None
+            status_filter = status.strip() if status and status.strip() else None
+
+            matched: List[Tuple[datetime, str, InvocationTraceItem]] = []
+            for last_dt, trace_key, steps in groups:
+                first_step = steps[0]
+                last_step = steps[-1]
+                failed_count = sum(1 for s in steps if s.result_status != "success")
+                if failed_count == 0:
+                    overall_status: str = "success"
+                elif last_step.result_status == "success":
+                    overall_status = "recovered"
+                else:
+                    overall_status = "failed"
+
+                services_dedup: List[str] = []
+                for s in steps:
+                    if s.service_id not in services_dedup:
+                        services_dedup.append(s.service_id)
+
+                if svc_filter and svc_filter not in services_dedup:
+                    continue
+                if tool_kw and not any(tool_kw in (s.tool_name or "").lower() for s in steps):
+                    continue
+                if status_filter:
+                    if status_filter in ("failed", "non_success"):
+                        if failed_count == 0:
+                            continue
+                    elif status_filter == "success":
+                        if overall_status != "success":
+                            continue
+                    elif status_filter == "recovered":
+                        if overall_status != "recovered":
+                            continue
+                    else:
+                        if not any(s.result_status == status_filter for s in steps):
+                            continue
+
+                trace_item = InvocationTraceItem(
+                    trace_key=trace_key,
+                    user_id=first_step.user_id,
+                    client_id=first_step.client_id,
+                    client_ip=first_step.client_ip or last_step.client_ip,
+                    user_question=first_step.user_question,
+                    started_at=first_step.timestamp,
+                    ended_at=last_step.timestamp,
+                    step_count=len(steps),
+                    failed_count=failed_count,
+                    total_duration_ms=round(sum(float(s.duration_ms or 0.0) for s in steps), 2),
+                    services=services_dedup,
+                    overall_status=overall_status,  # type: ignore[arg-type]
+                    steps=steps,
+                )
+                matched.append((last_dt, last_step.id, trace_item))
+
+            # 4. 按 ended_at 倒序（同时间戳按末步 id 倒序）分页返回
+            matched.sort(key=lambda t: (t[0], t[1]), reverse=True)
+            total_traces = len(matched)
+            page_items = [t[2] for t in matched[safe_offset : safe_offset + safe_limit]]
+            return page_items, total_traces, scan_truncated
 
         return await asyncio.to_thread(_sync_op)
 

@@ -246,6 +246,13 @@ def build_app() -> FastAPI:
                         or f"Auto-configured upstream service {svc.service_id}",
                         owner=(manifest.get("author") if manifest else None) or "",
                         credential_schema=manifest_cred_schema,
+                        admin_extension=(
+                            str(manifest["admin_extension"]).strip()
+                            if manifest
+                            and isinstance(manifest.get("admin_extension"), str)
+                            and manifest["admin_extension"].strip()
+                            else None
+                        ),
                     )
                     await store.register_service(reg)
                     discovered_saved = False

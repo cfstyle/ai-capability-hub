@@ -569,6 +569,26 @@ class InvocationLogItem(BaseModel):
     response_bytes: int = Field(default=0, description="原始响应序列化后的 UTF-8 字节数")
 
 
+class InvocationTraceItem(BaseModel):
+    """按用户提问归并后的多步工具调用 Trace 模型"""
+
+    trace_key: str = Field(..., description="Trace 稳定标识")
+    user_id: str = Field(default="default-agent", description="调用主体")
+    client_id: str = Field(default="mcp-client", description="客户端应用")
+    client_ip: str = Field(default="", description="请求来源 IP")
+    user_question: str = Field(default="", description="用户原始提问")
+    started_at: str = Field(..., description="首步规范化时间戳")
+    ended_at: str = Field(..., description="末步规范化时间戳")
+    step_count: int = Field(..., description="步骤总数")
+    failed_count: int = Field(default=0, description="非 success 步骤数")
+    total_duration_ms: float = Field(default=0.0, description="各步耗时总和（毫秒）")
+    services: List[str] = Field(default_factory=list, description="去重保序的 service_id 列表")
+    overall_status: Literal["success", "recovered", "failed"] = Field(
+        ..., description="整体状态: success / recovered / failed"
+    )
+    steps: List[InvocationLogItem] = Field(default_factory=list, description="按时间正序排列的调用步骤")
+
+
 # --- 面向非开发者的公开门户 (Capability Portal) 数据模型 ---
 
 

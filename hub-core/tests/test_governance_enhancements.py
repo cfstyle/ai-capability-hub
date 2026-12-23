@@ -246,6 +246,11 @@ def test_permission_webhook_nonblocking_on_create_and_review(enh_client: TestCli
         },
     )
     assert create_resp.status_code == 200, create_resp.text
+    import time
+    for _ in range(100):
+        if len(captured_events) >= 1:
+            break
+        time.sleep(0.01)
     req_data = create_resp.json()
     assert req_data["created_at"].endswith("Z")
     assert len(captured_events) == 1
@@ -269,10 +274,16 @@ def test_permission_webhook_nonblocking_on_create_and_review(enh_client: TestCli
         json={"status": "approved", "reviewer": "admin_li", "comment": "同意开通"},
     )
     assert review_resp.status_code == 200, review_resp.text
+    # dispatch_permission_notify 使用 loop.create_task 非阻塞回调，给事件循环短暂调度窗口
+    for _ in range(100):
+        if len(captured_events) >= 2:
+            break
+        time.sleep(0.01)
     assert len(captured_events) == 2
     assert captured_events[1]["payload"]["event"] == "permission_reviewed"
     assert captured_events[1]["payload"]["status"] == "approved"
-    assert captured_events[1]["payload"]["reviewer"] == "admin_li"
+    # 审批接口强制以鉴权身份（静态 admin key 默认 "admin"）覆盖 body.reviewer 防伪造
+    assert captured_events[1]["payload"]["reviewer"] == "admin"
     assert captured_events[1]["payload"]["review_comment"] == "同意开通"
 
 
