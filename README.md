@@ -97,7 +97,7 @@ docker-compose ps
 curl http://localhost:8080/healthz
 ```
 
-如需增量同步至隔离内网环境（前端已合并至 `RgOne/frontend`），请使用 `bash scripts/export-offline.sh code`（纯代码 `< 300KB`）或 `bash scripts/export-offline.sh all linux/amd64`（含 `mcp-runner:latest` 与 `ai-capability-hub-hub-core:latest`）。详见 [升级手册](docs/UPGRADE_GUIDE.md)。
+如需增量同步至隔离内网环境（前端已合并至 `RgOne/frontend`），请使用 `bash scripts/export-offline.sh code`（纯代码 `< 300KB`）、`bash scripts/export-offline.sh code --with-packages`（代码 + 新增 Python 依赖）或 `bash scripts/export-offline.sh all linux/amd64`（首次全量，含 `mcp-runner:latest` 与 `ai-capability-hub-hub-core:latest`）。详见 [升级手册](docs/UPGRADE_GUIDE.md)。
 
 ## 项目结构
 
@@ -115,10 +115,12 @@ ai-capability-hub/
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── services/                  # 官方内置业务 MCP 服务（均基于 FastMCP + mcp-runner）
-│   ├── builtin-services.json  # 9 大内置服务清单（xiaomishu/echarts-viz/db-query/daas-query/daas-hr/rgone-portal/ruyicha/ticm-query/policy-query）
+│   ├── builtin-services.json  # 10 大内置服务清单（xiaomishu/echarts-viz/db-query/daas-query/daas-hr/daas-biz/rgone-portal/ruyicha/ticm-query/policy-query）
 │   ├── python-mcp-demo/       # 标准插件脚手架与红线规范
 │   └── <service-id>/          # 各业务服务（server.py + manifest.json + QUICKSTART.md + tests/）
-├── docs/                      # 项目文档
+├── scripts/                   # 底座构建、离线增量导出与安装脚本
+├── docs/                      # 面向人员阅读的方案、规范与升级文档
+├── PROJECT_MEMORY.md          # 面向 AI 与维护者的紧凑模块地图与发布红线
 ├── docker-compose.yml         # 生产编排
 ├── docker-compose.dev.yml     # 开发覆盖
 ├── .env.example               # 环境变量模板
@@ -156,9 +158,9 @@ pytest tests/ -v
 
 ## 内置业务 MCP 服务概览
 
-平台在 `services/builtin-services.json` 中内置了 9 个开箱即用的业务 MCP 服务，统一运行在 `mcp-runner:latest` 共享底座上，支持进程托管、热插拔与权限分级（L0/L1/L2）：
+平台在 `services/builtin-services.json` 中内置了 10 个开箱即用的业务 MCP 服务，统一运行在 `mcp-runner:latest` 共享底座上，支持进程托管、热插拔与权限分级（L0/L1/L2）：
 
-- 数据分析与查询：`db-query`、`daas-query`、`daas-hr`、`echarts-viz`
+- 数据分析与查询：`db-query`、`daas-query`、`daas-hr`、`daas-biz`、`echarts-viz`
 - 金融、尽调与制度：`ticm-query`、`ruyicha`、`policy-query`
 - 协同与办公通知：`xiaomishu`、`rgone-portal`
 
@@ -167,16 +169,16 @@ pytest tests/ -v
 **版本：** V0.2.2+ — 生产协同阶段
 
 - [x] Hub Core 聚合网关与治理中间件（L0/L1/L2 权限、个人凭据隔离与脱敏审计）
-- [x] 9 个官方内置业务 MCP 服务上线与标准化门禁
+- [x] 10 个官方内置业务 MCP 服务上线与标准化门禁
 - [x] 与 RgOne 统一门户、90 天免登、个人工作台与增量升级流程联调通过
 
 ## 相关文档
 
-- [项目架构记忆与发布规范 (Project Memory)](PROJECT_MEMORY.md)
+- [AI 协作记忆与工程红线（维护者 / AI 速查）](PROJECT_MEMORY.md)
+- [MCP 插件开发与发布规范](docs/MCP插件开发与发布规范.md)
+- [离线部署与增量升级手册](docs/UPGRADE_GUIDE.md)
 - [ADR-010：自研业务 MCP 服务交付架构与共享底座](docs/adr/ADR-010-业务MCP交付架构与共享底座.md)
 - [总体方案](docs/企业级%20AI%20业务能力中心-总体方案.md)
-- [V0.2 评审意见与修订决策](docs/AI%20Capability%20Hub%20V0.2%20评审意见与%20V0.2.1%20修订决策.md)
-- [V0.2.2 二轮评审回复](docs/AI%20Capability%20Hub%20V0.2.2：二轮评审回复与实施决策.md)
 
 ## License
 
@@ -190,7 +192,7 @@ Compose 默认启用 `HUB_AUTO_SYNC_BUILTIN_SERVICES=true`。本地直接运行 
 
 需要手动热发布时，执行 `python scripts/package-mcp.py --builtin` 或 `python scripts/package-mcp.py echarts-viz`，将 `dist/` 中的 ZIP 上传到 RgOne 的 MCP 服务治理页面。
 
-新装或升级后，设置 `ACH_URL` 和已有的 `HUB_ADMIN_API_KEY`，再核验 `services/builtin-services.json` 中启用的 9 个内置服务是否全部托管上线。未启用管理密钥的环境可使用 RgOne 管理员 JWT，并将请求头替换为 `Authorization: Bearer ...`。
+新装或升级后，设置 `ACH_URL` 和已有的 `HUB_ADMIN_API_KEY`，再核验 `services/builtin-services.json` 中启用的 10 个内置服务是否全部托管上线。未启用管理密钥的环境可使用 RgOne 管理员 JWT，并将请求头替换为 `Authorization: Bearer ...`。
 
 ```sh
 curl -fsS -H "X-Admin-Key: ${HUB_ADMIN_API_KEY}" "${ACH_URL%/}/api/v1/services" |
