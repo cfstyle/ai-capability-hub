@@ -101,14 +101,14 @@ def is_tool_allowed_readonly(
     if not allowlist:
         return False, "Readonly allowlist is empty (Fail-Closed)"
 
-    # 检查工具短名与完整键名中的禁用写操作关键词
+    # 检查工具短名中的禁用写操作关键词（兼容 snake_case / kebab-case / camelCase 词边界，避免误伤如 rewrite 等只读词）
     short_name = key.split("__", 1)[1] if "__" in key else key
-    lower_short = short_name.lower()
+    normalized_short = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", short_name).lower()
     for kw in blocked_keywords:
         clean_kw = kw.strip().lower()
         if not clean_kw:
             continue
-        if re.search(rf"(^|[_-]){re.escape(clean_kw)}([_-]|$)", lower_short) or clean_kw in lower_short:
+        if re.search(rf"(^|[_-]){re.escape(clean_kw)}([_-]|$)", normalized_short):
             return False, f"Blocked by keyword '{clean_kw}' in tool '{short_name}'"
 
     matched = any(fnmatch.fnmatch(key, pattern) for pattern in allowlist)
