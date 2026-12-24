@@ -13,6 +13,13 @@ from typing import Any
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from acl_store import (
+    list_acl_backups,
+    rollback_acl_backup,
+    save_acl_payload,
+    validate_acl_payload,
+)
+
 
 def _verify_internal_secret(request: Request) -> JSONResponse | None:
     expected = os.getenv("HUB_INTERNAL_SERVICE_SECRET", "").strip()
@@ -265,3 +272,107 @@ def register_admin_routes(mcp: Any, biz_guard: Any) -> None:
                 "sql_result": sql_result,
             },
         )
+
+    async def _read_json_object(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+        raw = await request.body()
+        if not raw:
+            return {}, None
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None, JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
+        if not isinstance(parsed, dict):
+            return None, JSONResponse(status_code=400, content={"detail": "JSON body must be an object"})
+        return parsed, None
+
+    def _reload_biz_guard() -> str | None:
+        biz_guard.policy_mgr.clear_snapshots()
+        return biz_guard.ensure_loaded_or_error()
+
+    @mcp.custom_route("/internal/admin/rules/acl/validate", methods=["POST"])
+    async def internal_admin_validate_acl(request: Request) -> JSONResponse:
+        denied = _verify_internal_secret(request)
+        if denied is not None:
+            return denied
+
+        body, parse_err = await _read_json_object(request)
+        if parse_err is not None or body is None:
+            return parse_err or JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
+
+        if "business_acl" not in body:
+            return JSONResponse(status_code=400, content={"detail": "Missing business_acl field"})
+
+        acl_path = biz_guard.policy_mgr._acl_path()
+        result = validate_acl_payload(body["business_acl"], acl_path)
+        return JSONResponse(status_code=200, content=result)
+
+    @mcp.custom_route("/internal/admin/rules/acl", methods=["POST"])
+    async def internal_admin_save_acl(request: Request) -> JSONResponse:
+        denied = _verify_internal_secret(request)
+        if denied is not None:
+            return denied
+
+        body, parse_err = await _read_json_object(request)
+        if parse_err is not None or body is None:
+            return parse_err or JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
+
+        if "business_acl" not in body:
+            return JSONResponse(status_code=400, content={"detail": "Missing business_acl field"})
+
+        operator = str(request.headers.get("X-Admin-Operator") or "admin").strip() or "admin"
+        comment = str(body.get("comment") or "").strip()
+        acl_path = biz_guard.policy_mgr._acl_path()
+        try:
+            saved = save_acl_payload(
+                body["business_acl"],
+                acl_path,
+                operator=operator,
+                comment=comment,
+            )
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+        reload_err = _reload_biz_guard()
+        if reload_err is not None:
+            return JSONResponse(status_code=500, content={"detail": f"写入后热重载失败: {reload_err}"})
+        return JSONResponse(status_code=200, content=saved)
+
+    @mcp.custom_route("/internal/admin/rules/backups", methods=["GET"])
+    async def internal_admin_list_backups(request: Request) -> JSONResponse:
+        denied = _verify_internal_secret(request)
+        if denied is not None:
+            return denied
+
+        acl_path = biz_guard.policy_mgr._acl_path()
+        return JSONResponse(status_code=200, content={"backups": list_acl_backups(acl_path)})
+
+    @mcp.custom_route("/internal/admin/rules/rollback", methods=["POST"])
+    async def internal_admin_rollback_acl(request: Request) -> JSONResponse:
+        denied = _verify_internal_secret(request)
+        if denied is not None:
+            return denied
+
+        body, parse_err = await _read_json_object(request)
+        if parse_err is not None or body is None:
+            return parse_err or JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
+
+        backup_id = str(body.get("backup_id") or "").strip()
+        comment = str(body.get("comment") or "").strip()
+        operator = str(request.headers.get("X-Admin-Operator") or "admin").strip() or "admin"
+        acl_path = biz_guard.policy_mgr._acl_path()
+        try:
+            res = rollback_acl_backup(
+                backup_id,
+                acl_path,
+                operator=operator,
+                comment=comment,
+            )
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        except FileNotFoundError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+        reload_err = _reload_biz_guard()
+        if reload_err is not None:
+            return JSONResponse(status_code=500, content={"detail": f"回滚后热重载失败: {reload_err}"})
+        return JSONResponse(status_code=200, content=res)

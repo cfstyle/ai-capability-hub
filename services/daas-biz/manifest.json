@@ -2,7 +2,7 @@
   "manifest_version": "1.0.0",
   "service_id": "daas-biz",
   "name": "业务数据分析助手",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "admin_extension": "daas-biz-policy",
   "author": "信息科技部",
   "description": "面向全行及分支行一线业务人员的自助取数、报表分析与指标口径解释服务，按员工部门与岗位权限自动控制可查数据范围并脱敏敏感信息，可直接衔接图表生成。结果仅作内部经营分析参考，正式报送以官方报表系统为准。",

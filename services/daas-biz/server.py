@@ -9,7 +9,7 @@ from pathlib import Path
 
 _BIZ_DIR = Path(__file__).resolve().parent
 os.environ.setdefault("MCP_SERVICE_NAME", "daas-biz")
-os.environ.setdefault("MCP_SERVICE_VERSION", "1.0.2")
+os.environ.setdefault("MCP_SERVICE_VERSION", "1.0.3")
 os.environ.setdefault("DAAS_AUDIENCE_MODE", "business")
 os.environ.setdefault("DAAS_BUSINESS_ACL_PATH", str(_BIZ_DIR / "rules" / "business_acl.json"))
 os.environ.setdefault("DAAS_ROW_POLICY_PATH", str(_BIZ_DIR / "rules" / "row_policy.json"))

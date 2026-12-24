@@ -38,3 +38,8 @@ Thumbs.db
 # Local AI execution plans
 .ai-plans/
 
+# daas-biz runtime ACL backups & eval local artifacts
+services/daas-biz/rules/.backups/
+evals/config.local.json
+evals/reports/
+

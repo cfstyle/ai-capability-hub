@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
@@ -54,7 +55,7 @@ logger = logging.getLogger(__name__)
 admin_ext_router = APIRouter(tags=["admin-ext"])
 
 _SUBPATH_RE = re.compile(r"^[A-Za-z0-9_/-]+$")
-_READONLY_POST_SUBPATHS = frozenset({"dry-run"})
+_READONLY_POST_SUBPATHS = frozenset({"dry-run", "rules/acl/validate"})
 
 
 def _validate_subpath(subpath: str) -> str:
@@ -104,11 +105,14 @@ async def _resolve_target_service(service_id: str, request: Request):
 async def _build_forward_headers(
     request: Request,
     simulate_emp_no: str,
+    operator: Optional[str] = None,
 ) -> tuple[Dict[str, str], Optional[Dict[str, Any]]]:
     headers: Dict[str, str] = {}
     internal_secret = _read_internal_secret(request)
     if internal_secret:
         headers["X-Internal-Secret"] = internal_secret
+    if operator is not None:
+        headers["X-Admin-Operator"] = str(operator or "admin").strip() or "admin"
 
     resolved_employee: Optional[Dict[str, Any]] = None
     emp_no = simulate_emp_no.strip()
@@ -193,10 +197,12 @@ async def proxy_admin_ext_post(
     authorization: Optional[str] = Header(None),
     _admin: str = Depends(_dep_audit_or_admin),
 ) -> Response:
-    """透传 POST 至受控子服务 /internal/admin/{subpath}（dry-run 允许只读审计角色，其余写路径强制 hub:admin）"""
+    """透传 POST 至受控子服务 /internal/admin/{subpath}（只读校验与 dry-run 允许审计角色，其余写路径强制 hub:admin）"""
     clean_subpath = _validate_subpath(subpath)
-    if clean_subpath not in _READONLY_POST_SUBPATHS:
-        await _verify_admin_dep(request, x_api_key, x_admin_key, authorization)
+    is_write_op = clean_subpath not in _READONLY_POST_SUBPATHS
+    operator = _admin
+    if is_write_op:
+        operator = await _verify_admin_dep(request, x_api_key, x_admin_key, authorization)
 
     _svc, base_url = await _resolve_target_service(service_id, request)
 
@@ -214,12 +220,17 @@ async def proxy_admin_ext_post(
         if isinstance(body_emp, str):
             emp_no = body_emp.strip()
 
-    headers, resolved_employee = await _build_forward_headers(request, emp_no)
+    headers, resolved_employee = await _build_forward_headers(
+        request,
+        emp_no,
+        operator=str(operator or "admin"),
+    )
     query_params = [
         (k, v) for k, v in request.query_params.multi_items()
         if k != "simulate_emp_no"
     ]
     target_url = f"{base_url}/internal/admin/{clean_subpath}"
+    start_ts = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
             if json_payload is not None:
@@ -233,8 +244,30 @@ async def proxy_admin_ext_post(
                     target_url, params=query_params, content=raw_body, headers=headers
                 )
     except httpx.RequestError as exc:
-        logger.warning("admin-ext POST %s failed: %s", target_url, exc)
+        duration_ms = round((time.perf_counter() - start_ts) * 1000, 2)
+        if is_write_op:
+            logger.warning(
+                "admin-ext write failed operator=%s service_id=%s subpath=%s duration_ms=%s error=%s",
+                operator,
+                service_id,
+                clean_subpath,
+                duration_ms,
+                exc,
+            )
+        else:
+            logger.warning("admin-ext POST %s failed: %s", target_url, exc)
         raise HTTPException(status_code=502, detail=f"Downstream admin-ext unreachable: {exc}")
+
+    if is_write_op:
+        duration_ms = round((time.perf_counter() - start_ts) * 1000, 2)
+        logger.info(
+            "admin-ext write operator=%s service_id=%s subpath=%s status_code=%s duration_ms=%s",
+            operator,
+            service_id,
+            clean_subpath,
+            resp.status_code,
+            duration_ms,
+        )
 
     return _build_proxy_response(
         resp,
