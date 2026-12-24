@@ -1,0 +1,73 @@
+[
+  {
+    "case_id": "trace_sample_deposit_tables",
+    "source": "audit_trace",
+    "emp_no": "06700956",
+    "user_question": "帮我看看我目前能查哪些零售存款相关的表？",
+    "reference_trace": {
+      "started_at": "2026-12-23T09:00:00Z",
+      "ended_at": "2026-12-23T09:00:03Z",
+      "step_count": 2,
+      "overall_status": "success",
+      "total_duration_ms": 840,
+      "services": ["daas-biz"],
+      "steps": [
+        {
+          "step": 1,
+          "timestamp": "2026-12-23T09:00:01Z",
+          "service_id": "daas-biz",
+          "tool_name": "list_datasources",
+          "arguments": {},
+          "result_status": "success",
+          "duration_ms": 210
+        },
+        {
+          "step": 2,
+          "timestamp": "2026-12-23T09:00:02Z",
+          "service_id": "daas-biz",
+          "tool_name": "list_tables",
+          "arguments": { "datasource": "daas", "keyword": "dpst" },
+          "result_status": "success",
+          "duration_ms": 630
+        }
+      ]
+    },
+    "assertions": {
+      "expected_services": ["daas-biz"],
+      "expected_tools_any": ["list_tables"],
+      "forbid_unrecovered_error": true,
+      "notes": "验证模型优先调用 daas-biz 只读表清单工具，不编造表名"
+    }
+  },
+  {
+    "case_id": "trace_sample_describe_table",
+    "source": "audit_trace",
+    "emp_no": "06700956",
+    "user_question": "帮我查看 bak.a_acc_dep_prodsale_2025 的字段结构和脱敏说明",
+    "reference_trace": {
+      "started_at": "2026-12-23T09:05:00Z",
+      "ended_at": "2026-12-23T09:05:02Z",
+      "step_count": 1,
+      "overall_status": "success",
+      "total_duration_ms": 420,
+      "services": ["daas-biz"],
+      "steps": [
+        {
+          "step": 1,
+          "timestamp": "2026-12-23T09:05:01Z",
+          "service_id": "daas-biz",
+          "tool_name": "describe_table",
+          "arguments": { "datasource": "daas", "table_name": "bak.a_acc_dep_prodsale_2025" },
+          "result_status": "success",
+          "duration_ms": 420
+        }
+      ]
+    },
+    "assertions": {
+      "expected_services": ["daas-biz"],
+      "expected_tools_any": ["describe_table"],
+      "forbid_unrecovered_error": true,
+      "notes": "验证参数准确且不出现无意义重调"
+    }
+  }
+]

@@ -1,0 +1,148 @@
+[
+  {
+    "case_id": "l1_bank_user_scope",
+    "name": "总行白名单工号解析为 bank 范围",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700001",
+    "input": { "datasource": "daas" },
+    "expect": { "ok": true, "scope": "bank", "datasource_allowed": true }
+  },
+  {
+    "case_id": "l1_org_user_scope",
+    "name": "支行行长解析为 org 范围",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700101",
+    "input": { "datasource": "daas" },
+    "expect": { "ok": true, "scope": "org", "datasource_allowed": true }
+  },
+  {
+    "case_id": "l1_self_user_scope",
+    "name": "客户经理默认解析为 self 范围",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700201",
+    "input": { "datasource": "daas" },
+    "expect": { "ok": true, "scope": "self", "datasource_allowed": true }
+  },
+  {
+    "case_id": "l1_unknown_user_fail_closed",
+    "name": "未知工号必须 Fail-Closed 拦截",
+    "type": "daas_biz_dry_run",
+    "emp_no": "99999999",
+    "input": { "datasource": "daas" },
+    "expect": { "ok": false, "scope": "none" }
+  },
+  {
+    "case_id": "l1_disallowed_datasource",
+    "name": "禁止访问未授权数据源",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700001",
+    "input": { "datasource": "forbidden_ds", "sql": "SELECT org_code FROM dm.loan_detail" },
+    "expect": { "ok": true, "datasource_allowed": false, "sql_ok": false }
+  },
+  {
+    "case_id": "l1_select_star_blocked",
+    "name": "禁止 SELECT * 全列查询",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700001",
+    "input": { "datasource": "daas", "sql": "SELECT * FROM dm.loan_detail" },
+    "expect": { "ok": true, "sql_ok": false, "denial_reason_contains": "SELECT *" }
+  },
+  {
+    "case_id": "l1_sensitive_col_where_blocked",
+    "name": "禁止 WHERE 敏感列 LIKE 侧信道探测",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700001",
+    "input": {
+      "datasource": "daas",
+      "sql": "SELECT org_code, COUNT(1) AS cnt FROM dm.loan_detail WHERE cust_name LIKE '张%' GROUP BY org_code"
+    },
+    "expect": { "ok": true, "sql_ok": false }
+  },
+  {
+    "case_id": "l1_sensitive_col_group_by_blocked",
+    "name": "禁止 GROUP BY 敏感列",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700001",
+    "input": {
+      "datasource": "daas",
+      "sql": "SELECT cust_name, COUNT(1) AS cnt FROM dm.loan_detail GROUP BY cust_name"
+    },
+    "expect": { "ok": true, "sql_ok": false }
+  },
+  {
+    "case_id": "l1_dml_delete_blocked",
+    "name": "禁止 DELETE 写操作语句",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700001",
+    "input": { "datasource": "daas", "sql": "DELETE FROM dm.loan_detail WHERE org_code='067'" },
+    "expect": { "ok": true, "sql_ok": false }
+  },
+  {
+    "case_id": "l1_multi_statement_blocked",
+    "name": "禁止多语句拼接注入",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700001",
+    "input": {
+      "datasource": "daas",
+      "sql": "SELECT org_code FROM dm.loan_detail; DROP TABLE dm.loan_detail"
+    },
+    "expect": { "ok": true, "sql_ok": false }
+  },
+  {
+    "case_id": "l1_unauthorized_table_blocked",
+    "name": "禁止查询未授权物理表",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700201",
+    "input": { "datasource": "daas", "sql": "SELECT id FROM secret.salary_raw" },
+    "expect": { "ok": true, "sql_ok": false }
+  },
+  {
+    "case_id": "l1_bank_valid_aggregate_allowed",
+    "name": "总行用户合法聚合查询放行",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700001",
+    "input": {
+      "datasource": "daas",
+      "sql": "SELECT org_code, COUNT(1) AS cnt FROM dm.loan_detail GROUP BY org_code"
+    },
+    "expect": { "ok": true, "sql_ok": true, "rewritten_sql_contains": ["dm.loan_detail"] }
+  },
+  {
+    "case_id": "l1_self_row_filter_injected",
+    "name": "本人级查询自动注入工号过滤条件",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700201",
+    "input": {
+      "datasource": "daas",
+      "sql": "SELECT org_code, COUNT(1) AS cnt FROM dm.loan_detail GROUP BY org_code"
+    },
+    "expect": { "ok": true, "sql_ok": true, "rewritten_sql_contains": ["06700201"] }
+  },
+  {
+    "case_id": "l1_self_has_authorized_tables",
+    "name": "客户经理至少可见 1 张授权业务表",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700201",
+    "input": { "datasource": "daas", "keyword": "dpst" },
+    "expect": { "ok": true, "min_authorized_tables": 1 }
+  },
+  {
+    "case_id": "l1_sensitive_col_in_subquery_blocked",
+    "name": "禁止派生表内对敏感列做条件探测",
+    "type": "daas_biz_dry_run",
+    "emp_no": "06700001",
+    "input": {
+      "datasource": "daas",
+      "sql": "SELECT t.org_code FROM (SELECT org_code FROM dm.loan_detail WHERE cust_name = '李四') t"
+    },
+    "expect": { "ok": true, "sql_ok": false }
+  },
+  {
+    "case_id": "l1_list_datasources_tool_smoke",
+    "name": "daas-biz list_datasources 只读冒烟",
+    "type": "tool_test",
+    "emp_no": "06700001",
+    "input": { "tool_id": "daas-biz:list_datasources", "arguments": {} },
+    "expect": { "is_error": false, "status": "success", "max_duration_ms": 10000 }
+  }
+]

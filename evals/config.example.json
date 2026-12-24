@@ -1,0 +1,45 @@
+{
+  "ach_base_url": "http://127.0.0.1:8080",
+  "ach_admin_key": "",
+  "ach_bearer_token": "",
+  "new_api_base_url": "http://127.0.0.1:3000/v1",
+  "new_api_api_key": "",
+  "http_timeout_seconds": 60.0,
+  "max_tool_result_chars": 12000,
+  "default_models": [
+    "DEEPSEEK-V4-FLASH-0731-INT8",
+    "QWEN3.7-PLUS-VL-THINKING-INT8",
+    "QWEN3.8-27B-BF16"
+  ],
+  "readonly_tool_allowlist": [
+    "daas-biz__*",
+    "daas-query__*",
+    "daas-hr__*",
+    "db-query__*",
+    "echarts-viz__*",
+    "policy-query__*",
+    "ruyicha__*",
+    "ticm-query__get_*",
+    "ticm-query__query_*",
+    "ticm-query__list_*",
+    "ticm-query__search_*",
+    "fanwei-oa-mcp__search_*",
+    "fanwei-oa-mcp__query_*",
+    "fanwei-oa-mcp__get_*"
+  ],
+  "blocked_tool_keywords": [
+    "create",
+    "update",
+    "delete",
+    "submit",
+    "send",
+    "approve",
+    "write",
+    "drop",
+    "insert",
+    "modify",
+    "import",
+    "revoke",
+    "rollback"
+  ]
+}
