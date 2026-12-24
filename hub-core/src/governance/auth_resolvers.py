@@ -20,10 +20,11 @@ logger = logging.getLogger(__name__)
 class IngressAuthError(Exception):
     """入站鉴权明确失败（Fail-Closed，绝不静默降级为 guest）"""
 
-    def __init__(self, detail: str, status_code: int = 401) -> None:
+    def __init__(self, detail: str, status_code: int = 401, *, hard_fail: bool = False) -> None:
         super().__init__(detail)
         self.detail = detail
         self.status_code = status_code
+        self.hard_fail = hard_fail
 
 
 @dataclass(frozen=True)
@@ -93,7 +94,7 @@ class JwtBearerResolver:
         if ctx.store is not None and await ctx.store.is_token_revoked(
             user_payload.sub, user_payload.iat
         ):
-            raise IngressAuthError("用户账号已停用或凭证已被吊销", status_code=401)
+            raise IngressAuthError("用户账号已停用或凭证已被吊销", status_code=401, hard_fail=True)
 
         caller_source = (user_payload.client_id or "").strip() or self.name
         conversation_id = (ctx.headers.get("x-hub-conversation-id") or "").strip()[:128]

@@ -154,9 +154,9 @@ class AuthContextMiddleware:
                 try:
                     auth_result = await resolve_ingress_auth(ingress_ctx)
                 except IngressAuthError as exc:
-                    # 已被吊销、显式携带无效凭证访问 /mcp 或明确 403 时，绝不降级为 guest
+                    # 已被吊销/明确 hard_fail、显式携带无效凭证访问 /mcp 或明确 403 时，绝不降级为 guest
                     if scope["type"] == "http" and (
-                        exc.detail == "用户账号已停用或凭证已被吊销"
+                        exc.hard_fail
                         or path.startswith("/mcp")
                         or exc.status_code == 403
                     ):
