@@ -67,6 +67,12 @@ current_user_question_cv: contextvars.ContextVar[str] = contextvars.ContextVar(
 current_user_context_cv: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
     "current_user_context_cv", default=None
 )
+current_caller_source_cv: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "current_caller_source_cv", default=""
+)
+current_conversation_id_cv: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "current_conversation_id_cv", default=""
+)
 
 
 def get_current_user() -> Optional[TokenPayload]:
@@ -92,6 +98,16 @@ def get_current_user_question() -> str:
 def get_current_user_context() -> Optional[Dict[str, Any]]:
     """获取当前请求上下文中的员工组织画像"""
     return current_user_context_cv.get()
+
+
+def get_current_caller_source() -> str:
+    """获取当前请求上下文中的入站调用来源标识（如 librechat / ide-client）"""
+    return current_caller_source_cv.get()
+
+
+def get_current_conversation_id() -> str:
+    """获取当前请求上下文中的上游会话标识（X-Hub-Conversation-Id）"""
+    return current_conversation_id_cv.get()
 
 
 def _get_auth_settings() -> Dict[str, Any]:

@@ -28,6 +28,7 @@ from src.governance.auth import (
     TokenPayload,
     current_user_context_cv,
     current_user_question_cv,
+    get_current_caller_source,
     get_current_client_ip,
     get_current_user,
     get_current_user_question,
@@ -252,7 +253,8 @@ class GovernanceMiddleware(Middleware):
         # 1. 提取当前上下文用户
         user = get_current_user()
         user_id = user.sub if user else "guest"
-        client_id = user.client_id if user and user.client_id else "mcp-client"
+        caller_source = get_current_caller_source()
+        client_id = caller_source or (user.client_id if user and user.client_id else "mcp-client")
         client_ip = get_current_client_ip()
 
         def _decode_user_question_header(raw_val: str) -> str:
