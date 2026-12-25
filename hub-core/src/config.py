@@ -91,6 +91,19 @@ class HubConfig(BaseSettings):
         default=None,
         description="对外暴露的统一 Gateway 入口 URL（例如 http://hub.example.com/mcp）",
     )
+    artifacts_dir: str = Field(
+        default="/app/data/artifacts",
+        description="临时产物存储目录（供 echarts-viz PNG 与 office-doc 生成文件共享下载）",
+    )
+    artifacts_ttl_hours: int = Field(
+        default=24,
+        ge=1,
+        description="临时产物保留时长（小时），超期自动清理",
+    )
+    public_artifacts_url: Optional[str] = Field(
+        default=None,
+        description="临时产物对外访问基址（留空时自动从 HUB_PUBLIC_MCP_URL 推导 /mcp-artifacts）",
+    )
     rgone_notify_webhook_url: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("RGONE_NOTIFY_WEBHOOK_URL", "HUB_RGONE_NOTIFY_WEBHOOK_URL"),

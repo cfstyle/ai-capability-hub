@@ -75,6 +75,7 @@ IMPORT_TO_PACKAGE: Dict[str, str] = {
     "dotenv": "python-dotenv",
     "bs4": "beautifulsoup4",
     "docx": "python-docx",
+    "pptx": "python-pptx",
     "jwt": "pyjwt",
     "jose": "python-jose",
     "psycopg2": "psycopg2-binary",

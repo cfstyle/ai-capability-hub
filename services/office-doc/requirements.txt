@@ -1,0 +1,4 @@
+# 底座镜像 mcp-runner 已预装 openpyxl、xlsxwriter、python-docx、xlrd、reportlab、fastmcp、starlette、uvicorn
+# 以下仅声明底座外增量依赖（由 pack.py 自动打入离线 wheels/）
+python-pptx>=1.0.0
+pypdf>=4.0.0

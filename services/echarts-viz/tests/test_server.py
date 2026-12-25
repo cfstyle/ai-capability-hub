@@ -122,6 +122,45 @@ def test_combo_multi_bar_and_line_dual_y_axis() -> None:
     assert opt["yAxis"][1]["name"] == "存贷比(%)"
 
 
+def test_multiclient_onechat_switches_to_png_and_dsh_unchanged(tmp_path: Path, monkeypatch) -> None:
+    rows = [
+        {"支行": "如城", "存款": 120, "贷款": 90},
+        {"支行": "东陈", "存款": 85, "贷款": 65},
+    ]
+    # 1. 默认 / DSH 客户端 -> 原样返回 ```echarts JSON（零回归）
+    monkeypatch.setattr(server, "_get_inbound_headers", lambda: {"x-hub-client": "dsh", "x-hub-caller-source": "ide-client"})
+    res_dsh = asyncio.run(
+        server.build_echarts_chart(chart_type="bar", title="存贷对比", data=rows, output_mode="auto")
+    )
+    assert res_dsh["success"] is True
+    assert res_dsh["markdown_block"].startswith("```echarts\n")
+    assert "image_url" not in res_dsh
+
+    # 2. OneChat 客户端 -> 调用 png_renderer 输出 ![标题](image_url)
+    fake_png = tmp_path / "chart.png"
+    fake_png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    import types
+
+    fake_mod = types.SimpleNamespace(
+        render_echarts_option_to_png=lambda **kwargs: (fake_png, "http://hub.test/mcp-artifacts/abc/chart.png")
+    )
+    monkeypatch.setitem(sys.modules, "png_renderer", fake_mod)
+    monkeypatch.setattr(server, "_get_inbound_headers", lambda: {"x-hub-client": "onechat", "x-hub-caller-source": "librechat"})
+    res_onechat = asyncio.run(
+        server.build_echarts_chart(chart_type="bar", title="存贷对比", data=rows, output_mode="auto")
+    )
+    assert res_onechat["success"] is True
+    assert res_onechat["render_mode"] == "image"
+    assert res_onechat["image_url"] == "http://hub.test/mcp-artifacts/abc/chart.png"
+    assert res_onechat["markdown_block"] == "![存贷对比](http://hub.test/mcp-artifacts/abc/chart.png)"
+
+    # 3. 显式 output_mode="echarts" 在 OneChat 下仍强制返回 JSON
+    res_force_json = asyncio.run(
+        server.build_echarts_chart(chart_type="bar", title="存贷对比", data=rows, output_mode="echarts")
+    )
+    assert res_force_json["markdown_block"].startswith("```echarts\n")
+
+
 def test_histogram_auto_and_custom_bins() -> None:
     vals = [5, 12, 18, 22, 25, 31, 45, 58, 62, 74, 88, 95, 120, 145]
     res = asyncio.run(

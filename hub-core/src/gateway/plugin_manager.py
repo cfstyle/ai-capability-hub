@@ -615,6 +615,15 @@ class PluginManager:
         env["MCP_SERVICE_NAME"] = f"{service_id}-mcp"
         env["PYTHONUNBUFFERED"] = "1"
         env["FASTMCP_CHECK_FOR_UPDATES"] = "off"
+        # 注入共享临时产物目录与对外下载基址（供 echarts-viz PNG / office-doc 产物直出）
+        from src.api.artifacts import resolve_artifacts_dir, resolve_public_artifacts_url
+        artifacts_dir = resolve_artifacts_dir()
+        try:
+            artifacts_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        env["HUB_ARTIFACTS_DIR"] = str(artifacts_dir)
+        env["HUB_PUBLIC_ARTIFACTS_URL"] = resolve_public_artifacts_url()
 
         deps_dir = service_dir / ".deps"
         if deps_dir.is_symlink():

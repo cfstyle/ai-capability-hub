@@ -2,8 +2,8 @@
   "manifest_version": "1.0.0",
   "service_id": "echarts-viz",
   "name": "ECharts 数据可视化",
-  "version": "1.0.4",
-  "description": "将表格或结构化业务数据确定性地编译为纯 JSON 标准 ECharts 图表配置，支持柱状图、条形图、堆叠图、折线图、面积图、饼图、环形图、散点图、雷达图、双轴组合图与自动分箱直方图，配合 DSH 前端渲染插件（@rgone/echarts-renderer）实现对话内直接交互展示。",
+  "version": "1.1.0",
+  "description": "将表格或结构化业务数据确定性地编译为纯 JSON 标准 ECharts 图表配置，支持柱状图、条形图、堆叠图、折线图、面积图、饼图、环形图、散点图、雷达图、双轴组合图与自动分箱直方图。DSH 端配合 @rgone/echarts-renderer 原生交互渲染；OneChat / LibreChat 端自动输出高清 PNG 图表直链（零回归）。",
   "author": "信息科技部",
   "entrypoint": "server.py",
   "protocol": "streamable-http",
@@ -53,14 +53,14 @@
   "tools": [
     {
       "name": "build_echarts_chart",
-      "description": "将结构化记录数组或 Markdown/CSV 表格转为标准 ECharts 图表配置（支持柱状/条形/堆叠/折线/面积/饼图/环形/散点/雷达/双轴组合图）",
+      "description": "将结构化记录数组或 Markdown/CSV 表格转为标准 ECharts 图表配置或高清 PNG 图表（支持柱状/条形/堆叠/折线/面积/饼图/环形/散点/雷达/双轴组合图及 output_mode=auto|echarts|image）",
       "risk_level": "L0",
       "requires_credentials": false,
       "requires_confirmation": false
     },
     {
       "name": "build_histogram",
-      "description": "对一维数值序列或表格数值列执行确定性分箱统计并生成标准 ECharts 直方图配置（支持自动分箱、等宽分箱、自定义区间与频数/占比切换）",
+      "description": "对一维数值序列或表格数值列执行确定性分箱统计并生成标准 ECharts 直方图或高清 PNG 图表（支持自动分箱、等宽分箱、自定义区间、频数/占比切换及 output_mode=auto|echarts|image）",
       "risk_level": "L0",
       "requires_credentials": false,
       "requires_confirmation": false

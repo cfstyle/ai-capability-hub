@@ -70,6 +70,9 @@ current_user_context_cv: contextvars.ContextVar[Optional[Dict[str, Any]]] = cont
 current_caller_source_cv: contextvars.ContextVar[str] = contextvars.ContextVar(
     "current_caller_source_cv", default=""
 )
+current_client_hint_cv: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "current_client_hint_cv", default=""
+)
 current_conversation_id_cv: contextvars.ContextVar[str] = contextvars.ContextVar(
     "current_conversation_id_cv", default=""
 )
@@ -103,6 +106,11 @@ def get_current_user_context() -> Optional[Dict[str, Any]]:
 def get_current_caller_source() -> str:
     """获取当前请求上下文中的入站调用来源标识（如 librechat / ide-client）"""
     return current_caller_source_cv.get()
+
+
+def get_current_client_hint() -> str:
+    """获取当前请求上下文中的客户端提示标识（如 X-Hub-Client: onechat）"""
+    return current_client_hint_cv.get()
 
 
 def get_current_conversation_id() -> str:

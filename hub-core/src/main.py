@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from starlette.types import ASGIApp, Receive, Scope, Send
 from urllib.parse import parse_qs, unquote, urlparse
 
+from src.api.artifacts import artifacts_router
 from src.api.portal import portal_router
 from src.api.router import (
     _apply_manifest_tool_overrides, _load_service_manifest, api_router, discover_tools, restart_managed_service,
@@ -25,6 +26,7 @@ from src.gateway.plugin_manager import plugin_manager
 from src.governance.auth import (
     TokenPayload,
     current_caller_source_cv,
+    current_client_hint_cv,
     current_client_ip_cv,
     current_conversation_id_cv,
     current_user_cv,
@@ -144,8 +146,10 @@ class AuthContextMiddleware:
                 store=store,
             )
 
+            client_hint = (headers.get("x-hub-client") or "").strip()[:64]
             ip_token = current_client_ip_cv.set(client_ip)
             q_token = current_user_question_cv.set(user_question)
+            hint_token = current_client_hint_cv.set(client_hint)
             src_token = None
             conv_token = None
             user_token = None
@@ -186,6 +190,7 @@ class AuthContextMiddleware:
                     current_conversation_id_cv.reset(conv_token)
                 if src_token is not None:
                     current_caller_source_cv.reset(src_token)
+                current_client_hint_cv.reset(hint_token)
                 current_user_question_cv.reset(q_token)
                 current_client_ip_cv.reset(ip_token)
         else:
@@ -340,9 +345,10 @@ def build_app() -> FastAPI:
     )
     fastapi_app.add_middleware(AuthContextMiddleware)
 
-    # 5. 管理 REST API 与公开能力门户 REST API
+    # 5. 管理 REST API、公开能力门户 REST API 与临时产物下载端点
     fastapi_app.include_router(api_router, prefix="/api/v1")
     fastapi_app.include_router(portal_router, prefix="/api/v1")
+    fastapi_app.include_router(artifacts_router)
 
     # 6. MCP Streamable HTTP 端点挂载
     fastapi_app.mount(config.mcp_endpoint_path, mcp_asgi)

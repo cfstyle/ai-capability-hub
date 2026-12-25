@@ -2,3 +2,5 @@
 fastmcp
 starlette
 uvicorn
+# 增量依赖（供 OneChat/LibreChat 服务端 PNG 渲染；由 pack.py 自动打入离线 wheels/）
+matplotlib>=3.8.0

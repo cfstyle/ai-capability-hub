@@ -1,0 +1,60 @@
+{
+  "manifest_version": "1.0.0",
+  "service_id": "office-doc",
+  "name": "通用办公文档助手",
+  "version": "1.0.0",
+  "description": "提供办公文档确定性解析与生成能力：支持解析读取 .pptx/.pdf/.docx/.xlsx/.xls（含扫描件 PDF 识别），生成排版规范的 Word 报告 (.docx)、多 Sheet 格式化 Excel 报表 (.xlsx)、16:9 商务风 PPT (.pptx)，以及表格数据清洗、筛选、分组汇总与导出。",
+  "author": "信息科技部",
+  "entrypoint": "server.py",
+  "protocol": "streamable-http",
+  "port": 8092,
+  "healthz_path": "/healthz",
+  "mcp_path": "/mcp",
+  "credential_schema": {
+    "enabled": false
+  },
+  "env_schema": [],
+  "tools": [
+    {
+      "name": "read_office_document",
+      "description": "解析读取 .pptx / .pdf / .docx / .xlsx / .xls 文档内容（支持 Base64 或安全白名单路径，含扫描件 PDF 自动检测）",
+      "risk_level": "L0",
+      "requires_credentials": false,
+      "requires_confirmation": false
+    },
+    {
+      "name": "generate_word_doc",
+      "description": "生成排版规范的 Word 文档 (.docx)，支持标题层级、正文段落、项目符号、样式表格、页眉页脚并返回下载链接",
+      "risk_level": "L0",
+      "requires_credentials": false,
+      "requires_confirmation": false
+    },
+    {
+      "name": "generate_excel_workbook",
+      "description": "生成多 Sheet 格式化 Excel 工作簿 (.xlsx)，支持深蓝表头、冻结首行、自动筛选、自适应列宽、数字格式与 SUM 汇总行",
+      "risk_level": "L0",
+      "requires_credentials": false,
+      "requires_confirmation": false
+    },
+    {
+      "name": "generate_ppt_deck",
+      "description": "生成 16:9 商务风 PowerPoint 演示文稿 (.pptx)，支持 bank_blue/emerald/classic 主题及封面/列表/双栏/表格/KPI/总结版式",
+      "risk_level": "L0",
+      "requires_credentials": false,
+      "requires_confirmation": false
+    },
+    {
+      "name": "transform_excel_data",
+      "description": "对结构化数据或 Markdown/CSV 表格执行确定性筛选、分组、聚合（sum/avg/count/min/max）与排序，并可导出格式化 .xlsx",
+      "risk_level": "L0",
+      "requires_credentials": false,
+      "requires_confirmation": false
+    }
+  ],
+  "usage_examples": [
+    "帮我把这份季度经营分析要点生成一份排版规范的 Word 报告",
+    "把下面各支行存贷款明细按片区分组汇总，计算总额和均值并导出 Excel",
+    "根据这些业务亮点帮我生成一份 6 页金融蓝主题的 16:9 汇报 PPT",
+    "帮我解析一下这份 PDF/PPT 文件，看看核心结论有哪些"
+  ]
+}

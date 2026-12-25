@@ -20,7 +20,13 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware.middleware import Middleware, MiddlewareContext
 from fastmcp.server.providers.proxy import FastMCPProxy
 
-from src.governance.auth import get_current_user, get_current_user_context, get_current_user_question
+from src.governance.auth import (
+    get_current_caller_source,
+    get_current_client_hint,
+    get_current_user,
+    get_current_user_context,
+    get_current_user_question,
+)
 from src.governance.middleware import GovernanceMiddleware, current_invocation_credential_cv, resolve_tool_and_service
 from src.governance.transport import (
     _is_trusted_internal_endpoint,
@@ -179,10 +185,18 @@ class HubAggregator:
             if uq and _is_trusted_internal_endpoint(endpoint_url, service_id):
                 headers["X-Hub-User-Question"] = "base64:" + base64.b64encode(uq[:500].encode("utf-8")).decode("ascii")
             uctx = get_current_user_context()
-            if isinstance(uctx, dict) and uctx and _is_trusted_internal_endpoint(
+            trusted_internal = _is_trusted_internal_endpoint(
                 endpoint_url, service_id, honor_user_question_allowlist=False
-            ):
+            )
+            if isinstance(uctx, dict) and uctx and trusted_internal:
                 headers["X-Hub-User-Context"] = encode_user_context_header(uctx)
+            if trusted_internal:
+                caller_source = (get_current_caller_source() or "").strip()
+                if caller_source:
+                    headers["X-Hub-Caller-Source"] = caller_source
+                client_hint = (get_current_client_hint() or "").strip()
+                if client_hint:
+                    headers["X-Hub-Client"] = client_hint
             if headers:
                 transport = StreamableHttpTransport(endpoint_url, headers=headers)
                 return Client(transport)

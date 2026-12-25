@@ -19,8 +19,9 @@ from starlette.responses import JSONResponse
 # 基础运行配置（由 Hub PluginManager 环境变量注入或使用默认值）
 # =============================================================================
 SERVICE_NAME = os.getenv("MCP_SERVICE_NAME", "echarts-viz")
-SERVICE_VERSION = "1.0.4"
+SERVICE_VERSION = "1.1.0"
 ARTIFACT_PROTOCOL = "rgone.echarts.v1"
+_IMAGE_CLIENTS = frozenset({"onechat", "librechat"})
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
 PORT = int(os.getenv("MCP_PORT", "8091"))
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -393,6 +394,36 @@ def _should_rotate_labels(categories: Sequence[str]) -> int:
     return 0
 
 
+def _get_inbound_headers() -> Dict[str, str]:
+    """统一通过独立 fastmcp 依赖读取网关透传的小写请求头（含自定义 X-Hub-*）。"""
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        try:
+            raw = get_http_headers(include_all=True) or {}
+        except TypeError:
+            raw = get_http_headers() or {}
+        return {str(k).lower(): str(v) for k, v in raw.items()}
+    except Exception:
+        return {}
+
+
+def _detect_image_client() -> bool:
+    headers = _get_inbound_headers()
+    hint = (headers.get("x-hub-client") or "").strip().lower()
+    source = (headers.get("x-hub-caller-source") or "").strip().lower()
+    return hint in _IMAGE_CLIENTS or source in _IMAGE_CLIENTS
+
+
+def _should_render_image(output_mode: str) -> bool:
+    mode = (output_mode or "auto").strip().lower()
+    if mode == "image":
+        return True
+    if mode == "echarts":
+        return False
+    return _detect_image_client()
+
+
 def _wrap_response(
     *,
     chart_type: str,
@@ -401,26 +432,64 @@ def _wrap_response(
     option: Dict[str, Any],
     summary: Dict[str, Any],
     warnings: Optional[List[str]] = None,
+    output_mode: str = "auto",
 ) -> Dict[str, Any]:
     # 强验证：确保 option 100% 纯 JSON 可序列化，杜绝 NaN/Infinity 或非法对象
     option_json = json.dumps(option, ensure_ascii=False, indent=2, allow_nan=False)
-    res: Dict[str, Any] = {
+    clean_option = json.loads(option_json)
+    clean_title = title.strip()
+    warning_list = list(warnings or [])
+
+    if _should_render_image(output_mode):
+        try:
+            from png_renderer import render_echarts_option_to_png
+
+            _png_path, image_url = render_echarts_option_to_png(
+                chart_type=chart_type,
+                title=clean_title,
+                option=clean_option,
+            )
+            res: Dict[str, Any] = {
+                "success": True,
+                "artifact_type": ARTIFACT_PROTOCOL,
+                "render_mode": "image",
+                "chart_type": chart_type,
+                "chart_type_label": CHART_TYPE_LABELS.get(chart_type, chart_type),
+                "title": clean_title,
+                "theme": theme,
+                "summary": summary,
+                "echarts_option": clean_option,
+                "image_url": image_url,
+                "markdown_block": f"![{clean_title}]({image_url})",
+                "render_hint": (
+                    "高清 PNG 图表已生成。你必须在最终回复正文中直接原样输出 markdown_block 中的 "
+                    "![标题](图片URL) 图片语法，严禁改写为普通链接，严禁输出 ```echarts 或 JSON 代码块。"
+                ),
+            }
+            if warning_list:
+                res["warnings"] = warning_list
+            return res
+        except Exception as exc:
+            logger.warning("PNG rendering failed, falling back to echarts JSON: %s", exc)
+            warning_list.append(f"PNG 静态图渲染失败（已回退为 ECharts 配置）: {type(exc).__name__}")
+
+    res = {
         "success": True,
         "artifact_type": ARTIFACT_PROTOCOL,
         "chart_type": chart_type,
         "chart_type_label": CHART_TYPE_LABELS.get(chart_type, chart_type),
-        "title": title.strip(),
+        "title": clean_title,
         "theme": theme,
         "summary": summary,
-        "echarts_option": json.loads(option_json),
+        "echarts_option": clean_option,
         "render_hint": (
             "标准 ECharts 纯 JSON 配置已生成。注意：工具卡片默认折叠在思考步骤中，用户无法直接看到；"
             "你必须在最终回复正文中原样完整输出 markdown_block 中的 ```echarts 代码块，"
             "严禁改写为 ```json，严禁输出“见上方图表”等文字占位符。"
         ),
     }
-    if warnings:
-        res["warnings"] = warnings
+    if warning_list:
+        res["warnings"] = warning_list
     res["markdown_block"] = f"```echarts\n{option_json}\n```"
     return res
 
@@ -473,6 +542,7 @@ async def build_echarts_chart(
     show_labels: bool = True,
     enable_zoom: bool = False,
     theme: Optional[Literal["bank_blue", "emerald", "warm_finance", "classic"]] = None,
+    output_mode: Literal["auto", "echarts", "image"] = "auto",
 ) -> Dict[str, Any]:
     """
     将表格或结构化数据确定性地编译为纯 JSON 标准 ECharts 图表配置（无 JS 函数、可直接交互渲染）。
@@ -500,6 +570,7 @@ async def build_echarts_chart(
         show_labels: 是否在图形上显示数值标签（默认 True；数据点超过 25 个时自动收敛防重叠）。
         enable_zoom: 是否开启底部 dataZoom 缩放滑块（类目数超过 15 时也会自动开启）。
         theme: 配色方案，可选 bank_blue、emerald、warm_finance、classic。
+        output_mode: 渲染模式：auto（默认，识别 OneChat/LibreChat 自动输出 PNG 图片，其余端返回 ECharts JSON）、echarts（强制 JSON）、image（强制 PNG）。
     """
     if not title or not title.strip():
         return {"success": False, "error_code": "INVALID_PARAMS", "message": "图表标题 title 不能为空。"}
@@ -604,6 +675,7 @@ async def build_echarts_chart(
                 "unit": unit_suffix,
             },
             warnings=warnings,
+            output_mode=output_mode,
         )
 
     # -------------------------------------------------------------------------
@@ -664,6 +736,7 @@ async def build_echarts_chart(
             option=option,
             summary={"rows": len(working_rows), "points": valid_points, "x_field": resolved_x, "y_fields": resolved_y},
             warnings=warnings,
+            output_mode=output_mode,
         )
 
     # -------------------------------------------------------------------------
@@ -703,6 +776,7 @@ async def build_echarts_chart(
             option=option,
             summary={"rows": len(working_rows), "indicators": resolved_y},
             warnings=warnings,
+            output_mode=output_mode,
         )
 
     # -------------------------------------------------------------------------
@@ -859,6 +933,7 @@ async def build_echarts_chart(
             "unit": unit_suffix,
         },
         warnings=warnings,
+        output_mode=output_mode,
     )
 
 
@@ -880,6 +955,7 @@ async def build_histogram(
     unit: Optional[str] = None,
     show_stats_in_subtitle: bool = True,
     theme: Optional[Literal["bank_blue", "emerald", "warm_finance", "classic"]] = None,
+    output_mode: Literal["auto", "echarts", "image"] = "auto",
 ) -> Dict[str, Any]:
     """
     对一维数值序列或表格数值列进行确定性分箱统计，计算样本分布指标（均值、中位数、标准差、分位数），
@@ -903,6 +979,7 @@ async def build_histogram(
         unit: 可选横轴数值单位（如 "万元"、"天"、"%"）。
         show_stats_in_subtitle: 是否自动在副标题补充样本量、均值与中位数（默认 True）。
         theme: 配色方案，可选 bank_blue、emerald、warm_finance、classic。
+        output_mode: 渲染模式：auto（默认，识别 OneChat/LibreChat 自动输出 PNG 图片，其余端返回 ECharts JSON）、echarts（强制 JSON）、image（强制 PNG）。
     """
     if not title or not title.strip():
         return {"success": False, "error_code": "INVALID_PARAMS", "message": "图表标题 title 不能为空。"}
@@ -1087,6 +1164,7 @@ async def build_histogram(
             "bins": bins_detail,
         },
         warnings=warnings,
+        output_mode=output_mode,
     )
 
 
